@@ -1,0 +1,216 @@
+"""独立 Messages 服务的协议/生命周期测试；不调用真实上游。"""
+import asyncio
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+import cliweave.server as server
+
+
+class FakeSession:
+    instances = []
+    mode = "text"
+
+    def __init__(self, target, timeout=600):
+        self.spec = SimpleNamespace(timeout=timeout)
+        self.target, self.lock, self.pending = target, asyncio.Lock(), set()
+        self.timer, self.served_model, self.tool_seen = None, "synthetic-served", False
+        self.closed, self.sent = False, []
+        self.queue = asyncio.Queue()
+        self.instances.append(self)
+
+    async def start(self, body):
+        self.tools, self.choice = body.get("tools", []), body.get("tool_choice", {"type": "auto"})
+        if self.mode in {"quota", "auth"}:
+            return {"type": "error", "safe_fallback": self.mode == "quota", "error": {"code": self.mode, "message": "合成拒绝"}}
+        if self.mode == "tool":
+            await self.queue.put({"type": "tool", "id": "toolu_cw_synthetic", "name": "Read", "input": {"path": "file"}})
+        else:
+            for text in ("第一个", "第二个"):
+                await self.queue.put({"type": "text", "text": text})
+            await self.queue.put({"type": "error", "error": {"code": "broken"}} if self.mode == "partial" else self.done())
+        return {"type": "ready"}
+
+    @staticmethod
+    def done():
+        return {"type": "done", "status": "success", "native_exit_code": 0, "usage": {"input_tokens": 7, "output_tokens": 3}}
+
+    async def prefetch(self):
+        return {"type": "ready"}
+
+    def continuation(self, body):
+        self.continued = body
+
+    async def send(self, command):
+        self.sent.append(command)
+        await self.queue.put({"type": "text", "text": "结果已接收"})
+        await self.queue.put(self.done())
+
+    async def event(self, deadline):
+        return await self.queue.get()
+
+    async def wait_runner(self, timeout):
+        pass
+
+    def completed(self, event):
+        return event == self.done()
+
+    async def close(self):
+        self.closed = True
+        if self.timer:
+            self.timer.cancel()
+
+
+@pytest.fixture(autouse=True)
+def fake(monkeypatch):
+    FakeSession.instances, FakeSession.mode = [], "text"
+    monkeypatch.setattr(server, "ClaudeBridgeSession", FakeSession)
+
+
+def body(stream=False):
+    return {"model": "official-alias", "max_tokens": 64, "stream": stream,
+            "messages": [{"role": "user", "content": "测试"}]}
+
+
+def client(app, headers=None):
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1", headers=headers)
+
+
+def test_plain_and_streaming_text():
+    async def run():
+        app = server.create_app()
+        async with client(app) as c:
+            plain = await c.post("/v1/messages", json=body())
+            assert plain.status_code == 200
+            assert plain.json()["content"] == [{"type": "text", "text": "第一个第二个"}]
+            assert plain.json()["usage"] == {"input_tokens": 7, "output_tokens": 3}
+            assert plain.headers["x-cliweave-model"] == "synthetic-served"
+            stream = await c.post("/v1/messages", json=body(True))
+            assert stream.text.count('"type": "text_delta"') == 2
+            assert "event: message_stop" in stream.text
+        assert not app.state.sessions and all(s.closed for s in FakeSession.instances)
+    asyncio.run(run())
+
+
+def tool_body():
+    request = body()
+    request["tools"] = [{"name": "Read", "input_schema": {"type": "object"}}]
+    return request
+
+
+def continued(request, payload):
+    return {**request, "messages": request["messages"] + [
+        {"role": "assistant", "content": payload["content"]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_cw_synthetic", "content": "来自前端"}]}]}
+
+
+def test_tool_continues_same_session_and_scope():
+    async def run():
+        FakeSession.mode = "tool"
+        app = server.create_app()
+        async with app.router.lifespan_context(app), client(app, {"x-session-id": "same"}) as c:
+            request = tool_body()
+            first = await c.post("/v1/messages", json=request)
+            assert first.json()["stop_reason"] == "tool_use"
+            session = FakeSession.instances[0]
+            assert not session.closed
+            follow = continued(request, first.json())
+            denied = await c.post("/v1/messages", json=follow, headers={"x-session-id": "other"})
+            assert denied.status_code == 409 and not session.sent
+            last = await c.post("/v1/messages", json=follow)
+            assert last.status_code == 200 and last.json()["stop_reason"] == "end_turn"
+            assert len(FakeSession.instances) == 1 and session.sent[0]["content"][0]["text"] == "来自前端"
+            assert session.closed
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode,status", [("quota", 429), ("auth", 502)])
+def test_explicit_limit_is_429_but_auth_is_not(mode, status):
+    async def run():
+        FakeSession.mode = mode
+        app = server.create_app()
+        async with client(app) as c:
+            response = await c.post("/v1/messages", json=body())
+            assert response.status_code == status
+            assert not app.state.sessions and FakeSession.instances[0].closed
+            assert len(FakeSession.instances) == 1
+    asyncio.run(run())
+
+
+def test_partial_stream_fails_without_success_or_replay():
+    async def run():
+        FakeSession.mode = "partial"
+        app = server.create_app()
+        async with client(app) as c:
+            response = await c.post("/v1/messages", json=body(True))
+            assert "第一个" in response.text and "event: error" in response.text
+            assert "event: message_stop" not in response.text
+            assert len(FakeSession.instances) == 1 and not app.state.sessions
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", [
+    {"max_tokens": True}, {"stream": "yes"}, {"messages": []}, {"messages": [{"role": "bad", "content": "x"}]},
+    {"tools": [{"name": "Search", "type": "web_search_20260318"}]},
+    {"tools": [{"name": "Read", "input_schema": {"type": 123}}]}, {"metadata": {"user_id": []}},
+    {"tool_choice": {"type": "tool", "name": "unknown"}},
+])
+def test_invalid_request_does_not_start(change):
+    async def run():
+        async with client(server.create_app()) as c:
+            response = await c.post("/v1/messages", json={**body(), **change})
+            assert response.status_code == 400
+            assert not FakeSession.instances
+    asyncio.run(run())
+
+
+def test_capacity_shutdown_and_lost_tool_do_not_replay():
+    async def run():
+        FakeSession.mode = "tool"
+        app = server.create_app(max_sessions=1)
+        async with app.router.lifespan_context(app), client(app) as c:
+            first = await c.post("/v1/messages", json=tool_body())
+            denied = await c.post("/v1/messages", json=body())
+            assert denied.status_code == 503 and len(FakeSession.instances) == 1
+            follow = continued(tool_body(), first.json())
+        assert FakeSession.instances[0].closed and not app.state.sessions
+        async with client(app) as c:
+            lost = await c.post("/v1/messages", json=follow)
+            assert lost.status_code == 409 and len(FakeSession.instances) == 1
+    asyncio.run(run())
+
+
+def test_required_tool_is_checked_again_on_continuation():
+    async def run():
+        FakeSession.mode = "tool"
+        app = server.create_app()
+        async with client(app) as c:
+            request = tool_body()
+            request["tool_choice"] = {"type": "any"}
+            first = await c.post("/v1/messages", json=request)
+            last = await c.post("/v1/messages", json=continued(request, first.json()))
+            assert last.status_code == 502 and not app.state.sessions
+    asyncio.run(run())
+
+
+def test_idle_session_is_reclaimed():
+    async def run():
+        FakeSession.mode = "tool"
+        app = server.create_app(timeout=1)
+        async with client(app) as c:
+            await c.post("/v1/messages", json=tool_body())
+            await asyncio.sleep(1.1)
+            assert FakeSession.instances[0].closed and not app.state.sessions
+    asyncio.run(run())
+
+
+def test_oversize_stream_stops_before_model():
+    async def run():
+        async def chunks():
+            for _ in range(9):
+                yield b"x" * (1024 * 1024)
+        async with client(server.create_app()) as c:
+            response = await c.post("/v1/messages", content=chunks())
+            assert response.status_code == 413 and not FakeSession.instances
+    asyncio.run(run())

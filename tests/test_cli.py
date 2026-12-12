@@ -1,0 +1,32 @@
+"""独立入口参数和原生交接测试；不启动供应商模型。"""
+import json
+from types import SimpleNamespace
+
+import pytest
+import cliweave.cli as cli
+
+
+def test_status_does_not_generate(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "prepare_session", lambda *a: SimpleNamespace(channel="claude-official"))
+    monkeypatch.setattr(cli, "session_status", lambda session: ({"status": "authenticated", "generation_verified": False}, 0))
+    monkeypatch.setattr(cli, "replace_with_native", lambda *a, **k: pytest.fail("状态查询不能推理"))
+    assert cli.main(["connect", "--status"]) == 0
+    assert json.loads(capsys.readouterr().out)["generation_verified"] is False
+
+
+def test_login_does_not_preflight_or_change_channel(monkeypatch):
+    called = []
+    monkeypatch.setattr(cli, "prepare_session", lambda *a: SimpleNamespace(channel="claude-official"))
+    monkeypatch.setattr(cli, "session_status", lambda session: pytest.fail("登录不查询认证"))
+    monkeypatch.setattr(cli, "replace_with_native", lambda session, **kwargs: called.append((session, kwargs)))
+    assert cli.main(["connect", "--login"]) == 0
+    assert called[0][1]["login"] is True
+
+
+@pytest.mark.parametrize("args", [["serve", "--host", "0.0.0.0"], ["connect", "--login", "--status"],
+                                  ["serve", "--max-sessions", "0"], ["serve", "--timeout", "nan"]])
+def test_unsafe_or_invalid_options_rejected_before_model(args, monkeypatch):
+    monkeypatch.setattr(cli, "prepare_session", lambda *a: pytest.fail("参数错误时不能连接"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(args)
+    assert exc.value.code == 2

@@ -1,0 +1,68 @@
+"""独立原生连接与 loopback Messages 服务入口。"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import __version__
+from .native import CHANNELS, prepare_session, replace_with_native, session_status
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="cliweave", description="官方 CLI 自持认证，调用方自持工具和审批")
+    parser.add_argument("--version", action="version", version=__version__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    connect = commands.add_parser("connect", help="把终端交给未修改的原生 CLI")
+    connect.add_argument("--channel", choices=tuple(CHANNELS), default="claude-official")
+    connect.add_argument("--cwd", default=str(Path.cwd()))
+    connect.add_argument("--model")
+    connect.add_argument("--status", action="store_true")
+    connect.add_argument("--login", action="store_true")
+    connect.add_argument("--print", dest="print_mode", action="store_true")
+    connect.add_argument("--prompt")
+    connect.add_argument("--resume")
+    serve = commands.add_parser("serve", help="为任意兼容网关提供本机 Anthropic Messages 上游")
+    serve.add_argument("--host", choices=("127.0.0.1", "::1"), default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=47321)
+    serve.add_argument("--model", default="claude-opus-5-5")
+    serve.add_argument("--timeout", type=float, default=600)
+    serve.add_argument("--max-sessions", type=int, default=4)
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "serve":
+            if not 1 <= args.port <= 65535 or not 1 <= args.timeout <= 3600 or not 1 <= args.max_sessions <= 64:
+                parser.error("端口须为1–65535，超时为1–3600秒，会话上限为1–64")
+            # 启动前检查模型标识和 CLI 安装；不登录、不发模型请求。
+            prepare_session("claude-official", str(Path.cwd()), args.model)
+            try:
+                import uvicorn
+                from .server import create_app
+            except ImportError:
+                parser.error("缺少服务依赖；运行 pip install 'cliweave[server]' 或从源码安装 '.[server]'")
+            uvicorn.run(create_app(model=args.model, timeout=args.timeout, max_sessions=args.max_sessions),
+                        host=args.host, port=args.port, access_log=False)
+            return 0
+        if args.login and (args.status or args.print_mode or args.prompt is not None or args.resume is not None):
+            parser.error("--login 不与状态、推理或续接参数组合")
+        session = prepare_session(args.channel, args.cwd, args.model)
+        if args.status:
+            result, code = session_status(session)
+            print(json.dumps(result, ensure_ascii=False))
+            return code
+        if not args.login and args.channel in {"claude-official", "codex-official"}:
+            status, code = session_status(session)
+            if code:
+                print(json.dumps(status, ensure_ascii=False), file=sys.stderr)
+                return code
+        replace_with_native(session, login=args.login, print_mode=args.print_mode,
+                            prompt=args.prompt, resume=args.resume)
+        return 0
+    except (ValueError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

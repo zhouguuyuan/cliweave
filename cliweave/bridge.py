@@ -1,0 +1,422 @@
+"""官方 CLI 的模型回合桥：认证留在 CLI，业务工具只交给调用方执行。"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import uuid
+
+LIMIT = 8 * 1024 * 1024
+TOOL_PREFIX = "toolu_cw_"
+
+
+def importable_history(body, results):
+    """已有前端/HTTP 上游的已完成工具可导入；丢失的本桥调用绝不能重新启动。"""
+    ids = {result.get("tool_use_id") for result in results}
+    if not ids or any(not isinstance(call_id, str) or call_id.startswith(TOOL_PREFIX) for call_id in ids):
+        return False
+    assistant = next((m for m in reversed(body.get("messages", [])) if m.get("role") == "assistant"), {})
+    content = assistant.get("content", [])
+    calls = {b.get("id") for b in content if isinstance(b, dict) and b.get("type") == "tool_use"} if isinstance(content, list) else set()
+    return ids == calls
+
+
+def client_tool(tool):
+    if tool.get("type", "custom") != "custom":
+        raise ValueError("服务端工具需要宿主提供适配器；独立服务仅接受客户端工具")
+    return tool
+
+
+def _error(code, message, **extra):
+    return {"type": "error", "error": {"code": code, "message": message}, **extra}
+
+
+def _mcp_content(content):
+    result = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "image" and "source" in block:
+            source = block["source"]
+            if (not isinstance(source, dict) or source.get("type") != "base64"
+                    or not isinstance(source.get("data"), str) or not isinstance(source.get("media_type"), str)):
+                raise ValueError("工具图像仅支持内联 base64；不代调用方访问图像 URL")
+            result.append({"type": "image", "data": source["data"], "mimeType": source["media_type"]})
+        elif isinstance(block, dict) and block.get("type") in {"text", "image", "resource"}:
+            result.append(block)
+        else:
+            # MCP 不认识 tool_reference 等扩展；完整保留为 JSON 文本。
+            result.append({"type": "text", "text": json.dumps(block, ensure_ascii=False)})
+    return result
+
+
+class ClaudeBridgeSession:
+    def __init__(self, target, timeout=600, *, connection=None, tool_adapter=None):
+        from . import native
+
+        self.connection = connection or native
+        self.tool_adapter = tool_adapter or client_tool
+        self.target = target
+        self.spec = SimpleNamespace(timeout=timeout)
+        self.process = None
+        self.account = None  # 原生登录身份不读取、不推断。
+        self.pending = set()
+        self.tools = []
+        self.choice = {"type": "auto"}
+        self.lock = asyncio.Lock()
+        self.timer = None
+        self.tool_seen = False
+        self.searches = 0
+        self.ready = False
+        self.served_model = None
+        self.usage = None
+        self._queue = asyncio.Queue()
+        self._first = None
+        self._waiters = {}
+        self._tasks = set()
+        self._server = None
+        self._tmp = None
+        self._closed = False
+        self._close_task = None
+        self._visible = False
+        self._failed = False
+        self._continuation = []
+
+    async def start(self, body):
+        if os.name != "posix":
+            return _error("unsupported_platform", "模型桥需要 POSIX Unix socket；未启动模型")
+        prepare_session = self.connection.prepare_session
+        session_status = self.connection.session_status
+        self.tools = body.get("tools", [])
+        self.choice = body.get("tool_choice", {"type": "auto"})
+        # 图片等不能通过 JSON 历史导入冒充原生多模态输入。
+        for message in body.get("messages", []):
+            content = message.get("content", [])
+            if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") in {
+                "image", "document", "audio", "video"} for b in content):
+                return _error("unsupported_native_content", "原生桥暂不支持多模态历史；未启动模型")
+        self._tmp = tempfile.TemporaryDirectory(prefix="cliweave-claude-")
+        root = Path(self._tmp.name)
+        try:
+            session = prepare_session("claude-official", str(root), self.target.model)
+            status, code = await asyncio.to_thread(session_status, session)
+            if code:
+                return _error("official_login_required", "官方 CLI 未确认订阅认证；未提交模型请求")
+            system = body.get("system", [])
+            if isinstance(system, str):
+                system_text = system
+            elif isinstance(system, list) and all(isinstance(b, dict) and b.get("type") == "text" for b in system):
+                system_text = "\n\n".join(b["text"] for b in system)
+            else:
+                return _error("unsupported_native_system", "原生桥需要文本系统指令；未提交模型请求")
+            self._names = {f"t{i}": self.tool_adapter(tool) for i, tool in enumerate(self.tools)}
+            mapping = "\n".join(f'{tool["name"]} -> mcp__cliweave__{name}' for name, tool in self._names.items())
+            system_text += ("\n\n你是当前调用方会话的模型后端，不是另一个执行业务任务的代理。"
+                            "用户输入 JSON 中的 messages 是调用方完整的有序对话历史；按其中的角色理解上下文，"
+                            "只继续最后尚未回答的请求，不重复已经完成的工具。"
+                            "业务工具必须通过下列 MCP 映射提出，由调用方审批并执行；不要自行执行。\n" + mapping)
+            system_path = root / "system.txt"
+            system_path.write_text(system_text, encoding="utf-8")
+            socket_path = root / "relay.sock"
+            self._server = await asyncio.start_unix_server(self._rpc, str(socket_path), limit=LIMIT)
+            relay = Path(__file__).with_name("claude_tool_relay.py")
+            mcp = {"mcpServers": {"cliweave": {"command": sys.executable,
+                    "args": ["-I", str(relay), str(socket_path)]}}}
+            allowed = [f"mcp__cliweave__{name}" for name, tool in self._names.items()
+                       if self.choice["type"] != "none" and (self.choice["type"] != "tool" or tool["name"] == self.choice.get("name"))]
+            arguments = ["--print", "--model", self.target.model, "--output-format", "stream-json",
+                         "--verbose", "--include-partial-messages", "--no-session-persistence",
+                         "--system-prompt-file", str(system_path), "--tools", "", "--disable-slash-commands",
+                         "--strict-mcp-config", "--mcp-config", json.dumps(mcp)]
+            effort = body.get("output_config", {}).get("effort")
+            if effort in {"low", "medium", "high", "xhigh", "max"}:
+                arguments += ["--effort", effort]
+            if allowed:
+                # 仅允许无副作用的中继；真正工具的批准仍发生在调用方。
+                arguments += ["--allowedTools", ",".join(allowed)]
+            env = dict(session.environment)
+            if type(body.get("max_tokens")) is int and body["max_tokens"] > 0:
+                env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(body["max_tokens"])
+            self.process = await asyncio.create_subprocess_exec(*session.command(*arguments),
+                cwd=session.cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=LIMIT)
+            self._spawn(self._pump())
+            self._spawn(self._drain_stderr())
+            prompt = json.dumps({"messages": body.get("messages", []), "tool_choice": self.choice}, ensure_ascii=False)
+            self.process.stdin.write(prompt.encode())
+            await self.process.stdin.drain()
+            self.process.stdin.close()
+            # init 只证明进程启动；等真实内容/工具/终态后才决定是否安全顺流。
+            return await self.prefetch()
+        except (OSError, ValueError, TypeError) as exc:
+            # 不输出 CLI stderr、输入、凭据目录和原始异常。
+            return _error("native_start_failed", "无法启动官方 CLI 模型桥", native_started=self.process is not None)
+
+    def _spawn(self, coroutine):
+        task = asyncio.create_task(coroutine)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _drain_stderr(self):
+        # 只排空以防管道阻塞，不将潜在身份/令牌写入日志或响应。
+        while await self.process.stderr.read(65536):
+            pass
+
+    def _tool_disconnected(self):
+        if not self._failed:
+            self._failed = True
+            self._queue.put_nowait(_error("native_tool_disconnected", "原生工具中继已断开；结果不计送达，不重放工具"))
+            if self.process is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(self.process.pid, signal.SIGTERM)
+
+    async def _rpc(self, reader, writer):
+        task = asyncio.current_task()
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        request_id = None
+        request = {}
+        try:
+            raw = await reader.readline()
+            if not raw or len(raw) > LIMIT:
+                raise ValueError("非法中继请求")
+            request = json.loads(raw)
+            request_id = request["id"]
+            method = request.get("method")
+            if method == "tools/list":
+                result = {"tools": [{"name": name, "description": f'{tool["name"]}: ' + tool.get("description", ""),
+                          "inputSchema": tool["input_schema"]} for name, tool in self._names.items()
+                          if self.choice["type"] != "none" and (self.choice["type"] != "tool" or tool["name"] == self.choice.get("name"))]}
+            elif method == "tools/call":
+                if self._failed:
+                    raise ValueError("模型桥已中止")
+                params = request.get("params", {})
+                tool = self._names.get(params.get("name"))
+                args = params.get("arguments", {})
+                if (tool is None or not isinstance(args, dict) or self.choice["type"] == "none"
+                        or (self.choice["type"] == "tool" and tool["name"] != self.choice.get("name"))):
+                    raise ValueError("未声明或禁止的工具")
+                from jsonschema import ValidationError, SchemaError, validate
+                from referencing import Registry
+                from referencing.exceptions import Unresolvable
+
+                try:
+                    # 禁止 schema 的外部引用触发隐式 HTTP 请求；工具中继不获取远程资源。
+                    validate(args, tool["input_schema"], registry=Registry())
+                except (ValidationError, SchemaError, Unresolvable) as exc:
+                    raise ValueError("工具输入不满足调用方 schema") from exc
+                call_id = TOOL_PREFIX + uuid.uuid4().hex
+                future = asyncio.get_running_loop().create_future()
+                self._waiters[call_id] = future
+                self._visible = True  # 一旦交出工具就不能跨目标重放。
+                self._queue.put_nowait({"type": "tool", "id": call_id, "name": tool["name"], "input": args})
+                disconnected = asyncio.create_task(reader.read(1))
+                try:
+                    done, _ = await asyncio.wait((future, disconnected), return_when=asyncio.FIRST_COMPLETED)
+                    if disconnected in done:
+                        future.cancel()
+                        self._tool_disconnected()
+                        raise ConnectionError("中继连接已断开")
+                    result = await future
+                finally:
+                    disconnected.cancel()
+                    await asyncio.gather(disconnected, return_exceptions=True)
+                    self._waiters.pop(call_id, None)
+            else:
+                raise ValueError("非法中继方法")
+            response = {"jsonrpc": "2.0", "id": request_id, "result": result}
+        except asyncio.CancelledError:
+            writer.close()
+            raise
+        except (ValueError, TypeError, KeyError, OSError):
+            response = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "工具中继失败"}}
+        finally:
+            self._tasks.discard(task)
+        try:
+            writer.write(json.dumps(response, ensure_ascii=False).encode() + b"\n")
+            await writer.drain()
+        except OSError:
+            if request.get("method") == "tools/call":
+                self._tool_disconnected()
+        finally:
+            writer.close()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+
+    async def prefetch(self):
+        deadline = time.monotonic() + self.spec.timeout
+        while time.monotonic() < deadline:
+            first = await self.event(deadline)
+            if first.get("type") == "alive":
+                continue
+            if first.get("type") == "error":
+                return first
+            self._first = first
+            self.ready = True
+            return {"type": "ready", "account": None}
+        return _error("native_timeout", "原生模型回合超时；不会重放")
+
+    def continuation(self, body):
+        # 仅重置新一轮模型响应的可见性；已完成工具只作为历史传给后继，绝不重执行。
+        self._visible = False
+        messages = body.get("messages", [])
+        last_assistant = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1)
+        self._continuation = []
+        for message in messages[last_assistant + 1:]:
+            content = message.get("content")
+            if message.get("role") == "user" and isinstance(content, list):
+                extra = [b for b in content if not isinstance(b, dict) or b.get("type") != "tool_result"]
+                if extra:
+                    self._continuation.append({**message, "content": extra})
+            else:
+                self._continuation.append(message)
+
+    async def send(self, command):
+        call_id = command.get("id")
+        future = self._waiters.get(call_id)
+        if future is None or future.done():
+            raise ValueError("工具结果没有匹配的原生调用")
+        content = _mcp_content(command.get("content", []))
+        if self._continuation:
+            content.append({"type": "text", "text": "调用方在工具结果之后新增的有序消息：\n" + json.dumps(self._continuation, ensure_ascii=False)})
+            self._continuation = []
+        future.set_result({"content": content, "isError": command.get("is_error", False)})
+
+    async def _pump(self):
+        terminal = False
+        partial = False
+        try:
+            while line := await self.process.stdout.readline():
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise ValueError("事件不是对象")
+                if self._failed:
+                    return
+                kind = event.get("type")
+                if event.get("parent_tool_use_id"):
+                    raise ValueError("模型后端不得启动子代理")
+                if kind == "stream_event":
+                    ev = event.get("event", {})
+                    if ev.get("type") == "message_start":
+                        self.served_model = ev.get("message", {}).get("model")
+                    elif ev.get("type") == "content_block_delta" and ev.get("delta", {}).get("type") == "text_delta":
+                        text = ev["delta"].get("text", "")
+                        if text:
+                            partial = self._visible = True
+                            self._queue.put_nowait({"type": "text", "text": text})
+                elif kind == "assistant":
+                    if event.get("error"):
+                        code = event["error"]
+                        self._queue.put_nowait(_error(code, "官方 CLI 返回模型错误", safe_fallback=code == "rate_limit" and not self._visible))
+                        return
+                    if not partial:
+                        for block in event.get("message", {}).get("content", []):
+                            if block.get("type") == "text" and block.get("text"):
+                                self._visible = True
+                                self._queue.put_nowait({"type": "text", "text": block["text"]})
+                    partial = False
+                elif kind == "user" and self._waiters:
+                    # CLI 自己取消/拒绝仍在等待调用方的 MCP 请求时，不能把后续
+                    # 原生重试当成新的业务工具交给前端再执行一次。
+                    content = event.get("message", {}).get("content", [])
+                    if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error") for b in content):
+                        self._tool_disconnected()
+                        return
+                elif kind == "system" and event.get("subtype") == "permission_denied":
+                    self._queue.put_nowait(_error("permission_denied", "原生策略拒绝模型桥工具；不会跨目标重放"))
+                    return
+                elif kind == "rate_limit_event":
+                    info = event.get("rate_limit_info", {})
+                    if info.get("status") == "rejected" and not self._visible:
+                        self._queue.put_nowait(_error("rate_limit", "官方 CLI 明确拒绝当前额度请求", safe_fallback=True,
+                                                      resets_at=info.get("resetsAt")))
+                        return
+                elif kind == "result":
+                    terminal = True
+                    self.usage = event.get("usage")
+                    await asyncio.wait_for(self.process.wait(), 5)
+                    if (self.process.returncode != 0 or event.get("is_error") is not False
+                            or event.get("subtype") != "success" or event.get("permission_denials")):
+                        self._queue.put_nowait(_error("permission_denied" if event.get("permission_denials") else "native_failed",
+                                                     "官方 CLI 终态不满足成功契约；不会重放"))
+                    else:
+                        self._queue.put_nowait({"type": "done", "status": "success", "native_exit_code": 0,
+                                               "usage": self.usage, "stop_reason": event.get("stop_reason", "end_turn")})
+                    return
+            if not terminal:
+                self._queue.put_nowait(_error("native_output_closed", "原生输出在成功终态前关闭；不会重放"))
+        except (OSError, ValueError, TypeError, TimeoutError):
+            self._queue.put_nowait(_error("native_protocol_error", "原生模型桥事件无效；不会重放"))
+
+    async def event(self, deadline=None):
+        if self._first is not None:
+            first, self._first = self._first, None
+            return first
+        delay = min(15, max(0, deadline - time.monotonic())) if deadline is not None else 15
+        try:
+            return await asyncio.wait_for(self._queue.get(), delay)
+        except TimeoutError:
+            return {"type": "alive"}
+
+    def runner_started(self):
+        return self.process is not None
+
+    def exit_code(self):
+        return self.process.returncode if self.process else None
+
+    async def wait_runner(self, timeout):
+        if self.process:
+            await asyncio.wait_for(self.process.wait(), timeout)
+
+    def completed(self, event):
+        return (not self._failed and self.exit_code() == 0 and event.get("type") == "done"
+                and event.get("status") == "success" and event.get("native_exit_code") == 0)
+
+    async def close(self):
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_impl())
+        cancelled = False
+        while True:
+            try:
+                await asyncio.shield(self._close_task)
+                break
+            except asyncio.CancelledError:
+                if self._close_task.done():
+                    raise
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _close_impl(self):
+        if self.timer:
+            self.timer.cancel()
+        if self._server:
+            self._server.close()
+        if self.process:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.process.pid, signal.SIGTERM)
+            try:
+                await asyncio.wait_for(self.process.wait(), 5)
+            except TimeoutError:
+                pass
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.process.pid, signal.SIGKILL)
+            await self.process.wait()
+        for future in self._waiters.values():
+            if not future.done():
+                future.cancel()
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if self._server:
+            # Python 3.13+ 会等待活动连接；先取消待结果回调并关闭 writer，避免清理死锁。
+            await self._server.wait_closed()
+        if self._tmp:
+            self._tmp.cleanup()
+        self._closed = True
