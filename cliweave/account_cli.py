@@ -22,7 +22,7 @@ def add_commands(commands):
     locations = add.add_mutually_exclusive_group()
     locations.add_argument("--directory", help="已有原生配置目录的绝对路径")
     locations.add_argument("--isolated", action="store_true", help="建立空的独立原生目录，再自行登录")
-    for action in ("login", "check", "remove", "enable", "disable", "models"):
+    for action in ("login", "check", "remove", "enable", "disable", "models", "quota", "reset-state", "reset-usage"):
         sub = actions.add_parser(action)
         sub.add_argument("id")
         if action == "models":
@@ -73,6 +73,19 @@ def run(args):
             elif args.action == "check":
                 from .management import account_status
                 output = asyncio.run(account_status(account))
+                store.save_auth(args.id, output)
+            elif args.action == "quota":
+                from .quotas import query_quota, snapshot
+                async def read_quota():
+                    async with asyncio.timeout(30):
+                        return await query_quota(account)
+                try:
+                    value = asyncio.run(read_quota())
+                except (ValueError, OSError, TimeoutError) as exc:
+                    value = snapshot("native", status="error", error=getattr(exc, "code", "native_quota_unavailable"))
+                output = store.save_quota(args.id, value)
+            elif args.action in {"reset-state", "reset-usage"}:
+                output = store.bulk([args.id], args.action.replace("-", "_"))
             elif args.action == "models":
                 from .management import native_models
                 output = asyncio.run(native_models(account))

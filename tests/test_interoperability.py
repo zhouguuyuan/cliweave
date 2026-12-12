@@ -137,7 +137,8 @@ def test_management_and_inference_keys_are_separate(gateway):
             unknown = await client.post("/v1/responses", json={"model": "missing", "input": "hi"}, headers={"x-api-key": "client-secret"})
             assert unknown.status_code == 404
             invalid = await client.post("/v1/responses", json={"model": "claude", "input": "hi", "previous_response_id": "stale"}, headers={"x-api-key": "client-secret"})
-            assert invalid.status_code == 400
+            assert invalid.status_code == 409
+            assert invalid.json()["error"]["type"] == "invalid_previous_response"
         assert not FakeSession.instances
     asyncio.run(run())
 

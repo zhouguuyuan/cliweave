@@ -1,6 +1,7 @@
 """Responses/Chat 与 Messages 的显式文本、客户端工具适配；不伪造隐藏状态。"""
 from __future__ import annotations
 
+import codecs
 import json
 import time
 import uuid
@@ -38,13 +39,28 @@ def parse_arguments(value):
     return result
 
 
+def user_identity(body):
+    metadata = body.get("metadata", {})
+    if not isinstance(metadata, dict):
+        raise ProtocolError("metadata 须为对象")
+    user = body.get("user") or metadata.get("user_id")
+    if user is not None and not isinstance(user, str):
+        raise ProtocolError("会话 user/user_id 须为字符串")
+    return user
+
+
 def normalize(body, protocol):
     if not isinstance(body, dict):
         raise ProtocolError("请求须为 JSON 对象")
     if body.get("previous_response_id") or body.get("conversation"):
         raise ProtocolError("不支持 previous_response_id 或服务端 conversation；请传完整有序历史")
-    if body.get("background") or body.get("store") is True:
-        raise ProtocolError("不支持后台或服务端持久化 Responses；请使用 store=false")
+    if body.get("background"):
+        raise ProtocolError("不支持后台 Responses")
+    if type(body.get("store", False)) is not bool:
+        raise ProtocolError("store 须为布尔值")
+    stream_options = body.get("stream_options", {})
+    if not isinstance(stream_options, dict) or type(stream_options.get("include_usage", False)) is not bool:
+        raise ProtocolError("stream_options.include_usage 须为布尔值")
     if (body.get("response_format", {}).get("type", "text") != "text"
             or body.get("text", {}).get("format", {}).get("type", "text") != "text"):
         raise ProtocolError("暂不支持强制结构化输出格式")
@@ -88,7 +104,10 @@ def normalize(body, protocol):
         result["tool_choice"] = {"type": "any" if choice == "required" else choice}
     elif isinstance(choice, dict):
         spec = choice.get("function", choice)
-        result["tool_choice"] = {"type": "tool", "name": spec.get("name")}
+        name = spec.get("name")
+        if spec.get("namespace"):
+            name = spec["namespace"] + "/" + name
+        result["tool_choice"] = {"type": "tool", "name": name}
     else:
         raise ProtocolError("tool_choice 无效")
     system = []
@@ -116,14 +135,14 @@ def normalize(body, protocol):
             result["messages"].append({"role": "assistant", "content": [{"type": "tool_use", "id": item.get("call_id"), "name": tool_name, "input": args}]})
         elif kind in {"function_call_output", "custom_tool_call_output"} or role == "tool":
             result["messages"].append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": item.get("call_id", item.get("tool_call_id")),
-                                                                            "content": text_content(item.get("output", item.get("content", "")))}]})
+                                                                            "content": text_content(item.get("output", item.get("content", ""))), "is_error": item.get("is_error", False)}]})
         elif kind == "message" and role in {"user", "assistant", "system", "developer"}:
             raw_content = item.get("content", "")
             if raw_content is None and role == "assistant" and item.get("tool_calls"):
                 raw_content = ""
             content = text_content(raw_content)
             if role in {"system", "developer"}:
-                system.append(content if isinstance(content, str) else "\n".join(b["text"] for b in content))
+                result["messages"].append({"role": "system", "content": content, "cliweave_original_role": role})
             else:
                 if role == "assistant" and item.get("tool_calls"):
                     content = [{"type": "text", "text": content}] if isinstance(content, str) and content else list(content or [])
@@ -135,15 +154,19 @@ def normalize(body, protocol):
             raise ProtocolError("不支持该历史条目；不能导入隐藏推理、缓存或服务端工具状态")
     # Responses 的多个函数输出属于同一个用户回合，合并后供会话匹配使用。
     merged = []
+    def tool_only(message):
+        kind = "tool_use" if message["role"] == "assistant" else "tool_result" if message["role"] == "user" else None
+        return isinstance(message["content"], list) and bool(message["content"]) and all(b.get("type") == kind for b in message["content"])
     for message in result["messages"]:
-        if merged and message["role"] == merged[-1]["role"] and isinstance(message["content"], list) and isinstance(merged[-1]["content"], list):
+        if merged and message["role"] == merged[-1]["role"] and tool_only(message) and tool_only(merged[-1]):
             merged[-1]["content"].extend(message["content"])
         else:
             merged.append(message)
     result["messages"] = merged
     result["system"] = "\n\n".join(system)
-    if isinstance(body.get("user"), str):
-        result["metadata"] = {"user_id": body["user"]}
+    user = user_identity(body)
+    if user is not None:
+        result["metadata"] = {"user_id": user}
     effort = body.get("reasoning", {}).get("effort") if isinstance(body.get("reasoning", {}), dict) else None
     if effort:
         result["output_config"] = {"effort": effort}
@@ -175,12 +198,26 @@ def response_base(model):
             "status": "in_progress", "output": [], "error": None, "incomplete_details": None, "store": False, "parallel_tool_calls": False}
 
 
+def openai_usage(raw):
+    raw = raw if isinstance(raw, dict) else {}
+    counts = {key: raw.get(key, 0) for key in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")}
+    counts = {k: v if type(v) is int and v >= 0 else 0 for k, v in counts.items()}
+    result = {"input_tokens": counts["input_tokens"] + counts["cache_read_input_tokens"] + counts["cache_creation_input_tokens"],
+              "output_tokens": counts["output_tokens"]}
+    result["total_tokens"] = result["input_tokens"] + result["output_tokens"]
+    if "cache_read_input_tokens" in raw:
+        result["input_tokens_details"] = {"cached_tokens": counts["cache_read_input_tokens"]}
+    if type(raw.get("reasoning_tokens")) is int and raw["reasoning_tokens"] >= 0:
+        result["output_tokens_details"] = {"reasoning_tokens": raw["reasoning_tokens"]}
+    return result
+
+
 def finish_response(base, payload, custom):
-    usage = payload.get("usage", {})
+    usage = openai_usage(payload.get("usage"))
     status = "incomplete" if payload.get("stop_reason") == "max_tokens" else "completed"
     return {**base, "status": status, "output": [response_item(b, i, custom) for i, b in enumerate(payload["content"])],
             "incomplete_details": {"reason": "max_output_tokens"} if status == "incomplete" else None,
-            "usage": {**usage, "total_tokens": usage.get("input_tokens", 0) + usage.get("output_tokens", 0)}}
+            "usage": usage}
 
 
 def finish_chat(payload):
@@ -189,26 +226,41 @@ def finish_chat(payload):
     message = {"role": "assistant", "content": "".join(b["text"] for b in payload["content"] if b["type"] == "text") or None}
     if calls:
         message["tool_calls"] = calls
-    usage = payload.get("usage", {})
+    usage = openai_usage(payload.get("usage"))
+    details = {}
+    if "input_tokens_details" in usage:
+        details["prompt_tokens_details"] = usage["input_tokens_details"]
+    if "output_tokens_details" in usage:
+        details["completion_tokens_details"] = usage["output_tokens_details"]
     return {"id": "chatcmpl_" + uuid.uuid4().hex, "object": "chat.completion", "created": int(time.time()), "model": payload["model"],
             "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else "length" if payload.get("stop_reason") == "max_tokens" else "stop"}],
             "usage": {"prompt_tokens": usage.get("input_tokens", 0), "completion_tokens": usage.get("output_tokens", 0),
-                      "total_tokens": usage.get("input_tokens", 0) + usage.get("output_tokens", 0)}}
+                      "total_tokens": usage["total_tokens"], **details}}
 
 
 async def message_events(response):
     buffer = ""
+    decoder = codecs.getincrementaldecoder("utf-8")()
     async for chunk in response.body_iterator:
-        buffer += chunk.decode() if isinstance(chunk, bytes) else chunk
+        buffer += decoder.decode(chunk) if isinstance(chunk, bytes) else chunk
+        buffer = buffer.replace("\r\n", "\n")
+        if len(buffer.encode()) > LIMIT:
+            raise ProtocolError("上游 SSE 帧超过大小限制")
         while "\n\n" in buffer:
             frame, buffer = buffer.split("\n\n", 1)
-            data = "\n".join(line[6:] for line in frame.splitlines() if line.startswith("data: "))
+            data = "\n".join(line[5:].lstrip(" ") for line in frame.splitlines() if line.startswith("data:"))
             if data:
-                yield json.loads(data)
+                event = json.loads(data)
+                if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                    raise ProtocolError("上游 SSE 事件结构无效")
+                yield event
+    decoder.decode(b"", final=True)
+    if buffer.strip():
+        raise ProtocolError("上游 SSE 在完整帧结束前断开")
 
 
-async def translate_stream(response, protocol, model, custom):
-    base = response_base(model)
+async def translate_stream(response, protocol, model, custom, *, base=None, on_complete=None, include_usage=False):
+    base = base or response_base(model)
     payload = {"model": model, "content": [], "usage": {}, "stop_reason": None}
     fragments, item_ids, tool_indices = {}, {}, {}
     sequence = 0
@@ -297,16 +349,32 @@ async def translate_stream(response, protocol, model, custom):
                     final = finish_response(base, payload, custom)
                     for i, item in enumerate(final["output"]):
                         item["id"] = item_ids[i]
+                    if on_complete:
+                        on_complete(final)
                     yield encode("response." + final["status"], response=final)
                 else:
                     yield chat({}, "tool_calls" if tool_indices else "length" if payload["stop_reason"] == "max_tokens" else "stop")
+                    if include_usage:
+                        yield "data: " + json.dumps({"id": base["id"].replace("resp_", "chatcmpl_"), "object": "chat.completion.chunk",
+                            "created": base["created_at"], "model": model, "choices": [], "usage": finish_chat(payload)["usage"]}) + "\n\n"
                     yield "data: [DONE]\n\n"
                 return
+        raise ProtocolError("上游在 message_stop 前断开")
+    except (ValueError, KeyError, TypeError, OSError, UnicodeError):
+        error = {"type": "protocol_conversion_error", "message": "上游流不完整或无法保真转换；未返回成功终态"}
+        if protocol == "responses":
+            yield encode("response.failed", response={**base, "status": "failed", "error": error})
+        else:
+            yield "data: " + json.dumps({"error": error}, ensure_ascii=False) + "\n\n"
     finally:
         await response.body_iterator.aclose()
 
 
 def install_protocols(app, execute, request_error):
+    from .response_history import HistoryError, ResponseHistory
+    history = ResponseHistory()
+    app.state.response_history = history
+
     async def handle(request, protocol):
         raw = bytearray()
         async for chunk in request.stream():
@@ -315,15 +383,36 @@ def install_protocols(app, execute, request_error):
             raw.extend(chunk)
         try:
             body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ProtocolError("请求须为 JSON 对象")
+            owner = request.headers.get("x-session-id") or user_identity(body)
+            if protocol == "responses":
+                body = history.expand(body, owner)
             normalized, custom = normalize(body, protocol)
+            if len(json.dumps(normalized, ensure_ascii=False).encode()) > LIMIT:
+                raise request_error(413, "request_too_large", "展开后的有序历史超过8MiB；未启动模型")
+        except HistoryError as exc:
+            raise request_error(409, "invalid_previous_response", str(exc)) from exc
+        except request_error:
+            raise
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             raise request_error(400, "invalid_request_error", str(exc) if isinstance(exc, ProtocolError) else "协议请求格式无效") from exc
+        base = response_base(normalized["model"])
+        base["store"] = protocol == "responses" and body.get("store") is True
+        def completed(output):
+            output["store"] = bool(history.save(body, output, owner))
+            if body.get("store") is True:
+                output["metadata"] = {"cliweave_history": "memory-visible-only", "cliweave_history_ttl_seconds": "900"}
         response = await execute(request, normalized)
         if isinstance(response, StreamingResponse):
-            return StreamingResponse(translate_stream(response, protocol, normalized["model"], custom),
-                                     media_type="text/event-stream", headers=dict(response.headers))
+            return StreamingResponse(translate_stream(response, protocol, normalized["model"], custom, base=base,
+                on_complete=completed if protocol == "responses" else None,
+                include_usage=body.get("stream_options", {}).get("include_usage", False)),
+                media_type="text/event-stream", headers=dict(response.headers))
         payload = json.loads(response.body)
-        output = finish_response(response_base(normalized["model"]), payload, custom) if protocol == "responses" else finish_chat(payload)
+        output = finish_response(base, payload, custom) if protocol == "responses" else finish_chat(payload)
+        if protocol == "responses":
+            completed(output)
         return JSONResponse(output, headers={k: v for k, v in response.headers.items() if k.lower() not in {"content-length", "content-type"}})
 
     @app.post("/v1/responses")

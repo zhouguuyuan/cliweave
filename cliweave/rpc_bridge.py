@@ -23,8 +23,9 @@ def history_prompt(body):
 
 
 class RPCBridgeSession(ClaudeBridgeSession):
-    def __init__(self, target, timeout=600):
-        super().__init__(target, timeout)
+    def __init__(self, target, timeout=600, **host):
+        super().__init__(target, timeout, **host)
+        self.host_connection = host.get("connection")
         self._requests = {}
         self._sequence = 0
         self._native_done = False
@@ -40,7 +41,7 @@ class RPCBridgeSession(ClaudeBridgeSession):
         prompt = history_prompt(body)
         self.tools = body.get("tools", [])
         self.choice = body.get("tool_choice", {"type": "auto"})
-        self._names = {f"t{i}": tool for i, tool in enumerate(self.tools)
+        self._names = {f"t{i}": self.tool_adapter(tool) for i, tool in enumerate(self.tools)
                        if self.choice["type"] != "none" and (self.choice["type"] != "tool" or tool["name"] == self.choice.get("name"))}
         self._tmp = tempfile.TemporaryDirectory(prefix="cliweave-rpc-")
         return prompt

@@ -1,0 +1,184 @@
+"""只读原生额度适配；不读取凭据、不兑换重置额度、不调用供应商私有 HTTP。"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import math
+import os
+import shutil
+import signal
+import tempfile
+import time
+from dataclasses import replace
+from datetime import datetime
+
+from . import native
+from .accounts import PROVIDERS
+
+
+class NativeQuotaError(ValueError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
+def prepare_account_session(account, cwd, model=None):
+    session = native.prepare_session(PROVIDERS[account.provider], cwd, model)
+    return replace(session, environment={**session.environment, **account.environment})
+
+
+def number(value, low=0, high=100):
+    return value if type(value) in {int, float} and math.isfinite(value) and low <= value <= high else None
+
+
+def timestamp(value):
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value)
+            return parsed.timestamp() if parsed.tzinfo is not None else None
+        except ValueError:
+            return None
+    return number(value, 0, 10**12)
+
+
+def snapshot(source, windows=None, **extra):
+    return {"source": source, "status": "known" if windows else "unknown", "checked_at": time.time(),
+            "windows": windows or [], **extra}
+
+
+def codex_quota(value):
+    buckets = value.get("rateLimitsByLimitId")
+    if not isinstance(buckets, dict) or not buckets:
+        single = value.get("rateLimits")
+        buckets = {single.get("limitId") or "codex": single} if isinstance(single, dict) else {}
+    windows, plan = [], None
+    for key, bucket in buckets.items():
+        if not isinstance(bucket, dict):
+            continue
+        plan = bucket.get("planType") if isinstance(bucket.get("planType"), str) else plan
+        for name in ("primary", "secondary"):
+            window = bucket.get(name)
+            if not isinstance(window, dict):
+                continue
+            used = number(window.get("usedPercent"))
+            if used is not None:
+                windows.append({"id": f"{key}/{name}", "name": f"{key} / {name}", "used_percent": used,
+                    "remaining_percent": 100 - used, "resets_at": timestamp(window.get("resetsAt")),
+                    "duration_minutes": number(window.get("windowDurationMins"), 1, 10**7),
+                    "scope": "account" if key == "codex" else "meter"})
+    allowed = value.get("ordinaryUsageAllowed")
+    credits = value.get("rateLimitResetCredits")
+    return snapshot("codex:account/rateLimits/read", windows, plan=plan,
+        ordinary_usage_allowed=allowed if type(allowed) is bool else None,
+        reset_credits_available=credits.get("availableCount") if isinstance(credits, dict) and type(credits.get("availableCount")) is int else None,
+        provider_reset_supported=False)
+
+
+def agy_quota(value):
+    command = value.get("command", {})
+    if value.get("status") != "SUCCESS" or command.get("name") != "usage":
+        return snapshot("agy:usage", error="invalid_native_usage_envelope")
+    groups = command.get("data", {}).get("groups")
+    buckets = []
+    if isinstance(groups, dict):
+        buckets = [{"id": k, **v} for k, v in groups.items() if isinstance(v, dict)]
+    elif isinstance(groups, list):
+        for group in groups:
+            if isinstance(group, dict):
+                buckets.extend(group.get("buckets", [group]))
+    windows = []
+    for bucket in buckets:
+        if not isinstance(bucket, dict) or not isinstance(bucket.get("id"), str):
+            continue
+        remaining = number(bucket.get("remaining_fraction"), 0, 1)
+        if bucket.get("disabled") is True:
+            remaining = 0
+        if remaining is not None:
+            windows.append({"id": bucket["id"], "name": bucket["id"], "remaining_percent": round(remaining * 100, 4),
+                "used_percent": round((1 - remaining) * 100, 4), "resets_at": timestamp(bucket.get("reset_time")),
+                "scope": "meter", "disabled": bucket.get("disabled") is True})
+    return snapshot("agy:usage", windows, provider_reset_supported=False)
+
+
+def decode_usage(raw):
+    # 原生 CLI 可能先输出状态行，随后才输出 JSON；只接受 usage 命令封装，绝不解析模型余额文本。
+    text = raw.decode("utf-8")
+    decoder = json.JSONDecoder()
+    for index, char in enumerate(text):
+        if char == "{":
+            try:
+                value, _ = decoder.raw_decode(text[index:])
+            except ValueError:
+                continue
+            if isinstance(value, dict) and value.get("command", {}).get("name") == "usage":
+                return value
+    raise ValueError("没有原生 usage 命令结果")
+
+
+async def query_quota(account):
+    if account.provider == "claude":
+        return snapshot("claude:native_events", status="unsupported", error="readonly_quota_command_unavailable",
+                        message="原生 CLI 未提供已验证的只读额度命令；生成回合中的原生 rate_limit_event 将更新观测值。")
+    with tempfile.TemporaryDirectory(prefix="cliweave-quota-") as cwd:
+        if account.provider == "codex":
+            from .codex_auth import CodexRPC
+            rpc = CodexRPC(prepare_account_session(account, cwd))
+            try:
+                await rpc.connect()
+                return codex_quota(await rpc.request("account/rateLimits/read", {}))
+            finally:
+                await rpc.close()
+        if account.directory:
+            return snapshot("agy:usage", status="unsupported", error="isolated_quota_command_unavailable",
+                            message="该版本 agy usage 未声明独立 app-data-dir 参数；不会借用默认账号的额度。")
+        executable = shutil.which("agy")
+        if not executable:
+            raise ValueError("未安装 agy")
+        process = await asyncio.create_subprocess_exec(executable, "usage", "--json", cwd=cwd,
+            env=dict(os.environ), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+        async def errors():
+            prefix = bytearray()
+            while chunk := await process.stderr.read(65536):
+                if len(prefix) < 8192:
+                    prefix.extend(chunk[:8192 - len(prefix)])
+            return bytes(prefix).lower()
+        stderr = asyncio.create_task(errors())
+        try:
+            async with asyncio.timeout(20):
+                raw = bytearray()
+                while chunk := await process.stdout.read(65536):
+                    raw.extend(chunk)
+                    if len(raw) > 1024 * 1024:
+                        raise ValueError("原生额度输出过大")
+                await process.wait()
+                if process.returncode:
+                    diagnostic = await stderr
+                    code = "native_eligibility_denied" if b"eligibility check failed" in diagnostic else "native_quota_unavailable"
+                    raise NativeQuotaError(code)
+                return agy_quota(decode_usage(bytes(raw)))
+        finally:
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    await asyncio.wait_for(process.wait(), 3)
+                except TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    await process.wait()
+            stderr.cancel()
+            await asyncio.gather(stderr, return_exceptions=True)
+
+
+def claude_observation(events):
+    windows = []
+    for info in events:
+        kind = info.get("rateLimitType")
+        utilization = number(info.get("utilization"), 0, 1)
+        if isinstance(kind, str):
+            windows.append({"id": kind, "name": kind, "used_percent": utilization * 100 if utilization is not None else None,
+                            "remaining_percent": (1 - utilization) * 100 if utilization is not None else None,
+                            "resets_at": timestamp(info.get("resetsAt")), "scope": "account",
+                            "status": info.get("status")})
+    return snapshot("claude:rate_limit_event", windows)

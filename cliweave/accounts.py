@@ -70,6 +70,15 @@ class Store:
                 CREATE TABLE IF NOT EXISTS accounts(
                     id TEXT PRIMARY KEY, provider TEXT NOT NULL, directory TEXT,
                     enabled INTEGER NOT NULL DEFAULT 1, created REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS account_settings(
+                    account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                    label TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]',
+                    priority INTEGER NOT NULL DEFAULT 0, weight INTEGER NOT NULL DEFAULT 1);
+                CREATE TABLE IF NOT EXISTS account_state(
+                    account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                    auth TEXT, auth_checked REAL, quota TEXT,
+                    cooldown_until REAL NOT NULL DEFAULT 0, last_error_code TEXT,
+                    last_error_at REAL, last_success_at REAL);
                 CREATE TABLE IF NOT EXISTS routes(
                     alias TEXT NOT NULL, account_id TEXT NOT NULL REFERENCES accounts(id),
                     model TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
@@ -142,8 +151,24 @@ class Store:
 
     def accounts(self):
         with self.db() as db:
-            return [{**dict(row), "enabled": bool(row["enabled"]), "authentication": "unknown", "generation_verified": False}
-                    for row in db.execute("SELECT * FROM accounts ORDER BY created,id")]
+            rows = db.execute("""SELECT a.*,s.label,s.tags,s.priority,s.weight,t.auth,t.auth_checked,t.quota,
+                t.cooldown_until,t.last_error_code,t.last_error_at,t.last_success_at FROM accounts a
+                LEFT JOIN account_settings s ON s.account_id=a.id LEFT JOIN account_state t ON t.account_id=a.id
+                ORDER BY a.created,a.id""").fetchall()
+        result = []
+        for row in rows:
+            value = dict(row)
+            value.update(enabled=bool(value["enabled"]), label=value["label"] or value["id"],
+                         tags=json.loads(value["tags"] or "[]"), priority=value["priority"] or 0, weight=value["weight"] or 1)
+            auth = json.loads(value.pop("auth") or "{}")
+            value["authentication"] = auth.get("status", "unknown") if time.time() - (value["auth_checked"] or 0) <= 300 else "unknown"
+            value["quota"] = json.loads(value["quota"] or "null")
+            if value["quota"]:
+                value["quota"]["stale"] = time.time() - value["quota"].get("checked_at", 0) > 300
+            value["cooldown_until"] = value["cooldown_until"] or 0
+            value["generation_verified"] = value["last_success_at"] is not None
+            result.append(value)
+        return result
 
     def enable(self, account_id, enabled):
         if type(enabled) is not bool:
@@ -183,10 +208,13 @@ class Store:
     def select(self, alias):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT r.*,a.provider,a.directory FROM routes r JOIN accounts a ON a.id=r.account_id
-                WHERE r.alias=? AND r.enabled=1 AND a.enabled=1 ORDER BY r.uses,a.id LIMIT 1""", (alias,)).fetchone()
+            candidates = db.execute("""SELECT r.*,a.provider,a.directory,t.quota,t.cooldown_until FROM routes r
+                JOIN accounts a ON a.id=r.account_id LEFT JOIN account_settings s ON s.account_id=a.id
+                LEFT JOIN account_state t ON t.account_id=a.id WHERE r.alias=? AND r.enabled=1 AND a.enabled=1
+                ORDER BY COALESCE(s.priority,0) DESC,CAST(r.uses AS REAL)/COALESCE(s.weight,1),a.id""", (alias,)).fetchall()
+            row = next((r for r in candidates if self._eligible(r)), None)
             if row is None:
-                raise ValueError("模型别名不存在或没有启用的账号")
+                raise ValueError("模型别名不存在，或账号已停用、处于本地冷却或原生额度限制中")
             db.execute("UPDATE routes SET uses=uses+1 WHERE alias=? AND account_id=?", (alias, row["account_id"]))
             return Target(row["model"], Account(row["account_id"], row["provider"], row["directory"]), alias)
 
@@ -198,6 +226,7 @@ class Store:
     def record(self, target, outcome, usage=None):
         usage = usage if isinstance(usage, dict) else {}
         tokens = [usage.get(k) if type(usage.get(k)) is int and usage[k] >= 0 else 0 for k in ("input_tokens", "output_tokens")]
+        tokens[0] += sum(usage[k] for k in ("cache_read_input_tokens", "cache_creation_input_tokens") if type(usage.get(k)) is int and usage[k] >= 0)
         with self.db() as db:
             known = int(all(type(usage.get(k)) is int and usage[k] >= 0 for k in ("input_tokens", "output_tokens")))
             db.execute("""INSERT INTO usage(account_id,alias,outcome,count,input_tokens,output_tokens,updated,known_usage_count)
@@ -210,6 +239,107 @@ class Store:
     def statistics(self):
         with self.db() as db:
             return [dict(r) for r in db.execute("SELECT * FROM usage ORDER BY account_id,alias,outcome")]
+
+    @staticmethod
+    def _eligible(row):
+        if (row["cooldown_until"] or 0) > time.time():
+            return False
+        quota = json.loads(row["quota"] or "null")
+        if not quota:
+            return True
+        if quota.get("ordinary_usage_allowed") is False:
+            return False
+        return not any(w.get("scope") == "account" and w.get("remaining_percent") == 0
+                       and (w.get("resets_at") or 0) > time.time() for w in quota.get("windows", []))
+
+    def configure_account(self, account_id, changes):
+        self.account(account_id)
+        if not isinstance(changes, dict) or set(changes) - {"label", "tags", "priority", "weight", "enabled"}:
+            raise ValueError("账号仅支持 label、tags、priority、weight、enabled")
+        if "label" in changes and (not isinstance(changes["label"], str) or not 0 <= len(changes["label"]) <= 120):
+            raise ValueError("label 须为最多120字文本；留空使用账号 ID")
+        if "tags" in changes and (not isinstance(changes["tags"], list) or len(changes["tags"]) > 16
+                or any(not isinstance(t, str) or not 1 <= len(t) <= 32 for t in changes["tags"])):
+            raise ValueError("tags 须为最多16个短文本标签")
+        for key, low, high in (("priority", -100, 100), ("weight", 1, 100)):
+            if key in changes and (type(changes[key]) is not int or not low <= changes[key] <= high):
+                raise ValueError(f"{key} 须为{low}–{high}整数")
+        if "enabled" in changes and type(changes["enabled"]) is not bool:
+            raise ValueError("enabled 必须为布尔值")
+        with self.db() as db:
+            db.execute("INSERT OR IGNORE INTO account_settings(account_id) VALUES(?)", (account_id,))
+            for key, value in changes.items():
+                if key == "enabled":
+                    db.execute("UPDATE accounts SET enabled=? WHERE id=?", (int(value), account_id))
+                else:
+                    db.execute(f"UPDATE account_settings SET {key}=? WHERE account_id=?",
+                               (json.dumps(value, ensure_ascii=False) if key == "tags" else value, account_id))
+
+    def save_auth(self, account_id, value):
+        self.account(account_id)
+        safe = {"status": value.get("status", "unknown"), "authentication_status": value.get("authentication_status")}
+        with self.db() as db:
+            db.execute("""INSERT INTO account_state(account_id,auth,auth_checked) VALUES(?,?,?) ON CONFLICT(account_id)
+                DO UPDATE SET auth=excluded.auth,auth_checked=excluded.auth_checked""", (account_id, json.dumps(safe), time.time()))
+
+    def save_quota(self, account_id, value):
+        self.account(account_id)
+        with self.db() as db:
+            old = db.execute("SELECT quota FROM account_state WHERE account_id=?", (account_id,)).fetchone()
+            previous = json.loads(old[0] or "null") if old else None
+            if previous and previous.get("ordinary_usage_allowed") is False and value.get("ordinary_usage_allowed") is None:
+                value = {**value, "ordinary_usage_allowed": False}
+            if value.get("status") != "known" and previous and previous.get("windows"):
+                value = {**previous, "refresh_error": value.get("error", value.get("status")), "refresh_attempt_at": time.time()}
+            db.execute("""INSERT INTO account_state(account_id,quota) VALUES(?,?) ON CONFLICT(account_id)
+                DO UPDATE SET quota=excluded.quota""", (account_id, json.dumps(value, ensure_ascii=False)))
+        return value
+
+    def observe_session(self, session):
+        if getattr(session, "rate_limits", None) and session.target.account.provider == "claude":
+            from .quotas import claude_observation
+            with self.db() as db:
+                exists = db.execute("SELECT 1 FROM accounts WHERE id=?", (session.target.account.id,)).fetchone()
+            if exists:
+                self.save_quota(session.target.account.id, claude_observation(session.rate_limits))
+
+    def note_result(self, target, *, error=None, success=False):
+        code = error.get("error", {}).get("code") if isinstance(error, dict) else None
+        code = code[:96] if isinstance(code, str) else None
+        reset = error.get("resets_at") if isinstance(error, dict) else None
+        quota_error = code in {"rate_limit", "rate_limit_error", "native_quota_rejected"}
+        until = (reset if type(reset) in {int, float} and reset > time.time() else time.time() + 60) if quota_error else 0
+        with self.db() as db:
+            db.execute("INSERT OR IGNORE INTO account_state(account_id) SELECT id FROM accounts WHERE id=?", (target.account.id,))
+            if success:
+                db.execute("UPDATE account_state SET last_success_at=?,cooldown_until=0 WHERE account_id=?", (time.time(), target.account.id))
+            elif code:
+                db.execute("UPDATE account_state SET last_error_code=?,last_error_at=?,cooldown_until=MAX(cooldown_until,?) WHERE account_id=?",
+                           (code, time.time(), until, target.account.id))
+
+    def bulk(self, account_ids, action):
+        if (not isinstance(account_ids, list) or not 1 <= len(account_ids) <= 100
+                or any(not isinstance(v, str) for v in account_ids) or len(set(account_ids)) != len(account_ids)):
+            raise ValueError("请选择1–100个不同账号")
+        if action not in {"enable", "disable", "reset_state", "reset_usage", "remove"}:
+            raise ValueError("未知批量动作")
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if any(not db.execute("SELECT 1 FROM accounts WHERE id=?", (value,)).fetchone() for value in account_ids):
+                raise ValueError("选择中存在已移除的账号；未应用任何动作")
+            for account_id in account_ids:
+                if action in {"enable", "disable"}:
+                    db.execute("UPDATE accounts SET enabled=? WHERE id=?", (int(action == "enable"), account_id))
+                elif action == "reset_state":
+                    # 只清除本地错误/冷却与选路计数，不清除供应商额度或重新启用账号。
+                    db.execute("UPDATE account_state SET cooldown_until=0,last_error_code=NULL,last_error_at=NULL WHERE account_id=?", (account_id,))
+                    db.execute("UPDATE routes SET uses=0 WHERE account_id=?", (account_id,))
+                elif action == "reset_usage":
+                    db.execute("DELETE FROM usage WHERE account_id=?", (account_id,))
+                else:
+                    db.execute("DELETE FROM routes WHERE account_id=?", (account_id,))
+                    db.execute("DELETE FROM accounts WHERE id=?", (account_id,))
+        return {"action": action, "affected": len(account_ids), "provider_limits_reset": False, "native_credentials_deleted": False}
 
     def export(self):
         return json.dumps({"accounts": self.accounts(), "routes": self.routes()}, ensure_ascii=False)

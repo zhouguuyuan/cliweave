@@ -23,7 +23,7 @@ def test_namespaced_tool_ids_names_and_raw_input_roundtrip(kind):
         assert restored["arguments"] == '{"path": "test"}'
 
 
-@pytest.mark.parametrize("extra", [{"store": True}, {"background": True}, {"n": 2},
+@pytest.mark.parametrize("extra", [{"store": "yes"}, {"background": True}, {"n": 2},
     {"text": {"format": {"type": "json_schema"}}}, {"response_format": {"type": "json_object"}},
     {"modalities": ["audio"]}, {"tools": [{"type": "web_search"}]}])
 def test_unsupported_semantics_are_not_silently_dropped(extra):

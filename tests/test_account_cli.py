@@ -26,6 +26,25 @@ def test_isolated_account_login_discovery_and_remove(tmp_path, monkeypatch, caps
     assert "native_credentials_deleted" in capsys.readouterr().out
 
 
+def test_quota_and_local_resets_do_not_reset_provider_or_enable_account(tmp_path, monkeypatch, capsys):
+    store = Store(tmp_path)
+    store.add_account("work", "codex")
+    store.enable("work", False)
+    async def quota(account):
+        return {"source": "codex", "status": "known", "checked_at": 123,
+                "ordinary_usage_allowed": False, "windows": []}
+    monkeypatch.setattr("cliweave.quotas.query_quota", quota)
+    args = ["account", "--home", str(tmp_path)]
+    assert cli.main([*args, "quota", "work"]) == 0
+    capsys.readouterr()
+    assert cli.main([*args, "reset-state", "work"]) == 0
+    assert cli.main([*args, "reset-usage", "work"]) == 0
+    row = Store(tmp_path).accounts()[0]
+    assert row["enabled"] is False
+    assert row["quota"]["ordinary_usage_allowed"] is False
+    assert row["quota"]["checked_at"] == 123
+
+
 @pytest.mark.parametrize("client", ["claude", "codex"])
 def test_frontend_uses_native_permissions_without_leaking_key_in_argv(tmp_path, monkeypatch, client):
     store = Store(tmp_path / "state")

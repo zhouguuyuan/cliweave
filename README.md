@@ -2,7 +2,7 @@
 
 **官方 CLI 自持认证，前端自持工具和审批。不是订阅凭据反向代理。**
 
-CliWeave 通过本机未修改的 **Claude Code、Codex、agy** 原生客户端提供模型后端，向前端开放 **Anthropic Messages、OpenAI Responses、Chat Completions** 文本和客户端工具接口。Claude Code/Codex 前端可按模型别名选择不同原生后端，保留前端工具和审批。支持原生账号目录登记、隔离登录、启停、模型路由、请求开始前的账号轮换、使用统计与本机 Web 控制台。
+CliWeave 通过本机未修改的 **Claude Code、Codex、agy** 原生客户端提供模型后端，向前端开放 **Anthropic Messages、OpenAI Responses、Chat Completions** 文本和客户端工具接口。Claude Code/Codex 前端可按模型别名选择不同原生后端，保留前端工具和审批。支持原生账号目录登记、隔离登录、标签与权重、批量启停、原生额度窗口、本地状态清除、模型路由、请求开始前的账号选择、使用统计与本机 Web 控制台。
 
 这是原生进程桥，不是提取订阅令牌后自行请求供应商的代理。Gemini CLI 仍仅支持原生终端接入；agy 作为模型后端，不声称兼容其私有前端协议。完整边界与开源参考见 [互通设计](docs/interoperability.md)。
 
@@ -75,12 +75,19 @@ cliweave account add work-claude --provider claude --directory /absolute/native/
 cliweave route set coding --account work-codex --model gpt-5.6-luna
 cliweave account disable work-codex
 cliweave account enable work-codex
+cliweave account quota work-codex       # 原生只读额度，不提交推理
+cliweave account reset-state work-codex # 仅清本地错误、冷却和路由计数
+cliweave account reset-usage work-codex # 仅清所选账号的本地聚合统计
 cliweave account remove work-codex
 ```
 
 支持 `claude`、`codex`、`agy`。同一供应商的默认目录只能登记一次，不能把重复引用冒充多个账号。Claude 使用 `CLAUDE_CONFIG_DIR`，Codex 使用 `CODEX_HOME`，agy 使用原生 `--app-data-dir`；不改变宿主 HOME。删除登记同时移除路由，但不删除原生目录或退出登录。启停不影响已开始的工具会话。`check` 不验证推理/额度；agy 没有只读登录状态命令时明确返回 unknown，不触发交互登录。
 
-管理 API 位于 `/v0/management`：`accounts` 列表/登记、账号 PATCH 启停/DELETE 移除、`accounts/{id}/check`、`accounts/{id}/models`、`routes` 配置、`usage` 与 `capabilities`。管理 API 不接收订阅 token，不提供任意文件读取或任意命令执行。使用统计仅聚合账号、别名、结果和已报告 token；`known_usage_count` 区分未报告用量，不能把未知消耗解释成零。
+控制台提供账号搜索/标签/供应商筛选、编辑优先级与权重、每批最多 100 个账号的原子启停/移除/本地重置，以及逐账号只读额度刷新。认证观测与额度超过 5 分钟会标记过期/未知；历史生成成功单独显示时间，不冒充当前可用。停用、供应商明确禁止普通用量及有效账号级耗尽窗口不会被新请求选中。新请求按优先级与使用次数/权重选择；不因单个模型窗口耗尽擅自封锁整个账号。
+
+额度来源不同：Codex 使用原生 `account/rateLimits/read`；默认 agy 使用 `agy usage --json`，独立 agy profile 暂无已验证的只读入口；Claude 使用真实回合的结构化 `rate_limit_event` 观测，没有已验证的主动只读查询。未知百分比不画成满额或空额；刷新失败保留旧窗口及失败标记。供应商重置时间/可用 reset credits 只展示，不兑换。**清除本地状态不会重置供应商额度，也不会重新启用停用账号。**
+
+管理 API 位于 `/v0/management`：`accounts` 列表/登记、账号 PATCH 设置/DELETE 移除、`accounts/bulk`、`accounts/{id}/check`、`accounts/{id}/quota`、`accounts/{id}/models`、`routes` 配置、`overview`、`usage` 与 `capabilities`。管理 API 不接收订阅 token，不提供任意文件读取或任意命令执行。使用统计仅聚合账号、别名、结果和已报告 token；`known_usage_count` 区分未报告用量，不能把未知消耗解释成零。
 
 ### 适配其他网关
 
@@ -93,20 +100,23 @@ cliweave account remove work-codex
 | Chat Completions | `POST /v1/chat/completions` | 文本、function tools、JSON/SSE |
 | 模型目录 | `GET /v1/models` | 仅已登记且存在启用账号的别名 |
 
-不是完整供应商 API 实现。Claude 的 token 上限交给原生 CLI 设置；当前 Codex/agy 接口没有对应的精确输出 token 上限参数，`max_tokens`/`max_output_tokens` 仅作为模型指令提示，并通过 `x-cliweave-token-limit: advisory` 明示，不能把它当成硬性消费预算。超时和进程清理仍强制执行。Responses 的 custom 工具以 `input` 字符串中继，不自行校验 grammar。客户端须把完整有序历史、工具定义和结果传回，并透传工具 ID；不支持 `previous_response_id` 或服务端 conversation。`metadata.user_id`/`user` 或 `x-session-id` 若提供，工具续接中须保持一致。工具 ID、输出项 ID 与 SSE 顺序保留，不把失败流转成正常完成。
+不是完整供应商 API 实现。Claude 的 token 上限交给原生 CLI 设置；当前 Codex/agy 接口没有对应的精确输出 token 上限参数，`max_tokens`/`max_output_tokens` 仅作为模型指令提示，并通过 `x-cliweave-token-limit: advisory` 明示，不能把它当成硬性消费预算。超时和进程清理仍强制执行。Responses 的 custom 工具以 `input` 字符串中继，不自行校验 grammar。客户端可把完整有序历史、工具定义和结果传回，并透传工具 ID。Responses 也支持显式 `store: true` 后使用 `previous_response_id`：仅保存可见输入/输出的进程内历史，默认关闭，最长 900 秒、128 条、总计 32 MiB，可能提前逐出；重启即丢失。仅同会话所有者、同模型别名可续接，不继承本轮 instructions/工具配置，不保存隐藏推理或供应商缓存；未保存/已过期返回 409 `invalid_previous_response`。不支持服务端 conversation。`metadata.user_id`/`user` 或 `x-session-id` 若提供，工具续接中须保持一致。工具 ID、输出项 ID 与 SSE 顺序保留，不把失败流转成正常完成。
 
 额度回退由宿主管理；只在本轮未输出时处理明确的 429，不对认证、权限、中途 SSE error 或未知终态自动重放。只配置原来已授权的目标，不因桥接加入新的付费渠道。
 
 ### Orchestra 插件
 
-CliWeave 提供 `orchestra.native_backends` 的 `claude-official` entry point 和 `cliweave.orchestra.ClaudeBridgeSession`。Orchestra 保留池、费用准入、HTTP 后继及工具执行；插件只持有原生连接和回合。
+CliWeave 提供 `orchestra.native_backends` 的 `claude-official` / `codex-official` entry points、兼容的 `ClaudeBridgeSession` 和新的 `cliweave.orchestra.session_for`。Orchestra 保留池、费用准入、HTTP 后继及工具执行；插件只持有原生连接和回合。其他宿主可使用不依赖 FastAPI/Orchestra 的 [通用插件 API](docs/plugins.md)。
 
 安装 CliWeave wheel 与支持该插件的 Orchestra 版本，然后在实例候选配置中设置：
 
 ```yaml
 settings:
-  native_claude_bridge: true
+  native_cliweave_bridge: true # 需要包含多后端适配的 Orchestra；默认关闭
+  # native_claude_bridge: true # 旧版开关仍仅开启 Claude，向后兼容
 ```
+
+新宿主适配只接 `claude-official` / `codex-official`；agy 的 SeatMux 自动账号池继续由原宿主管理，不能偷换成本机默认账号。CliWeave 版本不能单独证明宿主已安装适配；部署前检查宿主版本及开关支持，不向旧运行配置盲目加入新开关。
 
 使用实例既有的 `orchestra publish` 流程发布，不直接覆盖运行配置。默认 `orchestra super` 将前端连接到完整 Super 池；显式 `--target`/`--channel` 仍是单目标入口。未启用开关时，不把 CLI-only 目标冒充可用 HTTP 模型。
 
@@ -115,6 +125,8 @@ settings:
 - CLI 进程在一次对话的连续工具轮之间保留；流断开、错误、最终退出或等待工具超时会清理自有进程组及临时 socket。
 - `toolu_cw_` ID 必须匹配存活会话。进程重启后拒绝这些未完成工具结果，不重新启动任务来伪装无缝恢复。
 - 已完成的外部工具历史可以导入，但这是有序文本/JSON 历史导入，不是隐藏推理状态、原始 Messages 字节或缓存状态迁移。
+- 复制主历史的只读侧问必须包含完整配对的工具历史、新的独立 user 文本，并清空工具或设置 `tool_choice: none`；它使用独立原生进程，不唤醒、消费或取消主工具会话。仅提交工具结果而没有新问题，不能借此重放丢失调用。
+- 协议转换保留有序 developer/system、工具错误标记、namespace 工具选择、已报告缓存与 reasoning token；Chat `stream_options.include_usage` 支持最终用量块。UTF-8/SSE 截断或缺少原生成功终态时返回失败，不合成成功。
 - 暂不接受直接图片、文档、音频、视频历史；不把 base64 文本化冒充视觉成功。独立服务不实现供应商服务端工具，宿主可注入自己的明确适配器。
 - 不支持跨进程共享会话；负载均衡须对活动工具轮保持同实例亲和。不要在活动原生工具轮中重启服务。
 - 原生 CLI 对 hooks、托管权限或组织策略的拒绝会保留，不使用其他账号/后端绕过。
@@ -135,9 +147,13 @@ python -m build
 ```bash
 python -m pytest -q tests/test_accounts.py tests/test_rpc_backends.py tests/test_interoperability.py
 python -m pytest -q tests/test_http_relay.py tests/test_account_cli.py
+python -m pytest -q tests/test_quota_management.py tests/test_protocol_fidelity.py tests/test_plugin_contract.py
+python -m pytest -q tests/test_readonly_isolation.py
 ```
 
-本轮真实验收：**真实 Claude Code 前端 → CliWeave Messages/路由 → 原生 Codex app-server → `OK`** 全链路成功，退出码 0、`is_error=false`、无权限拒绝。Codex 原生动态工具往返成功；真实 Claude Code/Codex 前端也已通过合成后端完成协议消费。本机独立浏览器已验证控制台登录、账号登记、路由保存与手机宽度布局。Claude 原生额度拒绝、agy 原生额度警告阻断了相应真实生成验收；agy 警告 + `end_turn` 不得计作成功，并有针对性回归测试。模型目录、登录状态或合成测试通过不代表所有组合真实上线。
+v0.2 真实验收：**真实 Claude Code 前端 → CliWeave Messages/路由 → 原生 Codex app-server → `OK`** 全链路成功，退出码 0、`is_error=false`、无权限拒绝。Codex 原生动态工具往返成功；真实 Claude Code/Codex 前端也已通过合成后端完成协议消费。本机独立浏览器已验证控制台登录、账号登记、路由保存与手机宽度布局。Claude 原生额度拒绝、agy 原生额度警告阻断了相应真实生成验收；agy 警告 + `end_turn` 不得计作成功，并有针对性回归测试。模型目录、登录状态或合成测试通过不代表所有组合真实上线。
+
+v0.3 增量验收：真实 Codex 后端通过 Responses `store: true` → `previous_response_id` 两轮流式请求，分别精确返回 `OK` / `DONE`，均有原生 token 用量；没有重试生成来排查界面问题。隔离浏览器通过额度读取、账号登记/编辑/筛选、批量停用/本地重置/显式启用、路由保存、统计数字和深色手机布局，无页面横向溢出或控制台异常。Orchestra 新适配通过合成 stdio 的同进程工具往返、正确渠道标记与旧开关回归；这不是生产部署证明。agy 的原生只读查询返回地区/资格拒绝，未绕过；Claude/agy 对应真实生成仍未通过本轮验收。
 
 ## 来源与许可
 

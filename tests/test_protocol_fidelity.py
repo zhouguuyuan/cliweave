@@ -1,0 +1,154 @@
+"""保护 harness 的顺序、工具身份、用量、SSE 边界与可见历史续接。"""
+import asyncio
+import json
+from types import SimpleNamespace
+from typing import ClassVar
+
+import httpx
+import pytest
+from fastapi.responses import StreamingResponse
+from test_server import FakeSession
+
+from cliweave import server
+from cliweave.codex_bridge import CodexBridgeSession
+from cliweave.protocols import (
+    finish_chat,
+    message_events,
+    normalize,
+    openai_usage,
+    translate_stream,
+)
+from cliweave.response_history import HistoryError, ResponseHistory
+
+
+def test_role_order_namespace_choice_and_tool_error_are_preserved():
+    body, _ = normalize({"model": "m", "messages": [
+        {"role": "user", "content": "first"}, {"role": "developer", "content": "new policy"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "id", "function": {"name": "run", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "id", "content": "denied", "is_error": True}]}, "chat")
+    assert [m["role"] for m in body["messages"]] == ["user", "system", "assistant", "user"]
+    assert body["messages"][1]["cliweave_original_role"] == "developer" and body["system"] == ""
+    assert body["messages"][-1]["content"][0]["is_error"] is True
+    body, _ = normalize({"model": "m", "input": "x", "tools": [{"type": "namespace", "name": "files", "tools": [
+        {"type": "function", "name": "read", "parameters": {"type": "object"}}]}],
+        "tool_choice": {"type": "function", "namespace": "files", "name": "read"}}, "responses")
+    assert body["tool_choice"]["name"] == "files/read"
+
+
+def test_cached_usage_is_not_lost_or_double_counted():
+    raw = {"input_tokens": 5, "cache_read_input_tokens": 10, "cache_creation_input_tokens": 2, "output_tokens": 3, "reasoning_tokens": 1}
+    result = openai_usage(raw)
+    assert result["input_tokens"] == 17 and result["total_tokens"] == 20
+    assert result["input_tokens_details"]["cached_tokens"] == 10
+    chat = finish_chat({"model": "m", "content": [], "usage": raw})
+    assert chat["usage"]["prompt_tokens"] == 17 and chat["usage"]["completion_tokens_details"]["reasoning_tokens"] == 1
+    async def run():
+        session = CodexBridgeSession(SimpleNamespace(model="m"))
+        await session.native_event({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"last": {
+            "inputTokens": 17, "cachedInputTokens": 10, "outputTokens": 3}}}})
+        assert session.usage["input_tokens"] == 7 and openai_usage(session.usage)["input_tokens"] == 17
+        await session.close()
+    asyncio.run(run())
+
+
+def test_sse_handles_split_utf8_crlf_and_rejects_truncation():
+    async def run():
+        row = {"type": "text", "text": "中文增量"}
+        raw = (": heartbeat\r\ndata:" + json.dumps(row, ensure_ascii=False) + "\r\n\r\n").encode()
+        async def bytes_():
+            for value in raw:
+                yield bytes([value])
+        assert [e async for e in message_events(StreamingResponse(bytes_()))] == [row]
+        async def cut():
+            yield b'event: message_start\ndata: {"type":"message_start"}\n\n'
+        frames = "".join([e async for e in translate_stream(StreamingResponse(cut()), "responses", "m", {})])
+        assert "response.failed" in frames and "response.completed" not in frames
+    asyncio.run(run())
+
+
+@pytest.fixture
+def app(monkeypatch):
+    class Capture(FakeSession):
+        bodies: ClassVar[list] = []
+        async def start(self, body):
+            self.bodies.append(body)
+            return await super().start(body)
+    FakeSession.mode = "text"
+    Capture.instances = []
+    monkeypatch.setattr(server, "ClaudeBridgeSession", Capture)
+    return server.create_app(), Capture
+
+
+def test_response_history_owner_and_visible_continuation(app):
+    gateway, capture = app
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(gateway), base_url="http://127.0.0.1", headers={"x-session-id": "owner"}) as c:
+            first = await c.post("/v1/responses", json={"model": "m", "input": "first", "store": True})
+            payload = first.json()
+            assert payload["store"] is True and payload["metadata"]["cliweave_history"] == "memory-visible-only"
+            second = await c.post("/v1/responses", json={"previous_response_id": payload["id"], "input": "second"})
+            assert second.status_code == 200, second.text
+            assert [m["role"] for m in capture.bodies[-1]["messages"]] == ["user", "assistant", "user"]
+            denied = await c.post("/v1/responses", json={"previous_response_id": payload["id"], "input": "other"}, headers={"x-session-id": "wrong"})
+            assert denied.status_code == 409 and len(capture.bodies) == 2
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("identity", ["user", "metadata"])
+def test_response_history_body_owner_matches_execution_scope(app, identity):
+    gateway, capture = app
+    def scope(user):
+        return {"user": user} if identity == "user" else {"metadata": {"user_id": user}}
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(gateway), base_url="http://127.0.0.1") as client:
+            first = await client.post("/v1/responses", json={"model": "m", "input": "first", "store": True, **scope("one")})
+            previous = first.json()["id"]
+            assert capture.bodies[-1]["metadata"]["user_id"] == "one"
+            denied = await client.post("/v1/responses", json={"previous_response_id": previous, "input": "other", **scope("two")})
+            assert denied.status_code == 409 and len(capture.bodies) == 1
+            accepted = await client.post("/v1/responses", json={"previous_response_id": previous, "input": "second", **scope("one")})
+            assert accepted.status_code == 200
+    asyncio.run(run())
+
+
+def test_response_history_tool_and_stream_continuation(app):
+    gateway, capture = app
+    async def run():
+        FakeSession.mode = "tool"
+        tool = {"type": "function", "name": "Read", "parameters": {"type": "object"}}
+        async with gateway.router.lifespan_context(gateway), httpx.AsyncClient(transport=httpx.ASGITransport(gateway), base_url="http://127.0.0.1") as c:
+            first = await c.post("/v1/responses", json={"model": "m", "input": "first", "store": True, "stream": True, "tools": [tool]})
+            rows = [json.loads(line[6:]) for line in first.text.splitlines() if line.startswith("data: ")]
+            result = rows[-1]["response"]
+            assert result["store"] is True
+            second = await c.post("/v1/responses", json={"previous_response_id": result["id"], "tools": [tool], "input": [
+                {"type": "function_call_output", "call_id": result["output"][0]["call_id"], "output": "tool result"}]})
+            assert second.status_code == 200, second.text
+            assert len(capture.instances) == 1 and capture.instances[0].sent[0]["id"] == "toolu_cw_synthetic"
+    asyncio.run(run())
+
+
+def test_chat_stream_requested_usage_chunk(app):
+    gateway, _ = app
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(gateway), base_url="http://127.0.0.1") as c:
+            response = await c.post("/v1/chat/completions", json={"model": "m", "messages": [{"role": "user", "content": "test"}],
+                "stream": True, "stream_options": {"include_usage": True}})
+            rows = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ") and "[DONE]" not in line]
+            assert rows[-1]["choices"] == [] and rows[-1]["usage"]["total_tokens"] == 10
+    asyncio.run(run())
+
+
+def test_history_eviction_expiry_and_store_false():
+    cache = ResponseHistory(max_entries=1)
+    body = {"model": "m", "input": "one", "store": True}
+    def response(key):
+        return {"id": key, "status": "completed", "output": [{"role": "assistant", "content": "answer"}]}
+    assert cache.save(body, response("a"), "owner")
+    assert cache.save(body, response("b"), "owner")
+    with pytest.raises(HistoryError):
+        cache.expand({"previous_response_id": "a", "input": "x"}, "owner")
+    cache.ttl = 0
+    with pytest.raises(HistoryError):
+        cache.expand({"previous_response_id": "b", "input": "x"}, "owner")
+    assert not cache.save({**body, "store": False}, response("c"), "owner")

@@ -13,7 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
-from .bridge import LIMIT, ClaudeBridgeSession, importable_history
+from .bridge import LIMIT, ClaudeBridgeSession, importable_history, readonly_snapshot
 
 
 class RequestError(ValueError):
@@ -67,6 +67,9 @@ def _validate(body):
             raise TypeError("客户端工具需要 input_schema")
         Draft202012Validator.check_schema(tool["input_schema"])
         names.add(tool["name"])
+    config = body.get("output_config", {})
+    if not isinstance(config, dict) or config.get("effort") is not None and not isinstance(config["effort"], str):
+        raise ValueError("output_config.effort 须为文本")
     choice = body.get("tool_choice", {"type": "auto"})
     if not isinstance(choice, dict) or choice.get("type") not in {"auto", "none", "any", "tool"}:
         raise ValueError("tool_choice 无效")
@@ -92,8 +95,12 @@ def _validate(body):
 
 def _usage(value):
     value = value if isinstance(value, dict) else {}
-    return {key: value[key] if type(value.get(key)) is int and value[key] >= 0 else 0
-            for key in ("input_tokens", "output_tokens")}
+    result = {key: value[key] if type(value.get(key)) is int and value[key] >= 0 else 0
+              for key in ("input_tokens", "output_tokens")}
+    for key in ("cache_read_input_tokens", "cache_creation_input_tokens", "reasoning_tokens"):
+        if type(value.get(key)) is int and value[key] >= 0:
+            result[key] = value[key]
+    return result
 
 
 def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=None, api_key=None, management_key=None):
@@ -167,9 +174,10 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
         except (ValueError, TypeError, KeyError, SchemaError) as exc:
             raise RequestError(400, "invalid_request_error", "请求格式无效；检查 messages、tools、system 和 token 上限") from exc
         scope = (body["model"], request.headers.get("x-session-id") or body.get("metadata", {}).get("user_id"))
+        snapshot = readonly_snapshot(body, results, tools, choice)
         ids = {b["tool_use_id"] for b in results}
-        matches = [(k, s) for k, (s, owner) in sessions.items() if results and owner == scope and s.pending == ids]
-        if results and len(matches) != 1 and not (
+        matches = [(k, s) for k, (s, owner) in sessions.items() if results and not snapshot and owner == scope and s.pending == ids]
+        if results and not snapshot and len(matches) != 1 and not (
                 not matches and importable_history(body, results) and not any(owner == scope for _, owner in sessions.values())):
             raise RequestError(409, "invalid_tool_result", "没有唯一匹配的活动会话；不会重启或重放工具")
         if matches:
@@ -217,6 +225,9 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                 else:
                     first = await session.start(body)
                 if first.get("type") != "ready":
+                    if store is not None:
+                        store.note_result(session.target, error=first)
+                        store.observe_session(session)
                     raise _error(first)
         except BaseException as exc:
             if session.lock.locked():
@@ -282,6 +293,8 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                         yield {"type": "message_stop"}
                         return
                     elif kind == "error":
+                        if store is not None:
+                            store.note_result(session.target, error=event)
                         raise _error(event)
                     else:
                         raise ValueError("未知模型事件")
@@ -289,6 +302,9 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
             finally:
                 if store is not None:
                     store.record(session.target, outcome, measured_usage)
+                    store.observe_session(session)
+                    if outcome == "success":
+                        store.note_result(session.target, success=True)
                 if not parked:
                     if session.lock.locked():
                         session.lock.release()

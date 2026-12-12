@@ -28,6 +28,30 @@ def importable_history(body, results):
     return ids == calls
 
 
+def readonly_snapshot(body, results, tools, choice):
+    """新只读问题里的已配对工具历史不是对原活动进程的续接指令。"""
+    if not results or tools and choice.get("type") != "none":
+        return False
+    last = body["messages"][-1]
+    if last.get("role") != "user":
+        return False
+    content = last.get("content")
+    if isinstance(content, str):
+        question = bool(content.strip())
+    elif isinstance(content, list):
+        question = (not any(b.get("type") == "tool_result" for b in content)
+                    and any(b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip() for b in content))
+    else:
+        question = False
+    if not question:
+        return False
+    assistant = next((m for m in reversed(body["messages"]) if m.get("role") == "assistant"), {})
+    blocks = assistant.get("content", [])
+    calls = [b.get("id") for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"] if isinstance(blocks, list) else []
+    return (bool(calls) and all(isinstance(i, str) and i for i in calls)
+            and len(set(calls)) == len(calls) == len(results) and set(calls) == {r["tool_use_id"] for r in results})
+
+
 def client_tool(tool):
     if tool.get("type", "custom") != "custom":
         raise ValueError("服务端工具需要宿主提供适配器；独立服务仅接受客户端工具")
@@ -56,17 +80,21 @@ def _mcp_content(content):
 
 
 class ClaudeBridgeSession:
-    def __init__(self, target, timeout=600, *, connection=None, tool_adapter=None):
+    def __init__(self, target, timeout=600, *, connection=None, tool_adapter=None, account=None):
         from . import native
+        from .accounts import Account
 
-        if connection is None and getattr(target, "account", None):
+        profile = account or (target.account if isinstance(getattr(target, "account", None), Account) else None)
+        self.execution_account = profile
+        if profile:
             from dataclasses import replace
+            source = connection or native
 
             def prepare(channel, cwd, model):
-                session = native.prepare_session(channel, cwd, model)
-                return replace(session, environment={**session.environment, **target.account.environment})
+                session = source.prepare_session(channel, cwd, model)
+                return replace(session, environment={**session.environment, **profile.environment})
 
-            connection = SimpleNamespace(prepare_session=prepare, session_status=native.session_status)
+            connection = SimpleNamespace(prepare_session=prepare, session_status=source.session_status)
         self.connection = connection or native
         self.tool_adapter = tool_adapter or client_tool
         self.target = target
@@ -83,6 +111,7 @@ class ClaudeBridgeSession:
         self.ready = False
         self.served_model = None
         self.usage = None
+        self.rate_limits = []
         self._queue = asyncio.Queue()
         self._first = None
         self._waiters = {}
@@ -340,6 +369,10 @@ class ClaudeBridgeSession:
                     return
                 elif kind == "rate_limit_event":
                     info = event.get("rate_limit_info", {})
+                    if not isinstance(info, dict):
+                        raise TypeError("非法原生额度事件")
+                    self.rate_limits.append({k: info[k] for k in ("status", "rateLimitType", "utilization", "resetsAt") if k in info})
+                    self.rate_limits = self.rate_limits[-16:]
                     if info.get("status") == "rejected" and not self._visible:
                         self._queue.put_nowait(_error("rate_limit", "官方 CLI 明确拒绝当前额度请求", safe_fallback=True,
                                                       resets_at=info.get("resetsAt")))

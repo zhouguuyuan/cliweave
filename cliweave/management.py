@@ -4,17 +4,13 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
-from dataclasses import replace
 
 from fastapi import Request
 
 from . import native
-from .accounts import PROVIDERS
-
-
-def account_session(account, cwd, model=None):
-    session = native.prepare_session(PROVIDERS[account.provider], cwd, model)
-    return replace(session, environment={**session.environment, **account.environment})
+from .accounts import PROVIDERS, identifier
+from .quotas import prepare_account_session as account_session
+from .quotas import query_quota, snapshot
 
 
 async def account_status(account):
@@ -91,7 +87,18 @@ def install_management(app, store, error):
         from fastapi.responses import HTMLResponse
         return HTMLResponse(Path(__file__).with_name("web").joinpath("console.html").read_text(encoding="utf-8"), headers={
             "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
-            "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"})
+            "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"})
+
+    @app.get("/assets/{filename}", include_in_schema=False)
+    async def assets(filename: str):
+        from pathlib import Path
+
+        from fastapi.responses import FileResponse
+        if filename not in {"console.css", "console.js"}:
+            raise error(404, "not_found", "资源不存在")
+        return FileResponse(Path(__file__).with_name("web") / filename,
+                            media_type="text/css" if filename.endswith(".css") else "text/javascript",
+                            headers={"cache-control": "no-cache", "x-content-type-options": "nosniff"})
 
     async def body(request):
         raw = bytearray()
@@ -120,18 +127,35 @@ def install_management(app, store, error):
     @app.post("/v0/management/accounts")
     async def add(request: Request):
         row = await body(request)
-        if set(row) - {"id", "provider", "directory"}:
-            raise error(400, "invalid_request_error", "账号登记只接受 id、provider、directory；不接收凭据")
-        account = mutate(store.add_account, row.get("id"), row.get("provider"), row.get("directory"))
+        if set(row) - {"id", "provider", "directory", "isolated"}:
+            raise error(400, "invalid_request_error", "账号登记只接受 id、provider、directory、isolated；不接收凭据")
+        if type(row.get("isolated", False)) is not bool or row.get("isolated") and row.get("directory"):
+            raise error(400, "invalid_request_error", "隔离账号与已有目录不能同时指定")
+        directory = row.get("directory")
+        created = None
+        if row.get("isolated"):
+            mutate(identifier, row.get("id"))
+            if row.get("provider") not in PROVIDERS:
+                raise error(400, "invalid_request_error", "未知原生客户端")
+            created = store.home / "profiles" / row["id"]
+            try:
+                created.mkdir(parents=True, mode=0o700, exist_ok=False)
+            except OSError as exc:
+                raise error(409, "profile_exists", "隔离目录已存在或无法创建；不会覆盖") from exc
+            directory = str(created)
+        try:
+            account = mutate(store.add_account, row.get("id"), row.get("provider"), directory)
+        except BaseException:
+            if created:
+                created.rmdir()
+            raise
         return {"id": account.id, "authentication": "unknown", "generation_verified": False}
 
     @app.patch("/v0/management/accounts/{account_id}")
     async def enable(account_id: str, request: Request):
         row = await body(request)
-        if set(row) != {"enabled"}:
-            raise error(400, "invalid_request_error", "仅支持 enabled 更新")
-        mutate(store.enable, account_id, row["enabled"])
-        return {"id": account_id, "enabled": row["enabled"]}
+        mutate(store.configure_account, account_id, row)
+        return {"id": account_id, "updated": True, **row}
 
     @app.delete("/v0/management/accounts/{account_id}")
     async def remove(account_id: str):
@@ -144,7 +168,9 @@ def install_management(app, store, error):
         async with check_lock:
             try:
                 async with asyncio.timeout(30):
-                    return await account_status(account)
+                    result = await account_status(account)
+                    store.save_auth(account_id, result)
+                    return result
             except (ValueError, OSError, TimeoutError):
                 raise error(502, "native_check_failed", "原生认证检查失败；没有启动生成或自动换账号")
 
@@ -157,6 +183,39 @@ def install_management(app, store, error):
                     return await native_models(account)
             except (ValueError, KeyError, OSError, TimeoutError):
                 raise error(502, "native_catalog_failed", "无法读取原生模型目录；检查客户端登录和版本，不会提交推理")
+
+    @app.post("/v0/management/accounts/bulk")
+    async def bulk(request: Request):
+        row = await body(request)
+        if set(row) != {"ids", "action"}:
+            raise error(400, "invalid_request_error", "批量操作需要 ids 和 action")
+        return mutate(store.bulk, row["ids"], row["action"])
+
+    @app.post("/v0/management/accounts/{account_id}/quota")
+    async def quota(account_id: str):
+        account = mutate(store.account, account_id)
+        try:
+            async with asyncio.timeout(30), check_lock:
+                value = await query_quota(account)
+        except (ValueError, OSError, TimeoutError) as exc:
+            code = getattr(exc, "code", "native_quota_unavailable")
+            value = snapshot("native", status="error", error=code,
+                             message="原生客户端拒绝了当前账号的地区/资格检查；未绕过该限制" if code == "native_eligibility_denied"
+                             else "原生额度查询失败；未提交推理、读取凭据或切换账号")
+        return store.save_quota(account_id, value)
+
+    @app.get("/v0/management/overview")
+    async def overview():
+        from . import __version__
+        accounts = store.accounts()
+        records = store.statistics()
+        return {"version": __version__, "accounts": len(accounts), "enabled_accounts": sum(a["enabled"] for a in accounts),
+                "active_sessions": len(app.state.sessions), "models": len(store.models()),
+                "completed_rounds": sum(r["count"] for r in records if r["outcome"] == "success"),
+                "failed_rounds": sum(r["count"] for r in records if r["outcome"] not in {"success", "tool_use"}),
+                "usage_known_rounds": sum(r["known_usage_count"] for r in records),
+                "input_tokens": sum(r["input_tokens"] for r in records), "output_tokens": sum(r["output_tokens"] for r in records),
+                "provider_quota_reset_supported": False}
 
     @app.get("/v0/management/routes")
     async def routes():
@@ -184,7 +243,12 @@ def install_management(app, store, error):
     async def capabilities():
         return {"backends": ["claude", "codex", "agy"], "protocols": ["messages", "responses", "chat.completions"],
                 "client_tools": True, "custom_tools": "Responses 通过 input 字符串中继，不执行 grammar 校验",
-                "multimodal": False, "previous_response_id": False, "websocket": False,
+                "multimodal": False, "previous_response_id": True, "response_history_storage": "bounded_memory_visible_only", "websocket": False,
+                "supports_websocket": False, "supports_multimodal": False, "independent_deployment": True,
+                "plugins": ["orchestra.native_backends", "cliweave.model_backends"], "plugin_api_version": "1",
+                "features": ["账号批量管理", "原生额度观测与重置时间", "仅本地状态重置", "SSE 增量与缓存用量保真", "只读侧问隔离"],
+                "provider_quota_reset_supported": False,
+                "quota_sources": {"codex": "account/rateLimits/read", "claude": "native rate_limit_event", "agy": "native usage (default profile only)"},
                 "account_failover_after_start": False, "credentials": "native_client_owned",
                 "max_tokens": {"claude": "native_cli_setting", "codex": "instruction_hint", "agy": "instruction_hint"},
                 "agy_frontend": False, "generation_verified": False}

@@ -19,8 +19,9 @@ class CodexBridgeSession(RPCBridgeSession):
     async def start(self, body):
         try:
             prompt = self.setup(body)
-            session = prepare_codex_session("codex-official", self._tmp.name, self.target.model)
-            account = getattr(self.target, "account", None)
+            prepare = self.host_connection.prepare_session if self.host_connection else prepare_codex_session
+            session = prepare("codex-official", self._tmp.name, self.target.model)
+            account = self.execution_account
             if account:
                 session = replace(session, environment={**session.environment, **account.environment})
             # 关闭原生业务执行能力；read-only 沙箱和 never 审批只收紧、不放宽权限。
@@ -55,7 +56,11 @@ class CodexBridgeSession(RPCBridgeSession):
                 "baseInstructions": instructions, "dynamicTools": tools})
             self.served_model = thread.get("model")
             self._thread = thread["thread"]["id"]
-            await self.request("turn/start", {"threadId": self._thread, "input": [{"type": "text", "text": prompt}]})
+            turn = {"threadId": self._thread, "input": [{"type": "text", "text": prompt}]}
+            effort = body.get("output_config", {}).get("effort")
+            if effort:
+                turn["effort"] = effort
+            await self.request("turn/start", turn)
             return await self.prefetch()
         except (ValueError, TypeError, KeyError, OSError, TimeoutError):
             return _error("native_start_failed", "Codex 模型桥无法启动；检查原生版本、登录及策略")
@@ -76,6 +81,11 @@ class CodexBridgeSession(RPCBridgeSession):
         elif method == "thread/tokenUsage/updated":
             usage = params.get("tokenUsage", {}).get("last", {})
             self.usage = {"input_tokens": usage.get("inputTokens"), "output_tokens": usage.get("outputTokens")}
+            cached, total = usage.get("cachedInputTokens"), usage.get("inputTokens")
+            if type(cached) is int and type(total) is int and 0 <= cached <= total:
+                self.usage.update(input_tokens=total - cached, cache_read_input_tokens=cached)
+            if type(usage.get("reasoningOutputTokens")) is int and usage["reasoningOutputTokens"] >= 0:
+                self.usage["reasoning_tokens"] = usage["reasoningOutputTokens"]
         elif method == "model/rerouted":
             self.served_model = params.get("toModel")
         elif method == "item/started":
