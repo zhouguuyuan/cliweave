@@ -1,0 +1,63 @@
+"""从用户命令入口验证账号生命周期与临时前端绑定。"""
+import json
+from pathlib import Path
+
+import pytest
+
+from cliweave import cli
+from cliweave.accounts import Store
+
+
+def test_isolated_account_login_discovery_and_remove(tmp_path, monkeypatch, capsys):
+    home = str(tmp_path / "state")
+    assert cli.main(["account", "--home", home, "add", "work", "--provider", "codex", "--isolated"]) == 0
+    account = Store(home).account("work")
+    assert Path(account.directory).is_dir()
+    assert cli.main(["account", "--home", home, "disable", "work"]) == 0
+    assert not Store(home).account("work").enabled
+    async def models(account):
+        return {"data": [{"id": "native-fixture"}], "generation_verified": False}
+    monkeypatch.setattr("cliweave.management.native_models", models)
+    assert cli.main(["account", "--home", home, "models", "work", "--register"]) == 0
+    assert Store(home).routes()[0]["alias"] == "codex/native-fixture"
+    assert cli.main(["account", "--home", home, "remove", "work"]) == 0
+    assert Path(account.directory).is_dir()
+    assert Store(home).routes() == []
+    assert "native_credentials_deleted" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("client", ["claude", "codex"])
+def test_frontend_uses_native_permissions_without_leaking_key_in_argv(tmp_path, monkeypatch, client):
+    store = Store(tmp_path / "state")
+    store.add_account("backend", "codex")
+    store.route("coding", "backend", "native-fixture")
+    key = store.key("client")
+    monkeypatch.setattr("cliweave.account_cli.shutil.which", lambda name: "/native/" + name)
+    calls = []
+    def execute(executable, command, environment):
+        calls.append((command, environment))
+    def call(command, cwd, env):
+        calls.append((command, env))
+        path = Path(command[command.index("--settings") + 1])
+        assert json.loads(path.read_text())["env"]["ANTHROPIC_API_KEY"] == key
+        assert path.stat().st_mode & 0o077 == 0
+        return 0
+    monkeypatch.setattr("cliweave.account_cli.os.execvpe", execute)
+    monkeypatch.setattr("subprocess.call", call)
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["front", "--client", client, "--home", str(store.home), "--model", "coding", "--cwd", str(tmp_path), "--print", "--prompt", "OK"]) == 0
+    argv, env = calls[0]
+    assert key not in " ".join(argv)
+    assert not any("skip-permissions" in arg or "bypass" in arg for arg in argv)
+    if client == "codex":
+        assert env["CLIWEAVE_CLIENT_KEY"] == key
+        assert "exec" in argv and "--ephemeral" in argv
+    else:
+        assert env["ANTHROPIC_API_KEY"] == key
+        assert not list(store.home.glob("frontend-*.json"))
+
+
+def test_frontend_rejects_remote_origin_before_launch(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    monkeypatch.setattr("cliweave.account_cli.os.execvpe", lambda *a: pytest.fail("不能启动"))
+    assert cli.main(["front", "--client", "codex", "--home", str(store.home), "--model", "coding", "--url", "https://example.com"]) == 2

@@ -2,14 +2,16 @@
 
 **官方 CLI 自持认证，前端自持工具和审批。不是订阅凭据反向代理。**
 
-CliWeave 把未修改的原生 CLI 连接、登录流程、进程清理和模型回合桥抽成独立 MIT 工具。Claude 模型桥可作为本机 Anthropic Messages 上游，也可作为 Orchestra 的进程内插件。Codex/Gemini 提供原生终端接入；不声称已实现它们到 Messages 的模型桥。
+CliWeave 通过本机未修改的 **Claude Code、Codex、agy** 原生客户端提供模型后端，向前端开放 **Anthropic Messages、OpenAI Responses、Chat Completions** 文本和客户端工具接口。Claude Code/Codex 前端可按模型别名选择不同原生后端，保留前端工具和审批。支持原生账号目录登记、隔离登录、启停、模型路由、请求开始前的账号轮换、使用统计与本机 Web 控制台。
+
+这是原生进程桥，不是提取订阅令牌后自行请求供应商的代理。Gemini CLI 仍仅支持原生终端接入；agy 作为模型后端，不声称兼容其私有前端协议。完整边界与开源参考见 [互通设计](docs/interoperability.md)。
 
 ## 与传统反代的区别
 
 - 模型请求由未修改的官方 CLI 发往其官方服务；CliWeave 不读取认证文件、不提取或复制订阅令牌，不自行实现供应商 OAuth。
 - Claude 桥清除子进程继承的 API 网关绑定，保留 HOME、CLAUDECODE、原生权限和托管策略；不使用 `--bare`、忽略规则或跳过权限开关。
 - 原生业务工具关闭，只允许无业务副作用的 MCP 工具中继。真实 Read/Bash 等请求回到调用方，由调用方审批、执行，再把结果交回同一个原生进程。
-- 不自动换账号、重试已执行工具或启用付费后继。明确额度拒绝且本轮尚无内容/工具输出时，独立服务返回 429，由宿主网关的既有池策略决定下一目标。中途错误通过 SSE error 暴露，不拼接另一个模型的输出。
+- 同一别名可登记多个已授权的原生账号，只在新请求开始前轮换选择；请求一旦启动，失败后不换账号重放、不重试已执行工具、不启用付费后继。Claude 的结构化额度拒绝且本轮尚无输出时返回 429。agy 的文本额度警告不会当作成功或擅自升级为可重试 429。中途错误通过流式失败暴露，不拼接另一个模型的输出。
 
 **这不是官方产品或背书，不保证账号安全、条款适用性或零封禁风险。** 官方 CLI 的订阅和使用政策仍然适用；使用前自行确认组织及供应商许可。不要把这个工具用于规避原生限制。
 
@@ -40,18 +42,58 @@ cliweave connect --channel gemini-native --cwd /path/to/project
 
 ```bash
 cliweave serve --host 127.0.0.1 --port 47321 --model claude-opus-5-5 --max-sessions 4
+# 另开终端；首次启动自动登记已安装客户端的默认原生目录，不读取其凭据
+cliweave account list
+cliweave account models local-codex --register
+cliweave account models local-agy --register
 curl -4 http://127.0.0.1:47321/health
-curl -4 http://127.0.0.1:47321/v1/models
-curl -4 http://127.0.0.1:47321/v1/messages \
-  -H 'content-type: application/json' \
-  -d '{"model":"claude-official","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"只回复 OK"}]}'
 ```
 
-最后一个请求会真实消耗原生额度；健康和模型目录请求不会。服务仅监听 loopback，不带公网认证或 TLS，**不要直接暴露到公网或多租户网络**。服务可由现有 systemd/容器进程管理器启动；官方 CLI 的安装、登录和允许的数据出口须由部署者配置，不复制个人凭据进镜像。
+浏览器打开 `http://127.0.0.1:47321/`，使用启动时提示的 `management.key` 连接本机控制台。状态目录默认是 `$XDG_DATA_HOME/cliweave`（通常 `~/.local/share/cliweave`），可用 `CLIWEAVE_HOME` 或 `--home` 指定。管理密钥和推理密钥分别在 `management.key`、`client.key`，权限为 `0600`；控制台不把密钥持久化到浏览器。客户端请求使用 `Authorization: Bearer <client.key内容>` 或 `X-Api-Key`；管理接口只接受另一把管理密钥。
+
+```bash
+# 选择实际登记的模型别名；仅改本次进程，不覆盖共享配置
+cliweave route list
+cliweave front --client claude --model codex/gpt-5.6-luna --cwd /path/to/project
+cliweave front --client codex --model claude-official --cwd /path/to/project
+# 单轮入口同样经过原生前端
+cliweave front --client claude --model codex/gpt-5.6-luna --print --prompt '只回复 OK'
+```
+
+模型名称须来自账号自己的模型目录，不保证上述示例模型对所有账号可见。生成请求会真实消耗原生额度；健康、网关模型目录和原生模型目录查询不提交推理。服务仅监听 loopback，虽有独立网关鉴权，仍没有公网 TLS、多租户隔离或公网部署保障，**不要直接暴露到公网或多租户网络**。服务可由既有进程管理器启动；原生客户端安装、登录和数据出口由部署者配置，不复制个人凭据进镜像。
+
+### 账号管理
+
+```bash
+# 新账号创建空的独立原生目录，然后由官方客户端登录
+cliweave account add work-codex --provider codex --isolated
+cliweave account login work-codex
+cliweave account check work-codex
+cliweave account models work-codex --register
+# 也可登记已有原生配置目录，不读取或复制认证文件
+cliweave account add work-claude --provider claude --directory /absolute/native/profile
+cliweave route set coding --account work-codex --model gpt-5.6-luna
+cliweave account disable work-codex
+cliweave account enable work-codex
+cliweave account remove work-codex
+```
+
+支持 `claude`、`codex`、`agy`。同一供应商的默认目录只能登记一次，不能把重复引用冒充多个账号。Claude 使用 `CLAUDE_CONFIG_DIR`，Codex 使用 `CODEX_HOME`，agy 使用原生 `--app-data-dir`；不改变宿主 HOME。删除登记同时移除路由，但不删除原生目录或退出登录。启停不影响已开始的工具会话。`check` 不验证推理/额度；agy 没有只读登录状态命令时明确返回 unknown，不触发交互登录。
+
+管理 API 位于 `/v0/management`：`accounts` 列表/登记、账号 PATCH 启停/DELETE 移除、`accounts/{id}/check`、`accounts/{id}/models`、`routes` 配置、`usage` 与 `capabilities`。管理 API 不接收订阅 token，不提供任意文件读取或任意命令执行。使用统计仅聚合账号、别名、结果和已报告 token；`known_usage_count` 区分未报告用量，不能把未知消耗解释成零。
 
 ### 适配其他网关
 
-把 `http://127.0.0.1:47321/v1` 配为 Anthropic Messages 上游。支持文本、客户端工具、`tool_choice`、普通 JSON 和 SSE；不是完整 Anthropic API 实现。网关须把全部有序历史、工具定义与结果传回，并透传工具 ID。元数据 `metadata.user_id` 或 `x-session-id` 若提供，应在工具续接中保持一致。
+把 `http://127.0.0.1:47321/v1` 配为对应协议的上游，使用推理密钥：
+
+| 接口 | 路径 | 内容 |
+| --- | --- | --- |
+| Anthropic Messages | `POST /v1/messages` | 文本、客户端工具、JSON/SSE |
+| OpenAI Responses | `POST /v1/responses` | 文本、function/custom/namespace 客户端工具、增量 SSE |
+| Chat Completions | `POST /v1/chat/completions` | 文本、function tools、JSON/SSE |
+| 模型目录 | `GET /v1/models` | 仅已登记且存在启用账号的别名 |
+
+不是完整供应商 API 实现。Claude 的 token 上限交给原生 CLI 设置；当前 Codex/agy 接口没有对应的精确输出 token 上限参数，`max_tokens`/`max_output_tokens` 仅作为模型指令提示，并通过 `x-cliweave-token-limit: advisory` 明示，不能把它当成硬性消费预算。超时和进程清理仍强制执行。Responses 的 custom 工具以 `input` 字符串中继，不自行校验 grammar。客户端须把完整有序历史、工具定义和结果传回，并透传工具 ID；不支持 `previous_response_id` 或服务端 conversation。`metadata.user_id`/`user` 或 `x-session-id` 若提供，工具续接中须保持一致。工具 ID、输出项 ID 与 SSE 顺序保留，不把失败流转成正常完成。
 
 额度回退由宿主管理；只在本轮未输出时处理明确的 429，不对认证、权限、中途 SSE error 或未知终态自动重放。只配置原来已授权的目标，不因桥接加入新的付费渠道。
 
@@ -88,7 +130,14 @@ python -m pytest -q tests/test_bridge.py tests/test_server.py tests/test_cli.py
 python -m build
 ```
 
-测试使用合成 CLI/事件，不消耗真实额度。真实生成和当前前端切换需要另行验收；通过单元测试不代表已上线。
+新增测试同样使用合成 CLI/事件，不消耗真实额度：
+
+```bash
+python -m pytest -q tests/test_accounts.py tests/test_rpc_backends.py tests/test_interoperability.py
+python -m pytest -q tests/test_http_relay.py tests/test_account_cli.py
+```
+
+本轮真实验收：**真实 Claude Code 前端 → CliWeave Messages/路由 → 原生 Codex app-server → `OK`** 全链路成功，退出码 0、`is_error=false`、无权限拒绝。Codex 原生动态工具往返成功；真实 Claude Code/Codex 前端也已通过合成后端完成协议消费。本机独立浏览器已验证控制台登录、账号登记、路由保存与手机宽度布局。Claude 原生额度拒绝、agy 原生额度警告阻断了相应真实生成验收；agy 警告 + `end_turn` 不得计作成功，并有针对性回归测试。模型目录、登录状态或合成测试通过不代表所有组合真实上线。
 
 ## 来源与许可
 

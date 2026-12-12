@@ -29,19 +29,37 @@ def main(argv=None):
     serve.add_argument("--model", default="claude-opus-5-5")
     serve.add_argument("--timeout", type=float, default=600)
     serve.add_argument("--max-sessions", type=int, default=4)
+    serve.add_argument("--home", help="多账号注册、路由及私有网关密钥目录")
+    from .account_cli import add_commands
+    add_commands(commands)
     args = parser.parse_args(argv)
     try:
+        if args.command in {"account", "route", "front"}:
+            from .account_cli import run
+            return run(args)
         if args.command == "serve":
             if not 1 <= args.port <= 65535 or not 1 <= args.timeout <= 3600 or not 1 <= args.max_sessions <= 64:
                 parser.error("端口须为1–65535，超时为1–3600秒，会话上限为1–64")
-            # 启动前检查模型标识和 CLI 安装；不登录、不发模型请求。
-            prepare_session("claude-official", str(Path.cwd()), args.model)
+            # 多后端服务不因某一个客户端缺失而阻止其他已配置后端启动。
+            from .accounts import Store
+            store = Store(args.home)
+            if not store.accounts():
+                import shutil
+                for provider, executable in (("claude", "claude"), ("codex", "codex"), ("agy", "agy")):
+                    if shutil.which(executable):
+                        store.add_account("local-" + provider, provider)
+                if shutil.which("claude"):
+                    store.route("claude-official", "local-claude", args.model)
+            client_key, management_key = store.key("client"), store.key("management")
             try:
                 import uvicorn
+
                 from .server import create_app
             except ImportError:
                 parser.error("缺少服务依赖；运行 pip install 'cliweave[server]' 或从源码安装 '.[server]'")
-            uvicorn.run(create_app(model=args.model, timeout=args.timeout, max_sessions=args.max_sessions),
+            print(f"推理密钥文件：{store.home / 'client.key'}；管理密钥文件：{store.home / 'management.key'}", file=sys.stderr)
+            uvicorn.run(create_app(model=args.model, timeout=args.timeout, max_sessions=args.max_sessions,
+                        store=store, api_key=client_key, management_key=management_key),
                         host=args.host, port=args.port, access_log=False)
             return 0
         if args.login and (args.status or args.print_mode or args.prompt is not None or args.resume is not None):

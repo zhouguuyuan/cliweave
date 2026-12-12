@@ -1,0 +1,31 @@
+"""Responses 工具命名空间和不支持参数必须明确处理。"""
+import pytest
+
+from cliweave.protocols import ProtocolError, normalize, response_item
+
+
+@pytest.mark.parametrize("kind", ["function", "custom"])
+def test_namespaced_tool_ids_names_and_raw_input_roundtrip(kind):
+    tool = {"type": kind, "name": "patch", "parameters": {"type": "object"}}
+    item = {"type": "custom_tool_call" if kind == "custom" else "function_call", "name": "patch", "namespace": "files",
+            "call_id": "stable-call", "arguments": '{"path":"test"}', "input": "raw patch"}
+    body, mapping = normalize({"model": "alias", "input": [item, {"type": "function_call_output", "call_id": "stable-call", "output": "ok"}],
+                               "tools": [{"type": "namespace", "name": "files", "tools": [tool]}]}, "responses")
+    assert body["tools"][0]["name"] == "files/patch"
+    call = body["messages"][0]["content"][0]
+    assert call["name"] == "files/patch" and call["id"] == "stable-call"
+    restored = response_item(call, 0, mapping)
+    assert restored["name"] == "patch" and restored["namespace"] == "files"
+    assert restored["call_id"] == "stable-call"
+    if kind == "custom":
+        assert restored["input"] == "raw patch"
+    else:
+        assert restored["arguments"] == '{"path": "test"}'
+
+
+@pytest.mark.parametrize("extra", [{"store": True}, {"background": True}, {"n": 2},
+    {"text": {"format": {"type": "json_schema"}}}, {"response_format": {"type": "json_object"}},
+    {"modalities": ["audio"]}, {"tools": [{"type": "web_search"}]}])
+def test_unsupported_semantics_are_not_silently_dropped(extra):
+    with pytest.raises(ProtocolError):
+        normalize({"model": "alias", "input": "test", **extra}, "responses")

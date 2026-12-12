@@ -1,0 +1,147 @@
+"""账号与前端入口；登录直接交接原生客户端，不经过 HTTP 收集凭据。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .accounts import PROVIDERS, Store, identifier
+
+
+def add_commands(commands):
+    account = commands.add_parser("account", help="管理原生账号目录登记；不导入订阅令牌")
+    account.add_argument("--home", help="CliWeave 私有状态目录")
+    actions = account.add_subparsers(dest="action", required=True)
+    actions.add_parser("list")
+    add = actions.add_parser("add")
+    add.add_argument("id")
+    add.add_argument("--provider", choices=tuple(PROVIDERS), required=True)
+    locations = add.add_mutually_exclusive_group()
+    locations.add_argument("--directory", help="已有原生配置目录的绝对路径")
+    locations.add_argument("--isolated", action="store_true", help="建立空的独立原生目录，再自行登录")
+    for action in ("login", "check", "remove", "enable", "disable", "models"):
+        sub = actions.add_parser(action)
+        sub.add_argument("id")
+        if action == "models":
+            sub.add_argument("--register", action="store_true", help="以 provider/model 为别名登记原生目录返回的模型")
+    route = commands.add_parser("route", help="管理模型别名到原生账号/模型的映射")
+    route.add_argument("--home")
+    actions = route.add_subparsers(dest="action", required=True)
+    actions.add_parser("list")
+    set_route = actions.add_parser("set")
+    set_route.add_argument("alias")
+    set_route.add_argument("--account", required=True)
+    set_route.add_argument("--model", required=True)
+    remove = actions.add_parser("remove")
+    remove.add_argument("alias")
+    remove.add_argument("--account", required=True)
+    front = commands.add_parser("front", help="仅本次把 Claude Code/Codex 前端连接到本机 CliWeave，不改共享配置")
+    front.add_argument("--client", choices=("claude", "codex"), required=True)
+    front.add_argument("--model", required=True, help="已登记的路由别名")
+    front.add_argument("--url", default="http://127.0.0.1:47321")
+    front.add_argument("--home")
+    front.add_argument("--cwd", default=str(Path.cwd()))
+    front.add_argument("--print", dest="print_mode", action="store_true", help="原生前端单轮输出")
+    front.add_argument("--prompt")
+
+
+def run(args):
+    store = Store(args.home)
+    if args.command == "account":
+        if args.action == "list":
+            output = store.accounts()
+        elif args.action == "add":
+            directory = args.directory
+            if args.isolated:
+                identifier(args.id)
+                path = store.home / "profiles" / args.id
+                path.mkdir(parents=True, mode=0o700, exist_ok=False)
+                directory = str(path)
+            account = store.add_account(args.id, args.provider, directory)
+            output = {"id": account.id, "provider": account.provider, "authentication": "unknown"}
+        else:
+            account = store.account(args.id)
+            if args.action == "remove":
+                store.remove(args.id)
+                output = {"removed": True, "native_credentials_deleted": False}
+            elif args.action in {"enable", "disable"}:
+                store.enable(args.id, args.action == "enable")
+                output = {"id": args.id, "enabled": args.action == "enable"}
+            elif args.action == "check":
+                from .management import account_status
+                output = asyncio.run(account_status(account))
+            elif args.action == "models":
+                from .management import native_models
+                output = asyncio.run(native_models(account))
+                if args.register:
+                    for row in output["data"]:
+                        store.route(account.provider + "/" + row["id"], account.id, row["id"])
+                    output["registered"] = True
+            else:
+                if account.provider == "agy":
+                    from .agy_bridge import agy_command
+                    command, env = agy_command(account, login=True), dict(os.environ)
+                else:
+                    from .management import account_session
+                    session = account_session(account, str(Path.cwd()))
+                    command = session.command(*(["auth", "login", "--claudeai"] if account.provider == "claude" else ["login", "--device-auth"]))
+                    env = session.environment
+                os.execvpe(command[0], command, env)
+                return 0
+    elif args.command == "route":
+        if args.action == "list":
+            output = store.routes()
+        elif args.action == "set":
+            store.route(args.alias, args.account, args.model)
+            output = {"configured": True}
+        else:
+            store.unroute(args.alias, args.account)
+            output = {"removed": True}
+    else:
+        parsed = urlsplit(args.url)
+        if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}
+                or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}):
+            raise ValueError("--url 仅接受无路径、无凭据的本机 HTTP origin")
+        if not Path(args.cwd).is_dir():
+            raise ValueError("--cwd 必须为已有项目目录")
+        executable = shutil.which(args.client)
+        if not executable:
+            raise ValueError("未找到所选原生前端")
+        if args.model not in store.models():
+            raise ValueError("模型别名未配置或没有启用账号")
+        key, env = store.key("client"), dict(os.environ)
+        url = args.url.rstrip("/")
+        if args.client == "claude":
+            binding = {"ANTHROPIC_BASE_URL": url, "ANTHROPIC_API_KEY": key, "ANTHROPIC_AUTH_TOKEN": ""}
+            env.update(binding)
+            import subprocess
+            import tempfile
+            # 网关密钥不放进 argv，避免出现在进程列表中；临时设置文件退出后清理。
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix="frontend-", dir=store.home) as settings:
+                json.dump({"apiKeyHelper": "", "env": binding}, settings)
+                settings.flush()
+                command = [executable, "--settings", settings.name, "--model", args.model]
+                if args.print_mode:
+                    command += ["--print", "--output-format", "json"]
+                if args.prompt is not None:
+                    command += ["--", args.prompt]
+                return subprocess.call(command, cwd=args.cwd, env=env)
+        else:
+            env["CLIWEAVE_CLIENT_KEY"] = key
+            settings = {"model_provider": "cliweave", "model": args.model, "model_providers.cliweave.name": "CliWeave",
+                        "model_providers.cliweave.base_url": url + "/v1", "model_providers.cliweave.wire_api": "responses",
+                        "model_providers.cliweave.env_key": "CLIWEAVE_CLIENT_KEY", "model_providers.cliweave.requires_openai_auth": False,
+                        "model_providers.cliweave.supports_websockets": False, "web_search": "disabled"}
+            command = [executable, *[p for k, v in settings.items() for p in ("-c", f"{k}={json.dumps(v)}")]]
+            if args.print_mode:
+                command += ["exec", "--json", "--ephemeral"]
+            if args.prompt is not None:
+                command += ["--", args.prompt]
+        os.chdir(args.cwd)
+        os.execvpe(executable, command, env)
+        return 0
+    print(json.dumps(output, ensure_ascii=False))
+    return 0

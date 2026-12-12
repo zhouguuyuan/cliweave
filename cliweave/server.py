@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 import json
+import secrets
 import time
-from types import SimpleNamespace
 import uuid
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
-from .bridge import ClaudeBridgeSession, LIMIT, importable_history
+from .bridge import LIMIT, ClaudeBridgeSession, importable_history
 
 
 class RequestError(ValueError):
@@ -55,7 +56,7 @@ def _validate(body):
         raise ValueError("system 须为文本系统指令")
     tools = body.get("tools", [])
     if not isinstance(tools, list):
-        raise ValueError("tools 须为列表")
+        raise TypeError("tools 须为列表")
     names = set()
     for tool in tools:
         if not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or not tool["name"] or tool["name"] in names:
@@ -63,7 +64,7 @@ def _validate(body):
         if tool.get("type", "custom") != "custom":
             raise RequestError(400, "unsupported_server_tool", "独立服务只支持客户端工具；服务端工具须由宿主适配")
         if not isinstance(tool.get("input_schema"), dict):
-            raise ValueError("客户端工具需要 input_schema")
+            raise TypeError("客户端工具需要 input_schema")
         Draft202012Validator.check_schema(tool["input_schema"])
         names.add(tool["name"])
     choice = body.get("tool_choice", {"type": "auto"})
@@ -95,9 +96,11 @@ def _usage(value):
             for key in ("input_tokens", "output_tokens")}
 
 
-def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4):
+def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=None, api_key=None, management_key=None):
     if not 1 <= timeout <= 3600 or type(max_sessions) is not int or not 1 <= max_sessions <= 64:
         raise ValueError("超时须为1–3600秒，会话上限为1–64")
+    if store is not None and (not api_key or not management_key or api_key == management_key):
+        raise ValueError("多账号服务需要不同的推理密钥和管理密钥")
     sessions = {}
 
     async def remove(key, session):
@@ -114,6 +117,21 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4):
 
     app = FastAPI(title="CliWeave", lifespan=lifespan)
     app.state.sessions = sessions
+    app.state.store = store
+
+    @app.middleware("http")
+    async def authenticate(request, call_next):
+        path = request.url.path
+        management = path.startswith("/v0/management")
+        key = management_key if management else api_key if path.startswith("/v1/") else None
+        if management and (store is None or not management_key):
+            return JSONResponse({"error": {"type": "management_disabled", "message": "管理接口未启用"}}, status_code=404)
+        if key:
+            supplied = request.headers.get("authorization", "")
+            supplied = supplied[7:] if supplied.startswith("Bearer ") else request.headers.get("x-api-key", "")
+            if not secrets.compare_digest(supplied.encode(), key.encode()):
+                return JSONResponse({"error": {"type": "authentication_error", "message": "网关密钥无效"}}, status_code=401)
+        return await call_next(request)
 
     @app.exception_handler(RequestError)
     async def request_error(request, exc):
@@ -126,17 +144,23 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4):
 
     @app.get("/v1/models")
     async def models():
-        return {"data": [{"id": model, "type": "model", "display_name": model}], "has_more": False}
+        names = store.models() if store is not None else [model]
+        return {"object": "list", "data": [{"id": name, "object": "model", "type": "model", "display_name": name,
+                "created": 0, "owned_by": "cliweave"} for name in names], "has_more": False}
 
     @app.post("/v1/messages")
     async def messages(request: Request):
-        raw = bytearray()
-        async for chunk in request.stream():
-            if len(raw) + len(chunk) > LIMIT:
-                raise RequestError(413, "request_too_large", "请求超过8MiB；未启动模型")
-            raw.extend(chunk)
+        return await handle_messages(request)
+
+    async def handle_messages(request, body=None):
         try:
-            body = json.loads(raw)
+            if body is None:
+                raw = bytearray()
+                async for chunk in request.stream():
+                    if len(raw) + len(chunk) > LIMIT:
+                        raise RequestError(413, "request_too_large", "请求超过8MiB；未启动模型")
+                    raw.extend(chunk)
+                body = json.loads(raw)
             tools, choice, results = _validate(body)
         except RequestError:
             raise
@@ -145,9 +169,9 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4):
         scope = (body["model"], request.headers.get("x-session-id") or body.get("metadata", {}).get("user_id"))
         ids = {b["tool_use_id"] for b in results}
         matches = [(k, s) for k, (s, owner) in sessions.items() if results and owner == scope and s.pending == ids]
-        if results and len(matches) != 1:
-            if not (not matches and importable_history(body, results) and not any(owner == scope for _, owner in sessions.values())):
-                raise RequestError(409, "invalid_tool_result", "没有唯一匹配的活动会话；不会重启或重放工具")
+        if results and len(matches) != 1 and not (
+                not matches and importable_history(body, results) and not any(owner == scope for _, owner in sessions.values())):
+            raise RequestError(409, "invalid_tool_result", "没有唯一匹配的活动会话；不会重启或重放工具")
         if matches:
             key, session = matches[0]
             if session.lock.locked():
@@ -158,7 +182,20 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4):
             if len(sessions) >= max_sessions:
                 raise RequestError(503, "session_capacity", "活动会话已达上限；未启动模型")
             key = uuid.uuid4().hex
-            session = ClaudeBridgeSession(SimpleNamespace(model=model), timeout=timeout)
+            target = SimpleNamespace(model=model)
+            factory = ClaudeBridgeSession
+            if store is not None:
+                try:
+                    target = store.select(body["model"])
+                except ValueError as exc:
+                    raise RequestError(404, "model_not_found", str(exc)) from exc
+                if target.account.provider == "codex":
+                    from .codex_bridge import CodexBridgeSession
+                    factory = CodexBridgeSession
+                elif target.account.provider == "agy":
+                    from .agy_bridge import AgyBridgeSession
+                    factory = AgyBridgeSession
+            session = factory(target, timeout=timeout)
             sessions[key] = (session, scope)  # 首个 await 前占位，容量检查不会竞态超售。
         await session.lock.acquire()
         if session.timer:
@@ -185,6 +222,8 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4):
             if session.lock.locked():
                 session.lock.release()
             await remove(key, session)
+            if store is not None:
+                store.record(session.target, "start_failed")
             if isinstance(exc, (OSError, ValueError, TypeError, TimeoutError)) and not isinstance(exc, RequestError):
                 raise RequestError(502, "native_failed", "原生会话无法启动或续接；不会重放") from exc
             raise
@@ -195,6 +234,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4):
 
         async def events():
             nonlocal parked
+            outcome, measured_usage = "failed", None
             index, opened = 0, False
             deadline = time.monotonic() + timeout
             yield {"type": "message_start", "message": base}
@@ -235,8 +275,10 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4):
                             if not session.completed(event) or choice["type"] in {"any", "tool"} and not session.tool_seen:
                                 raise ValueError("终态未满足成功或工具调用契约")
                             stop = event.get("stop_reason") or "end_turn"
+                        outcome = "tool_use" if kind == "tool" else "success"
+                        measured_usage = event.get("usage")
                         yield {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
-                               "usage": _usage(event.get("usage"))}
+                               "usage": _usage(measured_usage)}
                         yield {"type": "message_stop"}
                         return
                     elif kind == "error":
@@ -245,13 +287,18 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4):
                         raise ValueError("未知模型事件")
                 raise TimeoutError("模型响应超时")
             finally:
+                if store is not None:
+                    store.record(session.target, outcome, measured_usage)
                 if not parked:
                     if session.lock.locked():
                         session.lock.release()
                     await remove(key, session)
 
         iterator = events()
-        headers = {"x-cliweave-provider": "claude-official"}
+        headers = {"x-cliweave-provider": getattr(session.target, "provider", "claude-official")}
+        if getattr(session.target, "account", None):
+            headers["x-cliweave-account"] = session.target.account.id
+            headers["x-cliweave-token-limit"] = "native" if session.target.account.provider == "claude" else "advisory"
         if session.served_model:
             headers["x-cliweave-model"] = session.served_model
         if body.get("stream"):
@@ -293,4 +340,9 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4):
         finally:
             await iterator.aclose()
 
+    from .protocols import install_protocols
+    install_protocols(app, handle_messages, RequestError)
+    if store is not None:
+        from .management import install_management
+        install_management(app, store, RequestError)
     return app

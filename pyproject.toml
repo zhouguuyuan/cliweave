@@ -1,6 +1,6 @@
 [project]
 name = "cliweave"
-version = "0.1.0"
+version = "0.2.0"
 description = "Native CLI model sessions with caller-owned tools, not credential reverse proxying"
 readme = "README.md"
 license = "MIT"
@@ -28,6 +28,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["cliweave*"]
+
+[tool.setuptools.package-data]
+cliweave = ["web/*.html"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

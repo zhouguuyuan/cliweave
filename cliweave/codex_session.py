@@ -49,7 +49,7 @@ def prepare_codex_session(channel: str, cwd: str, model: str | None = None) -> C
             "openai_base_url": "https://chatgpt.com/backend-api/codex",
             "chatgpt_base_url": "https://chatgpt.com/backend-api/",
             "forced_login_method": "chatgpt",
-            "model_providers.openai.model_catalog_url": "https://chatgpt.com/backend-api/codex/models",
+            # openai 是新版客户端保留的内置 provider，不能创建同名自定义表。
         }
         overrides = tuple(f"{key}={json.dumps(value)}" for key, value in binding.items())
     return CodexSession(channel, str(workspace), model, executable, environment, overrides)

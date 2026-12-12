@@ -5,13 +5,13 @@ import asyncio
 import contextlib
 import json
 import os
-from pathlib import Path
 import signal
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
 import uuid
+from pathlib import Path
+from types import SimpleNamespace
 
 LIMIT = 8 * 1024 * 1024
 TOOL_PREFIX = "toolu_cw_"
@@ -59,6 +59,14 @@ class ClaudeBridgeSession:
     def __init__(self, target, timeout=600, *, connection=None, tool_adapter=None):
         from . import native
 
+        if connection is None and getattr(target, "account", None):
+            from dataclasses import replace
+
+            def prepare(channel, cwd, model):
+                session = native.prepare_session(channel, cwd, model)
+                return replace(session, environment={**session.environment, **target.account.environment})
+
+            connection = SimpleNamespace(prepare_session=prepare, session_status=native.session_status)
         self.connection = connection or native
         self.tool_adapter = tool_adapter or client_tool
         self.target = target
@@ -104,7 +112,7 @@ class ClaudeBridgeSession:
         root = Path(self._tmp.name)
         try:
             session = prepare_session("claude-official", str(root), self.target.model)
-            status, code = await asyncio.to_thread(session_status, session)
+            _, code = await asyncio.to_thread(session_status, session)
             if code:
                 return _error("official_login_required", "官方 CLI 未确认订阅认证；未提交模型请求")
             system = body.get("system", [])
@@ -153,7 +161,7 @@ class ClaudeBridgeSession:
             self.process.stdin.close()
             # init 只证明进程启动；等真实内容/工具/终态后才决定是否安全顺流。
             return await self.prefetch()
-        except (OSError, ValueError, TypeError) as exc:
+        except (OSError, ValueError, TypeError):
             # 不输出 CLI stderr、输入、凭据目录和原始异常。
             return _error("native_start_failed", "无法启动官方 CLI 模型桥", native_started=self.process is not None)
 
@@ -201,7 +209,7 @@ class ClaudeBridgeSession:
                 if (tool is None or not isinstance(args, dict) or self.choice["type"] == "none"
                         or (self.choice["type"] == "tool" and tool["name"] != self.choice.get("name"))):
                     raise ValueError("未声明或禁止的工具")
-                from jsonschema import ValidationError, SchemaError, validate
+                from jsonschema import SchemaError, ValidationError, validate
                 from referencing import Registry
                 from referencing.exceptions import Unresolvable
 
@@ -294,7 +302,7 @@ class ClaudeBridgeSession:
             while line := await self.process.stdout.readline():
                 event = json.loads(line)
                 if not isinstance(event, dict):
-                    raise ValueError("事件不是对象")
+                    raise TypeError("事件不是对象")
                 if self._failed:
                     return
                 kind = event.get("type")

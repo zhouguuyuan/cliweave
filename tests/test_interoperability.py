@@ -1,0 +1,151 @@
+"""三种前端协议 × 三种后端分派，覆盖工具亲和性、鉴权及失败流。"""
+import asyncio
+import json
+
+import httpx
+import pytest
+from test_server import FakeSession
+
+from cliweave import server
+from cliweave.accounts import Store
+from cliweave.protocols import ProtocolError, normalize
+
+
+@pytest.fixture
+def gateway(tmp_path, monkeypatch):
+    FakeSession.instances, FakeSession.mode = [], "text"
+    monkeypatch.setattr(server, "ClaudeBridgeSession", FakeSession)
+    monkeypatch.setattr("cliweave.codex_bridge.CodexBridgeSession", FakeSession)
+    monkeypatch.setattr("cliweave.agy_bridge.AgyBridgeSession", FakeSession)
+    store = Store(tmp_path)
+    for provider in ("claude", "codex", "agy"):
+        store.add_account(provider, provider)
+        store.route(provider, provider, "native-fixture")
+    app = server.create_app(store=store, api_key="client-secret", management_key="management-secret")
+    return app, store
+
+
+def request_body(protocol, model, stream=False, tools=False):
+    body = {"model": model, "stream": stream}
+    if protocol == "messages":
+        body.update(max_tokens=64, messages=[{"role": "user", "content": "测试"}])
+    elif protocol == "responses":
+        body["input"] = [{"role": "user", "content": "测试"}]
+    else:
+        body["messages"] = [{"role": "user", "content": "测试"}]
+    if tools:
+        if protocol == "messages":
+            body["tools"] = [{"name": "Read", "input_schema": {"type": "object"}}]
+        elif protocol == "responses":
+            body["tools"] = [{"type": "function", "name": "Read", "parameters": {"type": "object"}}]
+        else:
+            body["tools"] = [{"type": "function", "function": {"name": "Read", "parameters": {"type": "object"}}}]
+    return body
+
+
+def endpoint(protocol):
+    return "/v1/" + {"messages": "messages", "responses": "responses", "chat": "chat/completions"}[protocol]
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex", "agy"])
+@pytest.mark.parametrize("protocol", ["messages", "responses", "chat"])
+def test_text_routing_and_incremental_stream(gateway, provider, protocol):
+    app, store = gateway
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1",
+                                     headers={"authorization": "Bearer client-secret"}) as client:
+            plain = await client.post(endpoint(protocol), json=request_body(protocol, provider))
+            assert plain.status_code == 200, plain.text
+            assert "第一个第二个" in plain.text
+            assert plain.headers["x-cliweave-account"] == provider
+            assert FakeSession.instances[-1].target.account.provider == provider
+            stream = await client.post(endpoint(protocol), json=request_body(protocol, provider, True))
+            assert stream.status_code == 200
+            if protocol == "responses":
+                rows = [json.loads(line[6:]) for line in stream.text.splitlines() if line.startswith("data: ")]
+                deltas = [r["delta"] for r in rows if r["type"] == "response.output_text.delta"]
+                assert deltas == ["第一个", "第二个"]
+                assert rows[-1]["type"] == "response.completed"
+                assert rows[-1]["response"]["output"][0]["id"] == next(r["item"]["id"] for r in rows if r["type"] == "response.output_item.added")
+            elif protocol == "chat":
+                assert stream.text.endswith("data: [DONE]\n\n")
+                assert '"content": "第一个"' in stream.text and '"content": "第二个"' in stream.text
+            else:
+                assert stream.text.count('"type": "text_delta"') == 2
+        assert not app.state.sessions
+        assert sum(row["count"] for row in store.statistics() if row["outcome"] == "success") == 2
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("protocol", ["messages", "responses", "chat"])
+def test_tool_roundtrip_same_process_and_disabled_account(gateway, protocol):
+    app, store = gateway
+    FakeSession.mode = "tool"
+    async def run():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1",
+                headers={"authorization": "Bearer client-secret", "x-session-id": "conversation"}) as client:
+            body = request_body(protocol, "codex", tools=True)
+            first = await client.post(endpoint(protocol), json=body)
+            assert first.status_code == 200, first.text
+            instance = FakeSession.instances[-1]
+            store.enable("codex", False)
+            payload = first.json()
+            if protocol == "messages":
+                body["messages"] += [{"role": "assistant", "content": payload["content"]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_cw_synthetic", "content": "外部结果"}]}]
+            elif protocol == "responses":
+                body["input"] += payload["output"] + [{"type": "function_call_output", "call_id": payload["output"][0]["call_id"], "output": "外部结果"}]
+            else:
+                body["messages"] += [payload["choices"][0]["message"], {"role": "tool", "tool_call_id": "toolu_cw_synthetic", "content": "外部结果"}]
+            final = await client.post(endpoint(protocol), json=body)
+            assert final.status_code == 200, final.text
+            assert "结果已接收" in final.text
+            assert len(FakeSession.instances) == 1 and instance.closed
+            assert instance.sent[0]["id"] == "toolu_cw_synthetic"
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("protocol", ["responses", "chat"])
+def test_stream_failure_never_emits_success(gateway, protocol):
+    app, _ = gateway
+    FakeSession.mode = "partial"
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", headers={"x-api-key": "client-secret"}) as client:
+            response = await client.post(endpoint(protocol), json=request_body(protocol, "agy", True))
+            assert "第一个" in response.text
+            assert "response.completed" not in response.text
+            assert '"finish_reason": "stop"' not in response.text
+            assert "error" in response.text
+        assert not app.state.sessions
+    asyncio.run(run())
+
+
+def test_management_and_inference_keys_are_separate(gateway):
+    app, store = gateway
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1") as client:
+            assert (await client.get("/v1/models")).status_code == 401
+            assert (await client.get("/v0/management/accounts", headers={"x-api-key": "client-secret"})).status_code == 401
+            assert (await client.get("/v1/models", headers={"x-api-key": "management-secret"})).status_code == 401
+            headers = {"authorization": "Bearer management-secret"}
+            accounts = await client.get("/v0/management/accounts", headers=headers)
+            assert len(accounts.json()["data"]) == 3
+            response = await client.post("/v0/management/accounts", json={"id": "bad", "provider": "agy", "token": "never-store"}, headers=headers)
+            assert response.status_code == 400
+            disabled = await client.patch("/v0/management/accounts/agy", json={"enabled": False}, headers=headers)
+            assert disabled.status_code == 200 and not store.account("agy").enabled
+            unknown = await client.post("/v1/responses", json={"model": "missing", "input": "hi"}, headers={"x-api-key": "client-secret"})
+            assert unknown.status_code == 404
+            invalid = await client.post("/v1/responses", json={"model": "claude", "input": "hi", "previous_response_id": "stale"}, headers={"x-api-key": "client-secret"})
+            assert invalid.status_code == 400
+        assert not FakeSession.instances
+    asyncio.run(run())
+
+
+def test_custom_tool_adapter_and_unsupported_inputs():
+    result, custom = normalize({"model": "x", "input": [{"type": "custom_tool_call", "name": "patch", "call_id": "id", "input": "raw patch"},
+        {"type": "custom_tool_call_output", "call_id": "id", "output": "ok"}], "tools": [{"type": "custom", "name": "patch"}]}, "responses")
+    assert result["messages"][0]["content"][0]["input"] == {"input": "raw patch"}
+    assert custom == {"patch": "custom"}
+    with pytest.raises(ProtocolError):
+        normalize({"model": "x", "input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:..."}]}]}, "responses")

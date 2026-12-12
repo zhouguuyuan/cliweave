@@ -14,6 +14,8 @@ from pathlib import Path
 
 OFFICIAL_ENDPOINT = "https://api.anthropic.com"
 CHANNELS = {
+    "agy-native": {"transport": "native_cli", "authentication": "native_configured",
+                   "description": "沿用本机 agy 的原生登录与 ACP；不提取认证令牌"},
     "codex-official": {"transport": "native_cli", "authentication": "codex_chatgpt_login",
                        "description": "官方 Codex 的 ChatGPT 登录，不转发订阅凭据"},
     "codex-native": {"transport": "native_cli", "authentication": "native_configured",
@@ -68,7 +70,7 @@ class SuperSession:
     def command(self, *arguments: str) -> list[str]:
         # 不使用 --bare/--setting-sources：用户与项目的权限、hooks 和沙箱继续生效，
         # 托管策略的优先级仍由官方客户端执行。
-        return ([self.executable, *arguments] if self.channel in {"claude-native", "gemini-native"} else
+        return ([self.executable, *arguments] if self.channel in {"claude-native", "gemini-native", "agy-native"} else
                 [self.executable, "--settings", json.dumps(self.settings), *arguments])
 
 
@@ -78,6 +80,14 @@ def prepare_session(channel: str, cwd: str, model: str | None = None,
         raise ValueError("gateway/codex-gateway 是 Orchestra API 绑定，CliWeave 只支持原生渠道")
     if channel not in CHANNELS:
         raise ValueError("未知原生渠道")
+    if channel == "agy-native":
+        workspace = Path(cwd).expanduser().resolve()
+        executable = shutil.which("agy")
+        if not workspace.is_dir() or not executable:
+            raise ValueError("需要已有项目目录及本机 agy 客户端")
+        if model is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", model):
+            raise ValueError("agy 模型标识无效")
+        return SuperSession(channel, str(workspace), model or "", executable, {}, dict(os.environ))
     if channel == "gemini-native":
         from .gemini_session import prepare_gemini_session
 
@@ -123,7 +133,7 @@ def _require_native(channel: str) -> None:
 
 def session_status(session: SuperSession) -> tuple[dict, int]:
     _require_native(session.channel)
-    if session.channel in {"claude-native", "codex-native", "gemini-native"}:
+    if session.channel in {"claude-native", "codex-native", "gemini-native", "agy-native"}:
         return {"channel": session.channel, **CHANNELS[session.channel], "status": "configured",
                 "requested_model": session.model or None, "target_id": session.target_id,
                 "generation_verified": False, "authentication_verified": False}, 0
@@ -192,6 +202,20 @@ def replace_with_native(session: SuperSession, *, login: bool = False,
                         print_mode: bool = False, prompt: str | None = None,
                         resume: str | None = None) -> None:
     _require_native(session.channel)
+    if session.channel == "agy-native":
+        if login:
+            arguments = ["acp", "--login"]
+        else:
+            arguments = ["--model", session.model] if session.model else []
+            if print_mode:
+                arguments += ["--print", prompt or "", "--output-format", "json"]
+            elif prompt is not None:
+                arguments += ["--prompt-interactive", prompt]
+            if resume:
+                arguments += ["--resume", resume]
+        os.chdir(session.cwd)
+        os.execvpe(session.executable, session.command(*arguments), session.environment)
+        return
     if session.channel == "gemini-native":
         from .gemini_session import gemini_arguments
 

@@ -1,0 +1,151 @@
+"""使用真实子进程的合成 Codex/ACP 协议测试，不消费模型额度。"""
+import asyncio
+import os
+import sys
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+import pytest
+
+from cliweave.agy_bridge import AgyBridgeSession
+from cliweave.codex_bridge import CodexBridgeSession
+
+SCRIPT = r'''
+import json,sys,socket,threading
+provider,mode=sys.argv[1:3]
+session_id='session-fixture'
+relay=None
+prompt_id=None
+lock=threading.Lock()
+def send(row):
+ with lock: print(json.dumps(row),flush=True)
+def reply(i,r): send({'jsonrpc':'2.0','id':i,'result':r})
+def done():
+ if provider=='codex':
+  send({'method':'item/agentMessage/delta','params':{'delta':'完成'}})
+  send({'method':'turn/completed','params':{'turn':{'status':'failed' if mode=='failure' else 'completed'}}})
+ else:
+  send({'method':'session/update','params':{'sessionId':session_id,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'完成'}}}})
+  reply(prompt_id,{'stopReason':'cancelled' if mode=='failure' else 'end_turn'})
+def relay_call():
+ c=socket.socket(socket.AF_UNIX); c.connect(relay)
+ c.sendall((json.dumps({'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'t0','arguments':{'path':'fixture'}}})+'\n').encode())
+ result=json.loads(c.makefile().readline()); c.close()
+ assert result['result']['content'][0]['text']=='外部结果'
+ done()
+for line in sys.stdin:
+ row=json.loads(line); m=row.get('method'); p=row.get('params',{}); i=row.get('id')
+ if m=='initialize': reply(i,{'protocolVersion':1,'authMethods':[{'id':'oauth-personal'}]})
+ elif m=='initialized': pass
+ elif m=='account/read': reply(i,{'account':{'type':'chatgpt'},'requiresOpenaiAuth':True})
+ elif m=='config/read': reply(i,{'config':{'mcp_servers':{}}})
+ elif m=='thread/start':
+  assert p['ephemeral'] is True and p['approvalPolicy']=='never' and p['sandbox']=='read-only'
+  if mode=='tool': assert p['dynamicTools'][0]['type']=='function'
+  reply(i,{'thread':{'id':session_id},'model':'served-fixture'})
+ elif m=='authenticate': assert p['methodId']=='oauth-personal'; reply(i,{})
+ elif m=='session/new':
+  if p['mcpServers']: relay=p['mcpServers'][0]['args'][-1]
+  reply(i,{'sessionId':session_id,'configOptions':[{'id':'model','category':'model','currentValue':'fixture','options':[{'value':'fixture'}]}]})
+ elif m=='session/set_config_option': reply(i,{'configOptions':[{'id':'model','currentValue':p['value']}]})
+ elif m in ('turn/start','session/prompt'):
+  if m=='turn/start': reply(i,{'turn':{'id':'turn-fixture'}})
+  else: prompt_id=i
+  if mode=='tool':
+   if provider=='codex': send({'id':'dynamic-fixture','method':'item/tool/call','params':{'tool':'t0','arguments':{'path':'fixture'}}})
+   else: send({'id':'permission-fixture','method':'session/request_permission','params':{'sessionId':session_id,'toolCall':{'name':'mcp_cliweave_t0'},'options':[{'kind':'allow_once','optionId':'allow'}]}})
+  elif mode=='denied':
+   if provider=='codex': send({'id':'native-denied','method':'item/commandExecution/requestApproval','params':{}})
+   else: send({'id':'native-denied','method':'session/request_permission','params':{'sessionId':session_id,'toolCall':{'name':'run_command'},'options':[{'kind':'allow_once','optionId':'allow'}]}})
+  elif mode=='quota':
+   for text in ('\n⚠ ', 'Individual quota reached. Please upgrade your subscription to increase your limits.'):
+    send({'method':'session/update','params':{'sessionId':session_id,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text}}}})
+   reply(prompt_id,{'stopReason':'end_turn'})
+  elif mode=='closed': sys.exit(0)
+  else: done()
+ elif i=='dynamic-fixture':
+  assert row['result']['success'] is True
+  assert row['result']['contentItems'][0]['text']=='外部结果'
+  done()
+ elif i=='permission-fixture':
+  assert row['result']['outcome']=={'outcome':'selected','optionId':'allow'}
+  threading.Thread(target=relay_call,daemon=True).start()
+'''
+
+
+@dataclass(frozen=True)
+class FakeCodex:
+    cwd: str
+    executable: str
+    environment: dict
+    overrides: tuple = ()
+
+    def command(self, *args):
+        return [sys.executable, self.executable, "codex", os.environ["FIXTURE_MODE"]]
+
+
+@pytest.fixture
+def backend(tmp_path, monkeypatch):
+    script = tmp_path / "native.py"
+    script.write_text(SCRIPT)
+    monkeypatch.setattr("cliweave.codex_bridge.prepare_codex_session", lambda c, cwd, m: FakeCodex(cwd, str(script), dict(os.environ)))
+    monkeypatch.setattr("cliweave.agy_bridge.agy_command", lambda *a, **k: [sys.executable, str(script), "agy", os.environ["FIXTURE_MODE"]])
+
+
+@pytest.mark.parametrize("factory", [CodexBridgeSession, AgyBridgeSession])
+@pytest.mark.parametrize("mode", ["text", "tool", "failure", "denied", "closed"])
+def test_native_lifecycle(factory, mode, backend, monkeypatch):
+    monkeypatch.setenv("FIXTURE_MODE", mode)
+    async def run():
+        session = factory(SimpleNamespace(model="fixture"), timeout=3)
+        body = {"model": "alias", "messages": [{"role": "user", "content": "测试"}], "max_tokens": 64}
+        if mode == "tool":
+            body["tools"] = [{"name": "Read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}]
+        events = []
+        try:
+            async with asyncio.timeout(5):
+                first = await session.start(body)
+                if first["type"] == "error":
+                    events.append(first)
+                else:
+                    while True:
+                        event = await session.event()
+                        events.append(event)
+                        if event["type"] == "tool":
+                            pid = session.process.pid
+                            session.continuation(body)
+                            await session.send({"id": event["id"], "content": [{"type": "text", "text": "外部结果"}]})
+                            assert session.process.pid == pid
+                        if event["type"] in {"done", "error"}:
+                            break
+            if mode in {"text", "tool"}:
+                assert events[-1]["type"] == "done"
+                await session.wait_runner(2)
+                assert session.completed(events[-1])
+            else:
+                assert events[-1]["type"] == "error"
+                assert not session.completed(events[-1])
+                if mode == "quota":
+                    assert events[-1]["error"]["code"] == "native_quota_rejected"
+                    assert not any(e["type"] == "text" for e in events)
+        finally:
+            await session.close()
+        assert session.process.returncode is not None
+        if mode == "tool":
+            assert [e["type"] for e in events] == ["tool", "text", "done"]
+    asyncio.run(run())
+
+
+def test_agy_quota_text_with_end_turn_is_not_success(backend, monkeypatch):
+    test_native_lifecycle(AgyBridgeSession, "quota", backend, monkeypatch)
+
+
+def test_unknown_codex_native_tool_is_not_an_implicit_allow():
+    async def run():
+        session = CodexBridgeSession(SimpleNamespace(model="fixture"))
+        await session.native_event({"method": "item/started", "params": {"item": {"type": "imageView"}}})
+        event = await session.event()
+        assert event["type"] == "error" and event["error"]["code"] == "native_tool_forbidden"
+        assert not session.completed({"type": "done", "status": "success"})
+        await session.close()
+    asyncio.run(run())
