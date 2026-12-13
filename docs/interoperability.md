@@ -17,6 +17,20 @@
 - [Codex app-server](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md)：以本机生成的 JSON schema 校对动态工具与回合协议，不读取认证文件。
 - [ACP](https://agentclientprotocol.com/)：agy 的认证、模型选择、流和权限交互依据；仅允许已注册且无业务副作用的中继工具，拒绝其他原生工具操作。
 
+## 流式协议契约（0.3.1）
+
+直接改造现有转换器，不引入另一套会话或重试机制。依据 [Anthropic streaming](https://platform.claude.com/docs/en/build-with-claude/streaming) 与 OpenAI 官方 SDK 的 [工具参数完成事件](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_function_call_arguments_done_event.py)、[文本完成事件](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_text_done_event.py) 校对字段；这些是协议参考，不复用供应商认证实现。
+
+- `message_start.usage` 与后续 `message_delta.usage` 按字段合并。后续值是累计快照，不相加；只更新 output 的增量不能抹去 input/cache。usage-only 的 message delta 不清空已知 stop reason。
+- 源内容块索引与 Responses output index、Chat tool index 分开维护。added、delta、done 与最终 output 使用同一 item ID；call ID 不变。工具参数的原始 JSON 字符串在 delta/done/final 保持一致，不在结束时重新排版；没有 JSON delta 时保留起始 input。
+- 只有消息已开始、所有内容块关闭、有可表达的终止原因且收到 `message_stop` 才发成功或 incomplete 终态。重复块、关闭后增量、非对象工具输入、冲突终态、断流都发错误，不保存为成功历史。`max_tokens` 对应 Responses incomplete 与 Chat length，即使已有工具调用也不改成正常 tool_calls 完成。
+- SSE 支持分块 UTF-8、CRLF、注释、未知独立事件；大小限制按帧而非 HTTP transport chunk 计算。未知内容块/增量不冒充工具 JSON，无法保真表达时明确失败。Responses failed 使用原生错误对象形状 `code` / `message`；Chat 请求 include_usage 时普通块 usage 为 null，最后另发空 choices 的累计用量块。
+- 活动工具目录只改变排列或 `cache_control` 不算权限改变，可续接原会话；schema、工具集合或 choice 改变仍拒绝，且不消费 pending。不能直接删除 choice 检查：官方进程启动时的 allowlist 不能靠放宽 HTTP 校验更新。
+
+回归入口：`python -m pytest tests/test_native_stream_contract.py tests/test_catalog_continuation.py`。测试输入是独立构造的官方形状事件，不依赖本项目 SSE 生产器；另以 HTTP 工具往返验证目录重排不产生新会话。它们不证明所有真实原生客户端组合或原用户故障会话已恢复。
+
+原生 CLI 到内部事件目前只公开文本与客户端工具；隐藏推理/签名、原生并行批次、异步工具 running 状态和多模态尚未实现端到端无损映射。转换器能处理一个上游消息中的多个工具块，不等于所有原生后端都已按原生批次暴露并行工具。未知终止原因（包括尚未适配的 pause_turn）不静默当成 completed。
+
 ## 本轮验收
 
 1. Messages、Responses、Chat 请求可路由到显式配置的三类原生后端；不支持的输入须在启动前拒绝。

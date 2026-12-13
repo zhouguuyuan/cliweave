@@ -30,7 +30,7 @@ def _error(event):
 
 
 def _catalog(tools):
-    return [{k: v for k, v in tool.items() if k != "cache_control"} for tool in tools]
+    return sorted(({k: v for k, v in tool.items() if k != "cache_control"} for tool in tools), key=lambda tool: tool["name"])
 
 
 def _validate(body):

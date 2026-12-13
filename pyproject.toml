@@ -1,6 +1,6 @@
 [project]
 name = "cliweave"
-version = "0.3.0"
+version = "0.3.1"
 description = "Native CLI model sessions with caller-owned tools, not credential reverse proxying"
 readme = "README.md"
 license = "MIT"

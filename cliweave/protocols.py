@@ -233,7 +233,7 @@ def finish_chat(payload):
     if "output_tokens_details" in usage:
         details["completion_tokens_details"] = usage["output_tokens_details"]
     return {"id": "chatcmpl_" + uuid.uuid4().hex, "object": "chat.completion", "created": int(time.time()), "model": payload["model"],
-            "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else "length" if payload.get("stop_reason") == "max_tokens" else "stop"}],
+            "choices": [{"index": 0, "message": message, "finish_reason": "length" if payload.get("stop_reason") == "max_tokens" else "tool_calls" if calls else "stop"}],
             "usage": {"prompt_tokens": usage.get("input_tokens", 0), "completion_tokens": usage.get("output_tokens", 0),
                       "total_tokens": usage["total_tokens"], **details}}
 
@@ -244,16 +244,18 @@ async def message_events(response):
     async for chunk in response.body_iterator:
         buffer += decoder.decode(chunk) if isinstance(chunk, bytes) else chunk
         buffer = buffer.replace("\r\n", "\n")
-        if len(buffer.encode()) > LIMIT:
-            raise ProtocolError("上游 SSE 帧超过大小限制")
         while "\n\n" in buffer:
             frame, buffer = buffer.split("\n\n", 1)
+            if len(frame.encode()) > LIMIT:
+                raise ProtocolError("上游 SSE 帧超过大小限制")
             data = "\n".join(line[5:].lstrip(" ") for line in frame.splitlines() if line.startswith("data:"))
             if data:
                 event = json.loads(data)
                 if not isinstance(event, dict) or not isinstance(event.get("type"), str):
                     raise ProtocolError("上游 SSE 事件结构无效")
                 yield event
+        if len(buffer.encode()) > LIMIT:
+            raise ProtocolError("上游 SSE 帧超过大小限制")
     decoder.decode(b"", final=True)
     if buffer.strip():
         raise ProtocolError("上游 SSE 在完整帧结束前断开")
@@ -262,7 +264,9 @@ async def message_events(response):
 async def translate_stream(response, protocol, model, custom, *, base=None, on_complete=None, include_usage=False):
     base = base or response_base(model)
     payload = {"model": model, "content": [], "usage": {}, "stop_reason": None}
-    fragments, item_ids, tool_indices = {}, {}, {}
+    blocks, output_indices, fragments, items, tool_indices = {}, {}, {}, {}, {}
+    opened, call_ids = set(), set()
+    started = False
     sequence = 0
     def encode(kind, **fields):
         nonlocal sequence
@@ -271,7 +275,12 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
         return f"event: {kind}\ndata: {json.dumps(row, ensure_ascii=False)}\n\n"
     def chat(delta, finish=None):
         return "data: " + json.dumps({"id": base["id"].replace("resp_", "chatcmpl_"), "object": "chat.completion.chunk",
-            "created": base["created_at"], "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}, ensure_ascii=False) + "\n\n"
+            "created": base["created_at"], "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            **({"usage": None} if include_usage else {})}, ensure_ascii=False) + "\n\n"
+    def arguments_delta(index, value):
+        if protocol == "responses":
+            return encode("response.function_call_arguments.delta", item_id=items[index]["id"], output_index=output_indices[index], delta=value)
+        return chat({"tool_calls": [{"index": tool_indices[index], "function": {"arguments": value}}]})
     try:
         if protocol == "responses":
             yield encode("response.created", response=dict(base))
@@ -282,88 +291,134 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
             kind = event["type"]
             if kind == "error":
                 if protocol == "responses":
-                    yield encode("response.failed", response={**base, "status": "failed", "error": event.get("error")})
+                    error = event.get("error")
+                    message = error.get("message") if isinstance(error, dict) else None
+                    yield encode("response.failed", response={**base, "status": "failed", "error": {
+                        "code": "server_error", "message": message if isinstance(message, str) else "原生上游失败；未返回成功终态"}})
                 else:
                     yield "data: " + json.dumps({"error": event.get("error")}, ensure_ascii=False) + "\n\n"
                 return
-            if kind == "content_block_start":
-                index, block = event["index"], dict(event["content_block"])
-                payload["content"].append(block)
-                if block["type"] == "tool_use":
-                    tool_indices[index] = len(tool_indices)
-                    fragments[index] = ""
-                if protocol == "responses":
-                    item = response_item(block, index, custom)
-                    item_ids[index] = item["id"]
-                    item["status"] = "in_progress"
-                    if block["type"] == "text":
-                        item["content"] = []
-                    elif item["type"] == "function_call":
-                        item["arguments"] = ""
-                    else:
-                        item["input"] = ""
-                    yield encode("response.output_item.added", output_index=index, item=item)
-                    if block["type"] == "text":
-                        yield encode("response.content_part.added", item_id=item["id"], output_index=index, content_index=0,
-                                     part={"type": "output_text", "text": "", "annotations": []})
-                elif block["type"] == "tool_use":
-                    yield chat({"tool_calls": [{"index": tool_indices[index], "id": block["id"], "type": "function", "function": {"name": block["name"], "arguments": ""}}]})
-            elif kind == "content_block_delta":
-                index, delta = event["index"], event["delta"]
-                if delta["type"] == "text_delta":
-                    payload["content"][index]["text"] += delta["text"]
-                    if protocol == "responses":
-                        yield encode("response.output_text.delta", item_id=item_ids[index], output_index=index, content_index=0,
-                                     delta=delta["text"], logprobs=[])
-                    else:
-                        yield chat({"content": delta["text"]})
-                else:
-                    fragments[index] += delta["partial_json"]
-                    name = payload["content"][index]["name"]
-                    if protocol == "responses" and not is_custom(custom, name):
-                        yield encode("response.function_call_arguments.delta", item_id=item_ids[index], output_index=index, delta=delta["partial_json"])
-                    elif protocol == "chat":
-                        yield chat({"tool_calls": [{"index": tool_indices[index], "function": {"arguments": delta["partial_json"]}}]})
-            elif kind == "content_block_stop":
+            if kind == "message_start":
+                if started or event["message"].get("content"):
+                    raise ProtocolError("重复或非空的 message_start")
+                started = True
+                payload["usage"].update(event["message"].get("usage", {}))
+            elif kind in {"content_block_start", "content_block_delta", "content_block_stop"}:
                 index = event["index"]
-                block = payload["content"][index]
-                if index in fragments:
-                    block["input"] = json.loads(fragments[index])
-                if protocol == "responses":
-                    item = response_item(block, index, custom)
-                    item["id"] = item_ids[index]
+                if not started or type(index) is not int or index < 0 or payload["stop_reason"] is not None:
+                    raise ProtocolError("内容块不在活动消息中")
+                if kind == "content_block_start":
+                    if index in blocks:
+                        raise ProtocolError("内容块索引重复")
+                    block = dict(event["content_block"])
+                    if block["type"] not in {"text", "tool_use"}:
+                        raise ProtocolError("目标协议无法保留该内容块；不静默丢弃")
                     if block["type"] == "text":
-                        yield encode("response.output_text.done", item_id=item["id"], output_index=index, content_index=0, text=block["text"], logprobs=[])
-                        yield encode("response.content_part.done", item_id=item["id"], output_index=index, content_index=0, part=item["content"][0])
-                    elif item["type"] == "function_call":
-                        yield encode("response.function_call_arguments.done", item_id=item["id"], output_index=index, arguments=item["arguments"])
+                        if not isinstance(block["text"], str):
+                            raise ProtocolError("文本块类型无效")
                     else:
-                        yield encode("response.custom_tool_call_input.delta", item_id=item["id"], output_index=index, delta=item["input"])
-                        yield encode("response.custom_tool_call_input.done", item_id=item["id"], output_index=index, input=item["input"])
-                    yield encode("response.output_item.done", output_index=index, item=item)
+                        if (not isinstance(block.get("id"), str) or not block["id"] or block["id"] in call_ids
+                                or not isinstance(block.get("name"), str) or not block["name"] or not isinstance(block["input"], dict)):
+                            raise ProtocolError("工具调用身份或输入无效")
+                        call_ids.add(block["id"])
+                        tool_indices[index] = len(tool_indices)
+                        fragments[index] = ""
+                    blocks[index] = block
+                    output_indices[index] = output_index = len(payload["content"])
+                    payload["content"].append(block)
+                    opened.add(index)
+                    if protocol == "responses":
+                        item = response_item(block, output_index, custom)
+                        items[index] = item
+                        added = {**item, "status": "in_progress"}
+                        added["content" if block["type"] == "text" else "arguments" if item["type"] == "function_call" else "input"] = [] if block["type"] == "text" else ""
+                        yield encode("response.output_item.added", output_index=output_index, item=added)
+                        if block["type"] == "text":
+                            yield encode("response.content_part.added", item_id=item["id"], output_index=output_index, content_index=0,
+                                         part={"type": "output_text", "text": "", "annotations": []})
+                    elif block["type"] == "tool_use":
+                        yield chat({"tool_calls": [{"index": tool_indices[index], "id": block["id"], "type": "function", "function": {"name": block["name"], "arguments": ""}}]})
+                    if block["type"] == "text" and block["text"]:
+                        if protocol == "responses":
+                            yield encode("response.output_text.delta", item_id=items[index]["id"], output_index=output_index, content_index=0, delta=block["text"], logprobs=[])
+                        else:
+                            yield chat({"content": block["text"]})
+                    continue
+                if index not in opened:
+                    raise ProtocolError("内容块未打开或已关闭")
+                block, output_index = blocks[index], output_indices[index]
+                if kind == "content_block_delta":
+                    delta = event["delta"]
+                    if delta["type"] == "text_delta" and block["type"] == "text":
+                        block["text"] += delta["text"]
+                        if protocol == "responses":
+                            yield encode("response.output_text.delta", item_id=items[index]["id"], output_index=output_index, content_index=0,
+                                         delta=delta["text"], logprobs=[])
+                        else:
+                            yield chat({"content": delta["text"]})
+                    elif delta["type"] == "input_json_delta" and block["type"] == "tool_use":
+                        fragments[index] += delta["partial_json"]
+                        if protocol == "chat" or not is_custom(custom, block["name"]):
+                            yield arguments_delta(index, delta["partial_json"])
+                    else:
+                        raise ProtocolError("无法保真的内容增量；不冒充工具 JSON")
+                else:
+                    if block["type"] == "tool_use":
+                        if fragments[index]:
+                            block["input"] = json.loads(fragments[index])
+                            if not isinstance(block["input"], dict):
+                                raise ProtocolError("工具输入必须是 JSON 对象")
+                        else:
+                            fragments[index] = json.dumps(block["input"], ensure_ascii=False)
+                            if protocol == "chat" or not is_custom(custom, block["name"]):
+                                yield arguments_delta(index, fragments[index])
+                    opened.remove(index)
+                    if protocol == "responses":
+                        item = response_item(block, output_index, custom)
+                        item["id"] = items[index]["id"]
+                        if item["type"] == "function_call":
+                            item["arguments"] = fragments[index]
+                        items[index] = item
+                        if block["type"] == "text":
+                            yield encode("response.output_text.done", item_id=item["id"], output_index=output_index, content_index=0, text=block["text"], logprobs=[])
+                            yield encode("response.content_part.done", item_id=item["id"], output_index=output_index, content_index=0, part=item["content"][0])
+                        elif item["type"] == "function_call":
+                            yield encode("response.function_call_arguments.done", item_id=item["id"], output_index=output_index, arguments=item["arguments"])
+                        else:
+                            yield encode("response.custom_tool_call_input.delta", item_id=item["id"], output_index=output_index, delta=item["input"])
+                            yield encode("response.custom_tool_call_input.done", item_id=item["id"], output_index=output_index, input=item["input"])
+                        yield encode("response.output_item.done", output_index=output_index, item=item)
             elif kind == "message_delta":
-                payload["stop_reason"] = event["delta"]["stop_reason"]
-                payload["usage"] = event.get("usage", {})
+                if not started or opened:
+                    raise ProtocolError("消息增量早于内容块完成")
+                reason = event["delta"].get("stop_reason")
+                if reason is not None:
+                    if reason not in {"end_turn", "stop_sequence", "tool_use", "max_tokens", "refusal"} or (payload["stop_reason"] is not None and reason != payload["stop_reason"]):
+                        raise ProtocolError("消息终止原因无效或冲突")
+                    payload["stop_reason"] = reason
+                # 原生用量为累计快照：覆盖已出现字段，不相加，也不丢起始缓存用量。
+                payload["usage"].update(event.get("usage", {}))
             elif kind == "message_stop":
+                if not started or opened or not payload["stop_reason"] or (payload["stop_reason"] == "tool_use" and not tool_indices):
+                    raise ProtocolError("消息未满足完成契约")
                 if protocol == "responses":
-                    final = finish_response(base, payload, custom)
-                    for i, item in enumerate(final["output"]):
-                        item["id"] = item_ids[i]
+                    final = {**finish_response(base, payload, custom), "output": list(items.values())}
                     if on_complete:
                         on_complete(final)
                     yield encode("response." + final["status"], response=final)
                 else:
-                    yield chat({}, "tool_calls" if tool_indices else "length" if payload["stop_reason"] == "max_tokens" else "stop")
+                    yield chat({}, finish_chat(payload)["choices"][0]["finish_reason"])
                     if include_usage:
                         yield "data: " + json.dumps({"id": base["id"].replace("resp_", "chatcmpl_"), "object": "chat.completion.chunk",
                             "created": base["created_at"], "model": model, "choices": [], "usage": finish_chat(payload)["usage"]}) + "\n\n"
                     yield "data: [DONE]\n\n"
                 return
+            # ping 与未来新增的独立事件不改变内容或完成状态。
         raise ProtocolError("上游在 message_stop 前断开")
-    except (ValueError, KeyError, TypeError, OSError, UnicodeError):
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, UnicodeError):
         error = {"type": "protocol_conversion_error", "message": "上游流不完整或无法保真转换；未返回成功终态"}
         if protocol == "responses":
-            yield encode("response.failed", response={**base, "status": "failed", "error": error})
+            yield encode("response.failed", response={**base, "status": "failed", "error": {"code": "server_error", "message": error["message"]}})
         else:
             yield "data: " + json.dumps({"error": error}, ensure_ascii=False) + "\n\n"
     finally:
