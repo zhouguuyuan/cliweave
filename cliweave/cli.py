@@ -32,11 +32,15 @@ def main(argv=None):
     serve.add_argument("--home", help="多账号注册、路由及私有网关密钥目录")
     from .account_cli import add_commands
     add_commands(commands)
+    from . import deploy
+    deploy.add_commands(commands)
     args = parser.parse_args(argv)
     try:
         if args.command in {"account", "route", "front"}:
             from .account_cli import run
             return run(args)
+        if args.command in {"service", "doctor", "health", "tunnel", "open"}:
+            return deploy.run(args)
         if args.command == "serve":
             if not 1 <= args.port <= 65535 or not 1 <= args.timeout <= 3600 or not 1 <= args.max_sessions <= 64:
                 parser.error("端口须为1–65535，超时为1–3600秒，会话上限为1–64")
@@ -58,10 +62,13 @@ def main(argv=None):
             except ImportError:
                 parser.error("缺少服务依赖；运行 pip install 'cliweave[server]' 或从源码安装 '.[server]'")
             print(f"推理密钥文件：{store.home / 'client.key'}；管理密钥文件：{store.home / 'management.key'}", file=sys.stderr)
-            uvicorn.run(create_app(model=args.model, timeout=args.timeout, max_sessions=args.max_sessions,
-                        store=store, api_key=client_key, management_key=management_key),
-                        host=args.host, port=args.port, access_log=False)
-            return 0
+            app = create_app(model=args.model, timeout=args.timeout, max_sessions=args.max_sessions,
+                             store=store, api_key=client_key, management_key=management_key)
+            app.state.listen = (args.host, args.port)
+            # uvicorn 处理 SIGINT/SIGTERM：停止接收、执行 lifespan 清理原生进程组后以 0 退出；端口占用等启动失败以 1 退出。
+            server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, access_log=False))
+            server.run()
+            return 0 if server.started else 1
         if args.login and (args.status or args.print_mode or args.prompt is not None or args.resume is not None):
             parser.error("--login 不与状态、推理或续接参数组合")
         session = prepare_session(args.channel, args.cwd, args.model)

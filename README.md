@@ -40,6 +40,8 @@ cliweave connect --channel gemini-native --cwd /path/to/project
 
 ## 独立部署
 
+常驻最短路径：`cliweave service install` → `cliweave doctor` → `cliweave open`。远程 SSH、无 systemd、多实例、更新/回退/卸载见[部署指南](docs/deployment.md)；控制台“部署与系统”提供只读状态与可复制命令。
+
 ```bash
 cliweave serve --host 127.0.0.1 --port 47321 --model claude-opus-5-5 --max-sessions 4
 # 另开终端；首次启动自动登记已安装客户端的默认原生目录，不读取其凭据

@@ -521,6 +521,7 @@ function renderAll() {
   renderRoutes();
   renderUsage();
   renderIntegration();
+  if (state.activeTab === 'system') void loadSystem();
 }
 
 function updateOutcomeOptions() {
@@ -834,6 +835,27 @@ function routeAction(action, alias, accountId) {
   }});
 }
 
+async function loadSystem() {
+  const details = $('#system-details'), commands = $('#system-commands');
+  details.replaceChildren(); commands.replaceChildren();
+  if (!state.key) { details.textContent = '连接后检查部署状态。'; return; }
+  try {
+    const data = await api('/system');
+    for (const [label, value] of [['运行版本', data.running_version], ['安装版本', data.installed_version], ['运行方式', data.mode], ['监听（服务主机）', data.listen], ['状态目录', data.home], ['服务', data.unit], ['启用 / 运行', `${data.enabled} / ${data.active}`], ['注销后常驻', data.linger]]) {
+      const row = makeElement('div'); row.append(makeElement('dt', label), makeElement('dd', displayValue(value))); details.append(row);
+    }
+    for (const fix of data.fixes || []) details.append(makeElement('p', fix));
+    const labels = {upgrade:'升级', rollback:'回退版本', restart:'重启', tunnel:'SSH 隧道（在本地电脑执行）', uninstall:'卸载服务（保留数据）', foreground:'无 systemd 前台运行', health:'健康检查'};
+    for (const [key, label] of Object.entries(labels)) {
+      const command = data.commands?.[key]; if (!command) continue;
+      const row = makeElement('div'); row.append(makeElement('h4', label), makeElement('pre', command, 'code-block'));
+      const button = makeElement('button', '复制', 'button button-secondary'); button.type = 'button';
+      button.onclick = () => run(async () => { await navigator.clipboard.writeText(command); statusMessage('命令已复制，未执行。'); }, button);
+      row.append(button); commands.append(row);
+    }
+  } catch (error) { details.textContent = `部署检查失败：${error.message}。请在服务主机运行 cliweave doctor。`; }
+}
+
 function switchTab(tab) {
   const panel = $(`#${tab}`);
   if (!panel) return;
@@ -850,7 +872,9 @@ function switchTab(tab) {
     routes: ['模型路由', '用稳定别名连接真实账号与原生模型目录。'],
     usage: ['调用统计', '查看服务端聚合的调用结果与已报告用量。'],
     integrate: ['接入与插件', '查看当前 origin 的协议地址和独立部署边界。'],
+    system: ['部署与系统', '检查服务主机的真实状态；管理命令只复制、不执行。'],
   };
+  if (tab === 'system') void loadSystem();
   setText('#page-title', titles[tab][0]);
   setText('#page-description', titles[tab][1]);
 }
@@ -949,6 +973,12 @@ function init() {
   renderAll();
   switchTab('overview');
   bindEvents();
+  const key = new URLSearchParams(window.location.hash.slice(1)).get('key');
+  if (key) {
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    state.key = key;
+    void run(() => loadData());
+  }
 }
 
 init();

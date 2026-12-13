@@ -168,7 +168,8 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
 
     @app.get("/health")
     async def health():
-        return {"status": "ok", "active_sessions": len(sessions), "generation_verified": False}
+        from . import __version__
+        return {"status": "ok", "app": "cliweave", "version": __version__, "active_sessions": len(sessions), "generation_verified": False}
 
     @app.get("/v1/models")
     async def models():

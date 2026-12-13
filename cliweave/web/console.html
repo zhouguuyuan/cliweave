@@ -22,6 +22,7 @@
         <button id="tab-routes" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="routes" data-tab="routes"><span class="nav-icon" aria-hidden="true">↗</span><span>模型路由</span></button>
         <button id="tab-usage" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="usage" data-tab="usage"><span class="nav-icon" aria-hidden="true">▤</span><span>调用统计</span></button>
         <button id="tab-integrate" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="integrate" data-tab="integrate"><span class="nav-icon" aria-hidden="true">⌘</span><span>接入与插件</span></button>
+        <button id="tab-system" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="system" data-tab="system"><span class="nav-icon" aria-hidden="true">⚙</span><span>部署与系统</span></button>
       </nav>
       <div class="sidebar-footer">
         <p>本机控制面</p>
@@ -133,6 +134,9 @@ cliweave front --client codex --model &lt;alias&gt; --cwd /path/to/project</pre>
           </div>
         </section>
 
+        <section class="tab-panel" id="system" role="tabpanel" aria-labelledby="tab-system" hidden>
+          <article class="surface-panel"><h3>当前部署</h3><p>只读检查；复制命令不会执行。服务健康不代表原生任务已成功。</p><dl id="system-details" class="endpoint-list"></dl><div id="system-commands"></div></article>
+        </section>
         <footer class="app-footer"><span>仅限本机 loopback。官方 CLI 的登录、策略与使用政策仍然适用。</span><span>CliWeave 不是供应商官方产品或背书。</span></footer>
       </main>
     </div>
