@@ -13,7 +13,7 @@ from cliweave.accounts import Store
 pytest_plugins = ("test_rpc_backends",)
 
 
-def follow(protocol, body, result, question=False):
+def follow(protocol, body, result, question=False, merged=False):
     value = deepcopy(body)
     if protocol == "messages":
         value["messages"] += [{"role": "assistant", "content": result["content"]}, {"role": "user", "content": [
@@ -24,14 +24,18 @@ def follow(protocol, body, result, question=False):
         value["messages"] += [result["choices"][0]["message"], {"role": "tool", "tool_call_id": result["choices"][0]["message"]["tool_calls"][0]["id"], "content": "外部结果"}]
     if question:
         key = "input" if protocol == "responses" else "messages"
-        value[key].append({"role": "user", "content": [{"type": "input_text" if protocol == "responses" else "text", "text": "新的只读问题"}]})
+        block = {"type": "input_text" if protocol == "responses" else "text", "text": "新的只读问题"}
+        if merged:
+            value[key][-1]["content"].append(block)
+        else:
+            value[key].append({"role": "user", "content": [block]})
     return value
 
 
-@pytest.mark.parametrize("protocol", ["messages", "responses", "chat"])
+@pytest.mark.parametrize("protocol,merged", [("messages", False), ("messages", True), ("responses", False), ("chat", False)])
 @pytest.mark.parametrize("empty_tools", [True, False])
 @pytest.mark.parametrize("locked", [False, True])
-def test_snapshot_does_not_touch_main_session(monkeypatch, protocol, empty_tools, locked):
+def test_snapshot_does_not_touch_main_session(monkeypatch, protocol, merged, empty_tools, locked):
     FakeSession.instances, FakeSession.mode = [], "tool"
     monkeypatch.setattr(server, "ClaudeBridgeSession", FakeSession)
     async def run():
@@ -43,7 +47,7 @@ def test_snapshot_does_not_touch_main_session(monkeypatch, protocol, empty_tools
             pending = set(main.pending)
             if locked:
                 await main.lock.acquire()
-            side = follow(protocol, body, first, True)
+            side = follow(protocol, body, first, True, merged=merged)
             if empty_tools:
                 side["tools"] = []
             else:
@@ -61,8 +65,9 @@ def test_snapshot_does_not_touch_main_session(monkeypatch, protocol, empty_tools
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("merged", [False, True])
 @pytest.mark.parametrize("empty_tools", [True, False])
-def test_real_codex_waiter_survives_snapshot(tmp_path, monkeypatch, backend, empty_tools):
+def test_real_codex_waiter_survives_snapshot(tmp_path, monkeypatch, backend, empty_tools, merged):
     monkeypatch.setenv("FIXTURE_MODE", "tool")
     store = Store(tmp_path / "state")
     store.add_account("a", "codex")
@@ -74,7 +79,7 @@ def test_real_codex_waiter_survives_snapshot(tmp_path, monkeypatch, backend, emp
             first = (await c.post("/v1/messages", json=body)).json()
             main = next(iter(app.state.sessions.values()))[0]
             pid, waiting = main.process.pid, set(main._waiters)
-            side = follow("messages", body, first, True)
+            side = follow("messages", body, first, True, merged=merged)
             if empty_tools:
                 side["tools"] = []
             else:

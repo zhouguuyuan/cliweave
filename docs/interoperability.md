@@ -31,6 +31,17 @@
 
 原生 CLI 到内部事件目前只公开文本与客户端工具；隐藏推理/签名、原生并行批次、异步工具 running 状态和多模态尚未实现端到端无损映射。转换器能处理一个上游消息中的多个工具块，不等于所有原生后端都已按原生批次暴露并行工具。未知终止原因（包括尚未适配的 pause_turn）不静默当成 completed。
 
+## 输入控制与合并侧问（0.3.2）
+
+- 工具结果之后的顶层新文本可以与 tool_result 同属一个 user content。只读快照仍要求 tools 为空或 choice none、最新工具调用完整配对且存在非空顶层新问题；结果块内部文本不算侧问。它创建独立只读执行，不消费主会话 pending、不唤醒 waiter，也不改变主进程或锁。修复对齐 Orchestra 的合并消息修复，独立服务与插件辅助函数不再遗留旧判定。
+- Chat `reasoning_effort` 与 Responses `reasoning.effort` 映射到统一 output_config.effort；冲突值、错误类型与未知级别明确拒绝。Codex 向原生 turn/start 传 effort；Claude 仅接受其 CLI 已接入的 low/medium/high/xhigh/max；agy 暂不接受独立 effort 覆盖，应选择原生目录中已声明思考级别的模型。请求级别不支持时，在认证或进程启动前失败，不悄悄用默认级别。
+- temperature、top_p、top_k、非空 stop/stop_sequences 尚无已验证的原生透传路径，因此 HTTP 返回 400，插件 start 返回 unsupported_request_option。省略/null 以及空停止列表没有覆盖效果，仍可使用。不能把提示词建议冒充原生采样或停止控制。移除该限制的条件是接入真实原生控制并有消费测试。
+- 按 [OpenAI function calling](https://developers.openai.com/api/docs/guides/function-calling)，strict 参数与 custom grammar 都约束模型生成，不能降级成生成后的 JSON Schema 校验或描述提示。本轮对显式 strict true、grammar 请求在启动前报不支持；非 strict function 和纯文本 custom 工具保留。接口兼容不代表复现供应商所有默认值或生成保证。
+- Anthropic 异步工具 status running 不能当作空的已完成结果；目前对工具结果 status 扩展明确返回 unsupported_async_tool_result，保留 pending，待异步生命周期真正实现后再解除。
+- 活动原生进程尚无已验证的 system（含有序历史中的 developer/system）/max_tokens/effort 动态更新路径。工具续接若改变这些值，返回 continuation_control_changed，结果不发送、pending 不消费；恢复原控制值仍可完成原回合。system 的字符串与等价文本块可互换，不因缓存提示差异误拒绝。新的只读快照是独立执行，不受主进程控制值限制。这是相对原生 HTTP 的明确限制，不假装逐轮覆盖已经生效。
+
+复验：`python -m pytest tests/test_request_controls.py tests/test_readonly_isolation.py`。后者包含真实合成 Codex stdio 子进程：合并侧问前后 PID、waiter 与主任务 pending 不变，原主结果仍可正常续接。它不是调用真实模型或重放用户业务。
+
 ## 本轮验收
 
 1. Messages、Responses、Chat 请求可路由到显式配置的三类原生后端；不支持的输入须在启动前拒绝。

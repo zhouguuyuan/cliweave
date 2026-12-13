@@ -13,7 +13,13 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
-from .bridge import LIMIT, ClaudeBridgeSession, importable_history, readonly_snapshot
+from .bridge import (
+    LIMIT,
+    ClaudeBridgeSession,
+    importable_history,
+    readonly_snapshot,
+    request_option_error,
+)
 
 
 class RequestError(ValueError):
@@ -25,7 +31,8 @@ class RequestError(ValueError):
 def _error(event):
     error = event.get("error", {})
     safe = event.get("safe_fallback") is True
-    return RequestError(429 if safe else 502, "rate_limit_error" if safe else error.get("code", "native_failed"),
+    return RequestError(429 if safe else 400 if error.get("code") == "unsupported_request_option" else 502,
+                        "rate_limit_error" if safe else error.get("code", "native_failed"),
                         error.get("message", "原生模型未完成；不会重放"))
 
 
@@ -33,9 +40,19 @@ def _catalog(tools):
     return sorted(({k: v for k, v in tool.items() if k != "cache_control"} for tool in tools), key=lambda tool: tool["name"])
 
 
+def _process_controls(body):
+    system = body.get("system", "")
+    text = system if isinstance(system, str) else "\n\n".join(block["text"] for block in system)
+    inline = [(i, message.get("cliweave_original_role", "system"), message["content"])
+              for i, message in enumerate(body["messages"]) if message["role"] == "system"]
+    return text, inline, body["max_tokens"], body.get("output_config", {}).get("effort")
+
+
 def _validate(body):
     if not isinstance(body, dict) or not isinstance(body.get("model"), str) or not body["model"]:
         raise ValueError("需要非空模型路由名称")
+    if error := request_option_error(body):
+        raise RequestError(400, "unsupported_request_option", error)
     if type(body.get("max_tokens")) is not int or body["max_tokens"] <= 0:
         raise ValueError("max_tokens 须为正整数")
     if type(body.get("stream", False)) is not bool:
@@ -50,6 +67,8 @@ def _validate(body):
         if not isinstance(content, (str, list)) or isinstance(content, list) and any(
                 not isinstance(b, dict) or not isinstance(b.get("type"), str) for b in content):
             raise ValueError("消息内容须为文本或内容块列表")
+        if isinstance(content, list) and any(b["type"] == "tool_result" and b.get("status") is not None for b in content):
+            raise RequestError(400, "unsupported_async_tool_result", "暂不支持异步工具状态；未消费结果或续接活动会话")
     system = body.get("system", [])
     if not isinstance(system, str) and not (isinstance(system, list) and all(
             isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) for b in system)):
@@ -186,6 +205,8 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                 raise RequestError(409, "native_session_busy", "同一会话已有在途请求")
             if _catalog(tools) != _catalog(session.tools) or choice != session.choice:
                 raise RequestError(400, "tool_catalog_changed", "活动会话的工具或选择策略已变化；未发送结果")
+            if _process_controls(body) != session.http_controls:
+                raise RequestError(400, "continuation_control_changed", "活动原生进程暂不能更新 system、max_tokens 或 effort；未发送工具结果")
         else:
             if len(sessions) >= max_sessions:
                 raise RequestError(503, "session_capacity", "活动会话已达上限；未启动模型")
@@ -204,6 +225,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                     from .agy_bridge import AgyBridgeSession
                     factory = AgyBridgeSession
             session = factory(target, timeout=timeout)
+            session.http_controls = _process_controls(body)
             sessions[key] = (session, scope)  # 首个 await 前占位，容量检查不会竞态超售。
         await session.lock.acquire()
         if session.timer:

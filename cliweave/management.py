@@ -242,7 +242,9 @@ def install_management(app, store, error):
     @app.get("/v0/management/capabilities")
     async def capabilities():
         return {"backends": ["claude", "codex", "agy"], "protocols": ["messages", "responses", "chat.completions"],
-                "client_tools": True, "custom_tools": "Responses 通过 input 字符串中继，不执行 grammar 校验",
+                "client_tools": True, "custom_tools": "Responses 仅支持纯文本 input；grammar 请求在启动前拒绝",
+                "native_sampling_controls": False, "strict_tool_generation": False,
+                "custom_grammar": False, "async_tool_results": False, "merged_readonly_question": True,
                 "multimodal": False, "previous_response_id": True, "response_history_storage": "bounded_memory_visible_only", "websocket": False,
                 "supports_websocket": False, "supports_multimodal": False, "independent_deployment": True,
                 "plugins": ["orchestra.native_backends", "cliweave.model_backends"], "plugin_api_version": "1",

@@ -9,7 +9,7 @@ import uuid
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .bridge import LIMIT
+from .bridge import LIMIT, request_option_error
 
 
 class ProtocolError(ValueError):
@@ -52,6 +52,8 @@ def user_identity(body):
 def normalize(body, protocol):
     if not isinstance(body, dict):
         raise ProtocolError("请求须为 JSON 对象")
+    if error := request_option_error(body):
+        raise ProtocolError(error)
     if body.get("previous_response_id") or body.get("conversation"):
         raise ProtocolError("不支持 previous_response_id 或服务端 conversation；请传完整有序历史")
     if body.get("background"):
@@ -88,14 +90,18 @@ def normalize(body, protocol):
         spec = tool.get("function", {}) if protocol == "chat" else tool
         if kind not in {"function", "custom"} or not isinstance(spec, dict) or not isinstance(spec.get("name"), str):
             raise ProtocolError("只支持 function/custom 客户端工具；namespace/服务端工具需显式适配")
+        if spec.get("strict") is not None and (type(spec["strict"]) is not bool or spec["strict"]):
+            raise ProtocolError("暂不支持原生 strict 工具生成保证；不能降级成事后校验")
         namespace = tool.get("_namespace")
         name = namespace + "/" + spec["name"] if namespace else spec["name"]
         mapping[name] = {"type": kind, "namespace": namespace, "name": spec["name"]} if namespace else kind
         schema = ({"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"], "additionalProperties": False}
                   if kind == "custom" else spec.get("parameters", {"type": "object", "properties": {}}))
         description = spec.get("description", "")
-        if kind == "custom" and spec.get("format"):
-            description += "\n调用方要求的原始输入格式：" + json.dumps(spec["format"], ensure_ascii=False)
+        if kind == "custom" and spec.get("format") is not None:
+            format_ = spec["format"]
+            if not isinstance(format_, dict) or format_.get("type") != "text":
+                raise ProtocolError("暂不支持原生 custom grammar 约束；不能降级成描述提示")
         result["tools"].append({"name": name, "description": description, "input_schema": schema})
     choice = body.get("tool_choice", "auto")
     if isinstance(choice, str):
@@ -167,9 +173,18 @@ def normalize(body, protocol):
     user = user_identity(body)
     if user is not None:
         result["metadata"] = {"user_id": user}
-    effort = body.get("reasoning", {}).get("effort") if isinstance(body.get("reasoning", {}), dict) else None
-    if effort:
+    reasoning = body.get("reasoning")
+    if reasoning is not None and not isinstance(reasoning, dict):
+        raise ProtocolError("reasoning 须为对象")
+    effort = reasoning.get("effort") if reasoning is not None else None
+    chat_effort = body.get("reasoning_effort")
+    if effort is not None and chat_effort is not None and effort != chat_effort:
+        raise ProtocolError("reasoning.effort 与 reasoning_effort 冲突")
+    effort = effort if effort is not None else chat_effort
+    if effort is not None:
         result["output_config"] = {"effort": effort}
+    if error := request_option_error(result):
+        raise ProtocolError(error)
     return result, mapping
 
 

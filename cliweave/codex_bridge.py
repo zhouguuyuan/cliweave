@@ -10,13 +10,15 @@ from jsonschema import SchemaError, ValidationError, validate
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
-from .bridge import TOOL_PREFIX, _error
+from .bridge import TOOL_PREFIX, _error, request_option_error
 from .codex_session import prepare_codex_session
 from .rpc_bridge import RPCBridgeSession
 
 
 class CodexBridgeSession(RPCBridgeSession):
     async def start(self, body):
+        if error := request_option_error(body, "codex"):
+            return _error("unsupported_request_option", error)
         try:
             prompt = self.setup(body)
             prepare = self.host_connection.prepare_session if self.host_connection else prepare_codex_session

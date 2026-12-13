@@ -39,8 +39,8 @@ def readonly_snapshot(body, results, tools, choice):
     if isinstance(content, str):
         question = bool(content.strip())
     elif isinstance(content, list):
-        question = (not any(b.get("type") == "tool_result" for b in content)
-                    and any(b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip() for b in content))
+        # 只看结果块之外的顶层新问题；工具结果内的文本不能冒充侧问。
+        question = any(b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip() for b in content)
     else:
         question = False
     if not question:
@@ -50,6 +50,28 @@ def readonly_snapshot(body, results, tools, choice):
     calls = [b.get("id") for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"] if isinstance(blocks, list) else []
     return (bool(calls) and all(isinstance(i, str) and i for i in calls)
             and len(set(calls)) == len(calls) == len(results) and set(calls) == {r["tool_use_id"] for r in results})
+
+
+def request_option_error(body, provider=None):
+    """不能由原生客户端落实的控制项，必须在认证/进程启动前拒绝。"""
+    for field in ("temperature", "top_p", "top_k", "stop", "stop_sequences"):
+        value = body.get(field)
+        if field in {"stop", "stop_sequences"} and value == []:
+            continue  # 空停止列表没有控制效果，与未指定相同。
+        if value is not None:
+            return f"原生桥暂不支持请求参数 {field}；未启动模型"
+    config = body.get("output_config", {})
+    if not isinstance(config, dict):
+        return "output_config 须为对象；未启动模型"
+    effort = config.get("effort")
+    if effort is not None:
+        if not isinstance(effort, str) or effort not in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
+            return "output_config.effort 不是支持的思考级别；未启动模型"
+        if provider == "claude" and effort not in {"low", "medium", "high", "xhigh", "max"}:
+            return "Claude 原生桥无法落实该 output_config.effort；未启动模型"
+        if provider == "agy":
+            return "agy 原生桥暂不支持独立 output_config.effort；请选择已声明思考级别的模型；未启动模型"
+    return None
 
 
 def client_tool(tool):
@@ -125,6 +147,8 @@ class ClaudeBridgeSession:
         self._continuation = []
 
     async def start(self, body):
+        if error := request_option_error(body, "claude"):
+            return _error("unsupported_request_option", error)
         if os.name != "posix":
             return _error("unsupported_platform", "模型桥需要 POSIX Unix socket；未启动模型")
         prepare_session = self.connection.prepare_session

@@ -7,7 +7,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from .bridge import LIMIT, _error
+from .bridge import LIMIT, _error, request_option_error
 from .rpc_bridge import RPCBridgeSession
 
 
@@ -35,6 +35,8 @@ def option_values(options):
 
 class AgyBridgeSession(RPCBridgeSession):
     async def start(self, body):
+        if error := request_option_error(body, "agy"):
+            return _error("unsupported_request_option", error)
         try:
             prompt = self.setup(body)
             path = str(Path(self._tmp.name) / "relay.sock")
