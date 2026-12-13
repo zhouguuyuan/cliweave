@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import signal
 import sys
@@ -351,47 +352,100 @@ class ClaudeBridgeSession:
     async def _pump(self):
         terminal = False
         partial = False
+        stage = "stdout_read"
+
+        async def read_event():
+            nonlocal stage
+            stage = "stdout_read"
+            try:
+                line = await self.process.stdout.readline()
+            except ValueError:
+                stage = "line_limit"
+                raise
+            if not line:
+                return None
+            stage = "line_limit"
+            if len(line) > LIMIT:
+                raise ValueError("原生事件超过单行上限")
+            stage = "non_json"
+            event = json.loads(line)
+            stage = "event_shape"
+            if not isinstance(event, dict):
+                raise TypeError("事件不是对象")
+            stage = "parent_tool"
+            if event.get("parent_tool_use_id"):
+                raise ValueError("模型后端不得启动子代理")
+            return event
+
+        async def finish():
+            nonlocal stage
+            # result 是回合终态，不是进程已退出；继续排空，避免退出被满管道卡住。
+            while (tail := await read_event()) is not None:
+                stage = "post_result_event"
+                if tail.get("type") in {"assistant", "user", "stream_event", "result"} or (
+                        tail.get("type") == "system" and tail.get("subtype") == "permission_denied"):
+                    raise ValueError("终态后出现新回合或策略拒绝；不能伪造完成")
+            stage = "exit_wait"
+            await self.process.wait()
+
         try:
-            while line := await self.process.stdout.readline():
-                event = json.loads(line)
-                if not isinstance(event, dict):
-                    raise TypeError("事件不是对象")
+            while (event := await read_event()) is not None:
                 if self._failed:
                     return
                 kind = event.get("type")
-                if event.get("parent_tool_use_id"):
-                    raise ValueError("模型后端不得启动子代理")
                 if kind == "stream_event":
+                    stage = "stream_event"
                     ev = event.get("event", {})
+                    if not isinstance(ev, dict):
+                        raise TypeError("流事件须为对象")
                     if ev.get("type") == "message_start":
-                        self.served_model = ev.get("message", {}).get("model")
-                    elif ev.get("type") == "content_block_delta" and ev.get("delta", {}).get("type") == "text_delta":
-                        text = ev["delta"].get("text", "")
-                        if text:
-                            partial = self._visible = True
-                            self._queue.put_nowait({"type": "text", "text": text})
+                        message = ev.get("message", {})
+                        if not isinstance(message, dict):
+                            raise TypeError("流消息须为对象")
+                        self.served_model = message.get("model")
+                    elif ev.get("type") == "content_block_delta":
+                        delta = ev.get("delta", {})
+                        if not isinstance(delta, dict):
+                            raise TypeError("流增量须为对象")
+                        if delta.get("type") == "text_delta":
+                            text = delta.get("text", "")
+                            if not isinstance(text, str):
+                                raise TypeError("文本增量须为字符串")
+                            if text:
+                                partial = self._visible = True
+                                self._queue.put_nowait({"type": "text", "text": text})
                 elif kind == "assistant":
+                    stage = "assistant_message"
                     if event.get("error"):
                         code = event["error"]
+                        if not isinstance(code, str):
+                            raise TypeError("模型错误类别须为字符串")
                         self._queue.put_nowait(_error(code, "官方 CLI 返回模型错误", safe_fallback=code == "rate_limit" and not self._visible))
                         return
-                    if not partial:
-                        for block in event.get("message", {}).get("content", []):
-                            if block.get("type") == "text" and block.get("text"):
-                                self._visible = True
-                                self._queue.put_nowait({"type": "text", "text": block["text"]})
+                    message = event.get("message", {})
+                    if not isinstance(message, dict) or not isinstance(message.get("content", []), list):
+                        raise TypeError("模型消息须含内容块列表")
+                    for block in message.get("content", []):
+                        if not isinstance(block, dict) or block.get("type") == "text" and not isinstance(block.get("text"), str):
+                            raise TypeError("模型内容块无效")
+                        if not partial and block.get("type") == "text" and block.get("text"):
+                            self._visible = True
+                            self._queue.put_nowait({"type": "text", "text": block["text"]})
                     partial = False
                 elif kind == "user" and self._waiters:
-                    # CLI 自己取消/拒绝仍在等待调用方的 MCP 请求时，不能把后续
-                    # 原生重试当成新的业务工具交给前端再执行一次。
-                    content = event.get("message", {}).get("content", [])
-                    if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error") for b in content):
+                    stage = "user_message"
+                    # 原生取消/拒绝仍在等待调用方的 MCP 请求时，不能把原生重试交出再执行。
+                    message = event.get("message", {})
+                    if not isinstance(message, dict) or not isinstance(message.get("content", []), list):
+                        raise TypeError("原生用户消息须含内容块列表")
+                    if any(isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error") for b in message.get("content", [])):
                         self._tool_disconnected()
                         return
                 elif kind == "system" and event.get("subtype") == "permission_denied":
                     self._queue.put_nowait(_error("permission_denied", "原生策略拒绝模型桥工具；不会跨目标重放"))
                     return
                 elif kind == "rate_limit_event":
+                    stage = "rate_limit_info"
                     info = event.get("rate_limit_info", {})
                     if not isinstance(info, dict):
                         raise TypeError("非法原生额度事件")
@@ -404,9 +458,12 @@ class ClaudeBridgeSession:
                 elif kind == "result":
                     terminal = True
                     self.usage = event.get("usage")
-                    await asyncio.wait_for(self.process.wait(), 5)
+                    await asyncio.wait_for(finish(), self.spec.timeout)
+                    if self._failed:
+                        return
                     if (self.process.returncode != 0 or event.get("is_error") is not False
-                            or event.get("subtype") != "success" or event.get("permission_denials")):
+                            or event.get("subtype") != "success" or event.get("permission_denials")
+                            or event.get("terminal_reason") in {"aborted_streaming", "aborted_tools"}):
                         self._queue.put_nowait(_error("permission_denied" if event.get("permission_denials") else "native_failed",
                                                      "官方 CLI 终态不满足成功契约；不会重放"))
                     else:
@@ -415,8 +472,14 @@ class ClaudeBridgeSession:
                     return
             if not terminal:
                 self._queue.put_nowait(_error("native_output_closed", "原生输出在成功终态前关闭；不会重放"))
-        except (OSError, ValueError, TypeError, TimeoutError):
-            self._queue.put_nowait(_error("native_protocol_error", "原生模型桥事件无效；不会重放"))
+        except (OSError, ValueError, TypeError, AttributeError, TimeoutError) as exc:
+            if isinstance(exc, TimeoutError) and terminal:
+                stage = "exit_wait_timeout"
+            code = "native_exit_timeout" if stage == "exit_wait_timeout" else "native_protocol_error"
+            failure = _error(code, "原生模型桥事件或进程退出未满足契约；不会重放")
+            failure["error"].update(diagnostic_stage=stage, exception_type=type(exc).__name__)
+            logging.getLogger(__name__).warning("原生模型桥失败 diagnostic_stage=%s exception_type=%s", stage, type(exc).__name__)
+            self._queue.put_nowait(failure)
 
     async def event(self, deadline=None):
         if self._first is not None:

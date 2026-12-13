@@ -20,6 +20,7 @@ from .bridge import (
     readonly_snapshot,
     request_option_error,
 )
+from .protocols import coalesce_messages
 
 
 class RequestError(ValueError):
@@ -97,6 +98,7 @@ def _validate(body):
     metadata = body.get("metadata", {})
     if not isinstance(metadata, dict) or metadata.get("user_id") is not None and not isinstance(metadata["user_id"], str):
         raise ValueError("metadata.user_id 须为字符串")
+    messages = body["messages"] = coalesce_messages(messages)
     last = max((i for i, m in enumerate(messages) if m["role"] == "assistant"), default=-1)
     results = [b for m in messages[last + 1:] if m["role"] == "user" and isinstance(m["content"], list)
                for b in m["content"] if b["type"] == "tool_result"]

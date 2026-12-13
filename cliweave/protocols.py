@@ -49,6 +49,30 @@ def user_identity(body):
     return user
 
 
+def coalesce_messages(messages):
+    """组装连续 assistant 回合；纯工具结果可合并，但不吞掉新用户问题边界。"""
+    def blocks(content):
+        return ([{"type": "text", "text": content}] if content else []) if isinstance(content, str) else list(content)
+
+    def results_only(message):
+        content = message["content"]
+        return message["role"] == "user" and isinstance(content, list) and bool(content) and all(
+            block.get("type") == "tool_result" for block in content)
+
+    merged = []
+    for message in messages:
+        if merged and message["role"] == merged[-1]["role"] and (
+                message["role"] == "assistant" or results_only(message) and results_only(merged[-1])):
+            previous = merged[-1]
+            if isinstance(previous["content"], str):
+                previous["content"] = blocks(previous["content"])
+            previous["content"].extend(blocks(message["content"]))
+        else:
+            content = message["content"]
+            merged.append({**message, "content": list(content) if isinstance(content, list) else content})
+    return merged
+
+
 def normalize(body, protocol):
     if not isinstance(body, dict):
         raise ProtocolError("请求须为 JSON 对象")
@@ -158,17 +182,7 @@ def normalize(body, protocol):
                 result["messages"].append({"role": role, "content": content})
         else:
             raise ProtocolError("不支持该历史条目；不能导入隐藏推理、缓存或服务端工具状态")
-    # Responses 的多个函数输出属于同一个用户回合，合并后供会话匹配使用。
-    merged = []
-    def tool_only(message):
-        kind = "tool_use" if message["role"] == "assistant" else "tool_result" if message["role"] == "user" else None
-        return isinstance(message["content"], list) and bool(message["content"]) and all(b.get("type") == kind for b in message["content"])
-    for message in result["messages"]:
-        if merged and message["role"] == merged[-1]["role"] and tool_only(message) and tool_only(merged[-1]):
-            merged[-1]["content"].extend(message["content"])
-        else:
-            merged.append(message)
-    result["messages"] = merged
+    result["messages"] = coalesce_messages(result["messages"])
     result["system"] = "\n\n".join(system)
     user = user_identity(body)
     if user is not None:

@@ -42,6 +42,15 @@
 
 复验：`python -m pytest tests/test_request_controls.py tests/test_readonly_isolation.py`。后者包含真实合成 Codex stdio 子进程：合并侧问前后 PID、waiter 与主任务 pending 不变，原主结果仍可正常续接。它不是调用真实模型或重放用户业务。
 
+## 历史回合与原生退出（0.3.3）
+
+- 按 [Anthropic SDK 的同角色回合语义](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/message_create_params.py) 与 [OpenAI function calling 的完整 output 回填约定](https://developers.openai.com/api/docs/guides/function-calling)，Responses 的 message/function_call 项目和 Chat 的连续 assistant 消息须先组装成同一逻辑回合。`cliweave.protocols.coalesce_messages(messages)` 在基本消息形状校验后使用，返回新列表，不修改源消息或内容列表；文本、调用 ID、参数和原顺序不变。所有三个 HTTP 入口共享该规则。连续纯工具结果可以合并，但不把结果后的新 user 问题吞进结果消息，也不跨 system/developer/user 边界。其他宿主须在自己的入口消费此函数，单纯安装依赖不等于宿主已接线。
+- [Claude Code 官方 stream-json 契约](https://code.claude.com/docs/en/headless#stream-responses) 明确每行是 JSON 对象，result 后还可能有通知，子代理消息通过非空 parent_tool_use_id 区分。保持模型后端不能自行启动子代理的红线，不靠忽略这些消息或放宽权限修复协议错误。
+- result 不再触发写死的五秒退出等待：在会话既有 timeout 内继续有界读取 stdout，避免系统通知填满管道阻塞退出。只在实际退出码为 0、subtype success、is_error false、没有 permission_denials 且没有 aborted_streaming/aborted_tools 取消标记时发 done。result 后若出现新 assistant/user/stream_event/result 或策略拒绝，明确失败，不丢弃后续回合冒充完成。超时仍为失败，不杀进程后伪造成功，也不重放任务。
+- 协议异常的 error 对象增加安全字段 diagnostic_stage 和 exception_type；日志只写固定分支标签与内建异常类名，不写正文、原始异常、账号、ID 或 stderr。分支标签：stdout_read、line_limit、non_json、event_shape、parent_tool、stream_event、assistant_message、user_message、rate_limit_info、post_result_event、exit_wait、exit_wait_timeout。退出等待超时为 native_exit_timeout，其余结构异常保持 native_protocol_error。该诊断能定位后续故障，不能倒推此前未记录分支的生产 502 根因。
+
+复验（每批不超过三个文件）：`python -m pytest tests/test_assistant_turn_history.py tests/test_native_event_errors.py tests/test_bridge.py`。包含三入口侧问隔离、源历史不变与幂等性、真实合成 CLI 的 5.2 秒延迟退出、大于管道容量的系统通知尾流、退出超时、坏事件隐私检查、非零退出与取消终态。测试不调用真实模型、不重放用户业务；生产宿主集成与真实请求验收独立记录。
+
 ## 本轮验收
 
 1. Messages、Responses、Chat 请求可路由到显式配置的三类原生后端；不支持的输入须在启动前拒绝。

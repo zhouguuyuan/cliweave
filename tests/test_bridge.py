@@ -1,6 +1,7 @@
 """桥核心历史续接、图像转换和丢失会话边界；不请求真实模型。"""
 import asyncio
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -59,6 +60,23 @@ def test_schema_external_ref_never_fetches_or_hands_out_tool(monkeypatch):
         await asyncio.create_task(session._rpc(reader, writer))
         assert "error" in json.loads(output[0]) and not session._waiters and session._queue.empty()
         await session.close()
+    asyncio.run(run())
+
+
+def test_successful_result_can_wait_longer_than_five_seconds_for_real_exit():
+    async def run():
+        session = ClaudeBridgeSession(SimpleNamespace(model="synthetic"), timeout=8)
+        source = ('import json,time; print(json.dumps({"type":"result","subtype":"success","is_error":False}),flush=True); '
+                  'time.sleep(5.2)')
+        session.process = await asyncio.create_subprocess_exec(sys.executable, "-I", "-c", source,
+            stdout=asyncio.subprocess.PIPE, start_new_session=True)
+        try:
+            await session._pump()
+            event = session._queue.get_nowait()
+            assert event["type"] == "done", event
+            assert session.completed(event) and session.process.returncode == 0
+        finally:
+            await session.close()
     asyncio.run(run())
 
 
