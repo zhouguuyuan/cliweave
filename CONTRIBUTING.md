@@ -39,6 +39,6 @@ Preserve native approvals and organization policies. A missing native completion
 - Explain the user-visible outcome and link a reproduction or issue when one exists.
 - Include the exact checks you ran and their results; distinguish synthetic coverage from live verification.
 - Add a regression fixture for changed behavior and keep private runtime data out of Git.
-- Update the [English overview](README.md) and [Chinese reference](README.zh-CN.md) when their user-facing instructions change.
+- Keep the [English overview](README.md) and [Chinese overview](README.zh-CN.md) aligned; maintain detailed account and protocol instructions in the [operations guide](docs/usage.zh-CN.md).
 
 Contributions use the repository's [MIT license](LICENSE). Preserve existing copyright and [source notices](NOTICE).

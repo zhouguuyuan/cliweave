@@ -1,0 +1,36 @@
+name: Bug report / 问题反馈
+description: Report a reproducible connection, routing, or protocol problem.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve CliWeave. English and 简体中文 are welcome.
+        Keep account profiles, authentication files, keys, and private histories out of this report. For sensitive security issues, check the repository's Security tab for private reporting options before posting publicly.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment / 运行环境
+      description: Include OS, Python, CliWeave and official CLI versions, frontend/backend, and the protocol used. Omit account identifiers and credentials.
+      placeholder: "Linux; Python version; CliWeave version; frontend → backend; Messages / Responses / Chat Completions"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction / 最小复现
+      description: Give the commands or steps, using a synthetic prompt and sanitized configuration. Say whether the backend was synthetic or real.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and actual result / 预期与实际结果
+      description: Describe what should happen, what happened, and whether the request had already produced output or tool effects.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized diagnostics / 脱敏诊断
+      description: Optional error code or short event sample. Review it before submitting; never paste a native profile, gateway key, or full private conversation.
+      render: text

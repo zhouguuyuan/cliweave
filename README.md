@@ -81,7 +81,7 @@ Tool request → Caller approval → Caller execution → Same native session
 | Chat Completions | `POST /v1/chat/completions` | Text, function tools, JSON/SSE |
 | Model catalog | `GET /v1/models` | Registered aliases with enabled accounts |
 
-See the [interoperability guide](docs/interoperability.md) for protocol fidelity and the [Chinese operations reference](README.zh-CN.md) for account management, routing, session recovery, and verification notes. Gemini CLI currently supports native terminal connection only; `agy` is a backend, with no private frontend-protocol compatibility claim.
+See the [interoperability guide](docs/interoperability.md) for protocol fidelity and the [Chinese operations reference](docs/usage.zh-CN.md) for account management, routing, session recovery, and verification notes. Gemini CLI currently supports native terminal connection only; `agy` is a backend, with no private frontend-protocol compatibility claim.
 
 ## Boundaries that matter
 
@@ -91,11 +91,11 @@ See the [interoperability guide](docs/interoperability.md) for protocol fidelity
 - **Session continuity.** Active tool turns require the same server instance. Restarting loses live sessions; missing native completion evidence is reported as failure.
 - **Explicit execution.** An already-started request is not silently replayed through another account. Quota observations depend on each CLI; unknown usage stays unknown.
 
-CliWeave is independently maintained. Vendor terms and organization policies apply; verify that your intended use is permitted. Compatibility tests are not a guarantee of every account, model, or CLI version. Detailed validation scope is recorded in the [verification reference](README.zh-CN.md#性能与验证).
+CliWeave is independently maintained. Vendor terms and organization policies apply; verify that your intended use is permitted. Compatibility tests are not a guarantee of every account, model, or CLI version. Detailed validation scope is recorded in the [verification reference](docs/usage.zh-CN.md#性能与验证).
 
 ## Contribute
 
-A small protocol fixture can make a useful first contribution: an ordered tool turn, an explicit error, or a documented capability boundary. Start with [Contributing](CONTRIBUTING.md) and the [community guide](docs/community.md). [Report issues](https://github.com/zhouguuyuan/cliweave/issues) with sanitized CLI versions and reproduction steps, never credentials or private profiles.
+A small protocol fixture can make a useful first contribution: an ordered tool turn, an explicit error, or a documented capability boundary. Start with [Contributing](CONTRIBUTING.md) and the [community guide](docs/community.md). [Report issues](https://github.com/zhouguuyuan/cliweave/issues/new/choose) with sanitized CLI versions and reproduction steps, never credentials or private profiles.
 
 ## License and credits
 
