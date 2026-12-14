@@ -1,4 +1,4 @@
-"""使用真实子进程的合成 Codex/ACP 协议测试，不消费模型额度。"""
+"""Synthetic Codex/ACP protocol tests using actual subprocesses without consuming model quota."""
 import asyncio
 import os
 import sys
@@ -22,16 +22,16 @@ def send(row):
 def reply(i,r): send({'jsonrpc':'2.0','id':i,'result':r})
 def done():
  if provider=='codex':
-  send({'method':'item/agentMessage/delta','params':{'delta':'完成'}})
+  send({'method':'item/agentMessage/delta','params':{'delta':'Done'}})
   send({'method':'turn/completed','params':{'turn':{'status':'failed' if mode=='failure' else 'completed'}}})
  else:
-  send({'method':'session/update','params':{'sessionId':session_id,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'完成'}}}})
+  send({'method':'session/update','params':{'sessionId':session_id,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'Done'}}}})
   reply(prompt_id,{'stopReason':'cancelled' if mode=='failure' else 'end_turn'})
 def relay_call():
  c=socket.socket(socket.AF_UNIX); c.connect(relay)
  c.sendall((json.dumps({'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'t0','arguments':{'path':'fixture'}}})+'\n').encode())
  result=json.loads(c.makefile().readline()); c.close()
- assert result['result']['content'][0]['text']=='外部结果'
+ assert result['result']['content'][0]['text']=='External result'
  done()
 for line in sys.stdin:
  row=json.loads(line); m=row.get('method'); p=row.get('params',{}); i=row.get('id')
@@ -65,7 +65,7 @@ for line in sys.stdin:
   else: done()
  elif i=='dynamic-fixture':
   assert row['result']['success'] is True
-  assert row['result']['contentItems'][0]['text']=='外部结果'
+  assert row['result']['contentItems'][0]['text']=='External result'
   done()
  elif i=='permission-fixture':
   assert row['result']['outcome']=={'outcome':'selected','optionId':'allow'}
@@ -98,7 +98,7 @@ def test_native_lifecycle(factory, mode, backend, monkeypatch):
     monkeypatch.setenv("FIXTURE_MODE", mode)
     async def run():
         session = factory(SimpleNamespace(model="fixture"), timeout=3)
-        body = {"model": "alias", "messages": [{"role": "user", "content": "测试"}], "max_tokens": 64}
+        body = {"model": "alias", "messages": [{"role": "user", "content": "Test"}], "max_tokens": 64}
         if mode == "tool":
             body["tools"] = [{"name": "Read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}]
         events = []
@@ -114,7 +114,7 @@ def test_native_lifecycle(factory, mode, backend, monkeypatch):
                         if event["type"] == "tool":
                             pid = session.process.pid
                             session.continuation(body)
-                            await session.send({"id": event["id"], "content": [{"type": "text", "text": "外部结果"}]})
+                            await session.send({"id": event["id"], "content": [{"type": "text", "text": "External result"}]})
                             assert session.process.pid == pid
                         if event["type"] in {"done", "error"}:
                             break

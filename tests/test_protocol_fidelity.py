@@ -1,4 +1,4 @@
-"""保护 harness 的顺序、工具身份、用量、SSE 边界与可见历史续接。"""
+"""Protect harness ordering, tool identity, usage, SSE boundaries, and visible history continuation."""
 import asyncio
 import json
 from types import SimpleNamespace

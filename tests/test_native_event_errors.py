@@ -1,4 +1,4 @@
-"""合成原生输出：安全定位失败分支，成功必须包含真实进程退出。"""
+"""Synthetic native output: locate failure branches safely; success requires actual process exit."""
 import asyncio
 import json
 import sys

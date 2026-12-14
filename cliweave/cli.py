@@ -1,4 +1,4 @@
-"""独立原生连接与 loopback Messages 服务入口。"""
+"""Standalone native connection and loopback Messages service entry points."""
 from __future__ import annotations
 
 import argparse
@@ -11,10 +11,10 @@ from .native import CHANNELS, prepare_session, replace_with_native, session_stat
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="cliweave", description="官方 CLI 自持认证，调用方自持工具和审批")
+    parser = argparse.ArgumentParser(prog="cliweave", description="Official CLIs own authentication; callers own tools and approvals")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
-    connect = commands.add_parser("connect", help="把终端交给未修改的原生 CLI")
+    connect = commands.add_parser("connect", help="Hand the terminal to an unmodified native CLI")
     connect.add_argument("--channel", choices=tuple(CHANNELS), default="claude-official")
     connect.add_argument("--cwd", default=str(Path.cwd()))
     connect.add_argument("--model")
@@ -23,13 +23,13 @@ def main(argv=None):
     connect.add_argument("--print", dest="print_mode", action="store_true")
     connect.add_argument("--prompt")
     connect.add_argument("--resume")
-    serve = commands.add_parser("serve", help="为任意兼容网关提供本机 Anthropic Messages 上游")
+    serve = commands.add_parser("serve", help="Serve a local Anthropic Messages upstream for compatible gateways")
     serve.add_argument("--host", choices=("127.0.0.1", "::1"), default="127.0.0.1")
     serve.add_argument("--port", type=int, default=47321)
     serve.add_argument("--model", default="claude-opus-5-5")
     serve.add_argument("--timeout", type=float, default=600)
     serve.add_argument("--max-sessions", type=int, default=4)
-    serve.add_argument("--home", help="多账号注册、路由及私有网关密钥目录")
+    serve.add_argument("--home", help="Directory for account registrations, routes, and private gateway keys")
     from .account_cli import add_commands
     add_commands(commands)
     args = parser.parse_args(argv)
@@ -39,8 +39,8 @@ def main(argv=None):
             return run(args)
         if args.command == "serve":
             if not 1 <= args.port <= 65535 or not 1 <= args.timeout <= 3600 or not 1 <= args.max_sessions <= 64:
-                parser.error("端口须为1–65535，超时为1–3600秒，会话上限为1–64")
-            # 多后端服务不因某一个客户端缺失而阻止其他已配置后端启动。
+                parser.error("Port must be 1–65535, timeout 1–3600 seconds, and session limit 1–64")
+            # A missing client must not prevent other configured backends from starting.
             from .accounts import Store
             store = Store(args.home)
             if not store.accounts():
@@ -56,14 +56,14 @@ def main(argv=None):
 
                 from .server import create_app
             except ImportError:
-                parser.error("缺少服务依赖；运行 pip install 'cliweave[server]' 或从源码安装 '.[server]'")
-            print(f"推理密钥文件：{store.home / 'client.key'}；管理密钥文件：{store.home / 'management.key'}", file=sys.stderr)
+                parser.error("Missing server dependencies; run pip install 'cliweave[server]' or install '.[server]' from source")
+            print(f"Inference key file:{store.home / 'client.key'}; management key file:{store.home / 'management.key'}", file=sys.stderr)
             uvicorn.run(create_app(model=args.model, timeout=args.timeout, max_sessions=args.max_sessions,
                         store=store, api_key=client_key, management_key=management_key),
                         host=args.host, port=args.port, access_log=False)
             return 0
         if args.login and (args.status or args.print_mode or args.prompt is not None or args.resume is not None):
-            parser.error("--login 不与状态、推理或续接参数组合")
+            parser.error("--login cannot be combined with status, inference, or continuation arguments")
         session = prepare_session(args.channel, args.cwd, args.model)
         if args.status:
             result, code = session_status(session)

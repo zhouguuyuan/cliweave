@@ -1,4 +1,4 @@
-"""账号与前端入口；登录直接交接原生客户端，不经过 HTTP 收集凭据。"""
+"""Account and frontend entry points; hand sign-in to native clients without collecting credentials over HTTP."""
 from __future__ import annotations
 
 import asyncio
@@ -12,22 +12,22 @@ from .accounts import PROVIDERS, Store, identifier
 
 
 def add_commands(commands):
-    account = commands.add_parser("account", help="管理原生账号目录登记；不导入订阅令牌")
-    account.add_argument("--home", help="CliWeave 私有状态目录")
+    account = commands.add_parser("account", help="Manage native account directory registrations without importing subscription tokens")
+    account.add_argument("--home", help="Private CliWeave state directory")
     actions = account.add_subparsers(dest="action", required=True)
     actions.add_parser("list")
     add = actions.add_parser("add")
     add.add_argument("id")
     add.add_argument("--provider", choices=tuple(PROVIDERS), required=True)
     locations = add.add_mutually_exclusive_group()
-    locations.add_argument("--directory", help="已有原生配置目录的绝对路径")
-    locations.add_argument("--isolated", action="store_true", help="建立空的独立原生目录，再自行登录")
+    locations.add_argument("--directory", help="Absolute path to an existing native configuration directory")
+    locations.add_argument("--isolated", action="store_true", help="Create an empty isolated native directory, then sign in separately")
     for action in ("login", "check", "remove", "enable", "disable", "models", "quota", "reset-state", "reset-usage"):
         sub = actions.add_parser(action)
         sub.add_argument("id")
         if action == "models":
-            sub.add_argument("--register", action="store_true", help="以 provider/model 为别名登记原生目录返回的模型")
-    route = commands.add_parser("route", help="管理模型别名到原生账号/模型的映射")
+            sub.add_argument("--register", action="store_true", help="Register native catalog models with provider/model aliases")
+    route = commands.add_parser("route", help="Manage aliases for native accounts and models")
     route.add_argument("--home")
     actions = route.add_subparsers(dest="action", required=True)
     actions.add_parser("list")
@@ -38,13 +38,13 @@ def add_commands(commands):
     remove = actions.add_parser("remove")
     remove.add_argument("alias")
     remove.add_argument("--account", required=True)
-    front = commands.add_parser("front", help="仅本次把 Claude Code/Codex 前端连接到本机 CliWeave，不改共享配置")
+    front = commands.add_parser("front", help="Connect the Claude Code/Codex frontend to local CliWeave for this invocation, preserving shared configuration")
     front.add_argument("--client", choices=("claude", "codex"), required=True)
-    front.add_argument("--model", required=True, help="已登记的路由别名")
+    front.add_argument("--model", required=True, help="Registered route alias")
     front.add_argument("--url", default="http://127.0.0.1:47321")
     front.add_argument("--home")
     front.add_argument("--cwd", default=str(Path.cwd()))
-    front.add_argument("--print", dest="print_mode", action="store_true", help="原生前端单轮输出")
+    front.add_argument("--print", dest="print_mode", action="store_true", help="Print a single turn from the native frontend")
     front.add_argument("--prompt")
 
 
@@ -117,14 +117,14 @@ def run(args):
         parsed = urlsplit(args.url)
         if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}
                 or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}):
-            raise ValueError("--url 仅接受无路径、无凭据的本机 HTTP origin")
+            raise ValueError("--url requires a local HTTP origin without a path or credentials")
         if not Path(args.cwd).is_dir():
-            raise ValueError("--cwd 必须为已有项目目录")
+            raise ValueError("--cwd must point to an existing project directory")
         executable = shutil.which(args.client)
         if not executable:
-            raise ValueError("未找到所选原生前端")
+            raise ValueError("Selected native frontend not found")
         if args.model not in store.models():
-            raise ValueError("模型别名未配置或没有启用账号")
+            raise ValueError("Model alias is not configured or has no enabled accounts")
         key, env = store.key("client"), dict(os.environ)
         url = args.url.rstrip("/")
         if args.client == "claude":
@@ -132,7 +132,7 @@ def run(args):
             env.update(binding)
             import subprocess
             import tempfile
-            # 网关密钥不放进 argv，避免出现在进程列表中；临时设置文件退出后清理。
+            # Keep the gateway key out of argv and process listings; remove temporary settings files on exit.
             with tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix="frontend-", dir=store.home) as settings:
                 json.dump({"apiKeyHelper": "", "env": binding}, settings)
                 settings.flush()

@@ -1,4 +1,4 @@
-"""agy ACP 模型桥：只批准无业务副作用的已注册 MCP 中继。"""
+"""agy ACP model bridge: approve only registered MCP relays without business side effects."""
 from __future__ import annotations
 
 import asyncio
@@ -14,7 +14,7 @@ from .rpc_bridge import RPCBridgeSession
 def agy_command(account=None, *, login=False):
     executable = shutil.which("agy")
     if not executable:
-        raise ValueError("未找到 agy 原生客户端")
+        raise ValueError("Native agy client not found")
     arguments = [executable, "acp", "--stdio"]
     directory = account.directory if account else None
     if directory:
@@ -45,7 +45,7 @@ class AgyBridgeSession(RPCBridgeSession):
             init = await self.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "cliweave", "version": "0.2.0"},
                 "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
             if init.get("protocolVersion") != 1 or "oauth-personal" not in {a.get("id") for a in init.get("authMethods", [])}:
-                return _error("auth_mode_unverified", "agy 未声明 personal OAuth；未启动推理")
+                return _error("auth_mode_unverified", "agy did not declare personal OAuth; inference was not started")
             await self.request("authenticate", {"methodId": "oauth-personal"})
             servers = []
             if self._names:
@@ -62,7 +62,7 @@ class AgyBridgeSession(RPCBridgeSession):
             self._spawn(self._prompt(prompt))
             return await self.prefetch()
         except (ValueError, TypeError, KeyError, OSError, TimeoutError):
-            return _error("native_start_failed", "agy ACP 桥无法启动；检查原生登录、模型声明、MCP 支持及策略")
+            return _error("native_start_failed", "Cannot start the agy ACP bridge; check native sign-in, model declarations, MCP support, and policy")
 
     async def _close_impl(self):
         relay = getattr(self, "_http_relay", None)
@@ -78,8 +78,8 @@ class AgyBridgeSession(RPCBridgeSession):
             ack = await self.request("session/set_config_option", {"sessionId": self._session, "configId": model_option["id"], "value": model})
             actual = next((o.get("currentValue") for o in ack.get("configOptions", []) if o.get("id") == model_option["id"]), None)
             if actual != model:
-                raise ValueError("原生客户端未确认模型配置")
-            # 配置回执不是实际服务模型，不把它冒充 served_model。
+                raise ValueError("Native client did not confirm model configuration")
+            # A configuration receipt is not an observed serving model; do not present it as served_model.
             return
         models = session.get("models", {}).get("availableModels", [])
         if model in {m.get("modelId") for m in models}:
@@ -91,20 +91,20 @@ class AgyBridgeSession(RPCBridgeSession):
                 ack = await self.request("session/set_config_option", {"sessionId": self._session, "configId": thought["id"], "value": level})
                 actual = {o.get("id"): o.get("currentValue") for o in ack.get("configOptions", [])}
                 if actual.get(model_option["id"]) != base or actual.get(thought["id"]) != level:
-                    raise ValueError("原生客户端未确认复合模型和思考级别")
+                    raise ValueError("Native client did not confirm the composite model and reasoning level")
             else:
                 await self.request("session/set_model", {"sessionId": self._session, "modelId": model})
             return
-        raise ValueError("原生客户端未声明该模型；请使用 agy models 查询原生模型名")
+        raise ValueError("Native client did not declare this model; use agy models to list native model names")
 
     async def _prompt(self, prompt):
         try:
-            instructions = ("你是调用方的模型后端，以下 JSON 为完整有序历史。仅通过 cliweave MCP 工具提出操作，"
-                            "真实操作由调用方审批执行。不要使用原生文件、终端、网络或代理工具。\n")
+            instructions = ("You are the model backend for the caller. The following JSON is the complete ordered history. Propose operations only through cliweave MCP tools."
+                            "The caller approves and executes actual operations. Do not use native file, terminal, network, or agent tools.\n")
             result = await self.request("session/prompt", {"sessionId": self._session,
                 "prompt": [{"type": "text", "text": instructions + prompt}]}, timeout=self.spec.timeout)
             if result.get("stopReason") != "end_turn" or self._waiters or self._failed:
-                self.fail("native_failed", "agy 回合未满足 end_turn 成功契约")
+                self.fail("native_failed", "agy turn did not satisfy the end_turn success contract")
                 return
             buffered = getattr(self, "_warning_prefix", "")
             if buffered:
@@ -113,7 +113,7 @@ class AgyBridgeSession(RPCBridgeSession):
             self._native_done = True
             self._queue.put_nowait({"type": "done", "status": "success", "usage": self.usage, "stop_reason": "end_turn"})
         except (ValueError, OSError, TimeoutError):
-            self.fail("native_failed", "agy 原生回合失败；不会重放")
+            self.fail("native_failed", "Native agy turn failed; it will not be replayed")
 
     async def native_event(self, row):
         method, params = row["method"], row.get("params", {})
@@ -132,10 +132,10 @@ class AgyBridgeSession(RPCBridgeSession):
                         "outcome": {"outcome": "selected", "optionId": option["optionId"]}}})
                 else:
                     await self.write_rpc({"jsonrpc": "2.0", "id": row["id"], "result": {"outcome": {"outcome": "cancelled"}}})
-                    self.fail("permission_denied", "agy 请求非中继原生权限；已拒绝，不会重放")
+                    self.fail("permission_denied", "agy requested non-relay native permissions; denied without replay")
             else:
                 await self.write_rpc({"jsonrpc": "2.0", "id": row["id"], "error": {"code": -32601, "message": "Native business tools are disabled"}})
-                self.fail("native_tool_forbidden", "agy 请求原生文件或终端操作；已拒绝")
+                self.fail("native_tool_forbidden", "agy requested native file or terminal operations; denied")
         elif method == "session/update":
             if params.get("sessionId") != getattr(self, "_session", None):
                 self.fail()
@@ -150,9 +150,9 @@ class AgyBridgeSession(RPCBridgeSession):
                         stripped = text.lstrip()
                         if stripped.startswith("⚠") or not stripped:
                             if "Individual quota reached." in text:
-                                # agy 1.5.30 会把额度诊断作为普通文本 + end_turn 返回。
-                                # 不把它当模型成功；不是结构化 429，也不授权自动换账号。
-                                self.fail("native_quota_rejected", "agy 明确提示原生额度已达上限；不计推理成功，不自动重放")
+                                # agy 1.5.30 can return quota diagnostics as ordinary text plus end_turn.
+                                # Do not count this as model success; it is not a structured 429 or permission to switch accounts automatically.
+                                self.fail("native_quota_rejected", "agy explicitly reported a native quota limit; inference is not successful and will not be replayed automatically")
                                 return
                             if len(text) < 512:
                                 self._warning_prefix = text

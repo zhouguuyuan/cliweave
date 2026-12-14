@@ -1,6 +1,7 @@
-CliWeave 原生渠道连接与认证组件抽取自 Orchestra（MIT）：
+CliWeave native channel connection and authentication components were extracted from Orchestra (MIT):
 https://github.com/zhouguuyuan/orchestra
-原有版权归 PraxisMesh contributors (formerly AgentOS) 所有，见 LICENSE。
+Original copyright belongs to PraxisMesh contributors (formerly AgentOS); see LICENSE.
 
-运行时使用用户自行安装的原生 CLI；不捆绑、修改或重新许可其二进制，
-也不代表这些客户端或模型供应商提供认可、保证或支持。
+At runtime, CliWeave uses native CLIs installed separately by the user. It does not bundle,
+modify, or relicense their binaries. These clients and model providers do not endorse,
+warrant, or support CliWeave.

@@ -1,4 +1,4 @@
-"""宿主无关的进程内模型插件契约；导入不依赖 FastAPI、Orchestra 或其他网关。"""
+"""Host-independent in-process model plugin contract; importing requires neither FastAPI, Orchestra, nor another gateway."""
 from __future__ import annotations
 
 from typing import Protocol
@@ -33,19 +33,19 @@ def describe():
 def create_session(provider, target, timeout=600, *, connection=None, tool_adapter=None,
                    account_resolver=None, api_version=API_VERSION):
     if api_version != API_VERSION:
-        raise ValueError(f"CliWeave 插件契约版本不兼容：需要 {API_VERSION}")
+        raise ValueError(f"Incompatible CliWeave plugin contract version: requires {API_VERSION}")
     if provider not in PROVIDERS:
-        raise ValueError("未知 CliWeave 后端")
+        raise ValueError("Unknown CliWeave backend")
     profile = account_resolver(target) if account_resolver else getattr(target, "account", None)
     if profile is not None and not isinstance(profile, Account):
-        # 宿主的账号引用不是实际供应商身份。只接受明确声明的本机默认引用；
-        # auto/managed 必须由原所有者解析，绝不偷偷借用当前 HOME 的账号。
+        # A host account reference is not an actual provider identity. Accept only explicitly declared local default references;
+        # auto/managed must be resolved by their original owner; never silently borrow the account from the current HOME.
         expected = {"claude": "claude-code", "codex": "codex", "agy": "agy"}[provider]
         if not isinstance(profile, dict) or profile != {"mode": "configured", "ref": expected}:
-            raise ValueError("宿主账号策略需要 account_resolver；不能把自动/隔离账号池替换成本机默认账号")
+            raise ValueError("Host account policy requires account_resolver; automatic/isolated account pools cannot be replaced with the local default account")
         profile = None
     if profile is not None and profile.provider != provider:
-        raise ValueError("账号目录所属客户端与后端不匹配")
+        raise ValueError("Account directory client does not match the backend")
     if provider == "claude":
         from .bridge import ClaudeBridgeSession
         factory = ClaudeBridgeSession

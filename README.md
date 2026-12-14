@@ -7,7 +7,7 @@ A local protocol bridge for Claude Code, Codex, and Antigravity, with caller-own
 [![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 
-[Quick start](#quick-start) · [How it works](#how-it-works) · [Integration API](docs/plugins.md) · [Contributing](CONTRIBUTING.md) · [简体中文](README.zh-CN.md)
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Integration API](docs/plugins.md) · [Contributing](CONTRIBUTING.md)
 
 CliWeave connects compatible coding frontends and applications to locally installed, unmodified official CLIs. It exposes Anthropic Messages, OpenAI Responses, and Chat Completions interfaces for text and client-side tools, while the calling frontend continues to approve and execute its own tools.
 
@@ -91,7 +91,7 @@ See the [interoperability guide](docs/interoperability.md) for protocol fidelity
 - **Session continuity.** Active tool turns require the same server instance. Restarting loses live sessions; missing native completion evidence is reported as failure.
 - **Explicit execution.** An already-started request is not silently replayed through another account. Quota observations depend on each CLI; unknown usage stays unknown.
 
-CliWeave is independently maintained. Vendor terms and organization policies apply; verify that your intended use is permitted. Compatibility tests are not a guarantee of every account, model, or CLI version. Detailed validation scope is recorded in the [verification reference](docs/usage.zh-CN.md#性能与验证).
+CliWeave is independently maintained. Vendor terms and organization policies apply; verify that your intended use is permitted. Compatibility tests are not a guarantee of every account, model, or CLI version. Detailed validation scope is recorded in the [verification reference](docs/usage.md#performance-and-verification).
 
 ## Contribute
 

@@ -1,4 +1,4 @@
-"""账号目录引用、模型路由与最小使用统计；不读取原生认证文件。"""
+"""Account directory references, model routes, and minimal usage statistics; native authentication files are never read."""
 from __future__ import annotations
 
 import json
@@ -18,7 +18,7 @@ MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/\[\]-]{0,127}")
 
 def identifier(value):
     if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
-        raise ValueError("标识须为1–96位字母、数字、点、横线或下划线")
+        raise ValueError("Identifiers require 1–96 letters, digits, dots, hyphens, or underscores")
     return value
 
 
@@ -56,13 +56,13 @@ class Store:
     def __init__(self, home=None):
         self.home = Path(home or state_home()).expanduser().absolute()
         if self.home.is_symlink():
-            raise ValueError("状态目录不能是符号链接")
+            raise ValueError("State directory must not be a symlink")
         if not self.home.exists():
             self.home.mkdir(parents=True, mode=0o700)
         self.path = self.home / "registry.sqlite3"
         if self.path.is_symlink():
-            raise ValueError("账号数据库不能是符号链接")
-        # 首次建库之前创建私有文件，避免 SQLite 短暂产生宽权限数据库。
+            raise ValueError("Account database must not be a symlink")
+        # Create a private file before initializing SQLite to avoid briefly exposing a permissive database.
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         os.close(fd)
         with self.db() as db:
@@ -106,47 +106,47 @@ class Store:
 
     def key(self, kind):
         if kind not in {"client", "management"}:
-            raise ValueError("未知密钥类型")
+            raise ValueError("Unknown key type")
         path = self.home / (kind + ".key")
         try:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         except FileExistsError:
             if path.is_symlink() or path.stat().st_mode & 0o077:
-                raise ValueError("网关密钥必须是私有普通文件，不能为符号链接")
+                raise ValueError("Gateway key must be a private regular file, not a symlink")
         else:
             with os.fdopen(fd, "w") as stream:
                 stream.write(secrets.token_urlsafe(32) + "\n")
         value = path.read_text().strip()
         if len(value) < 32:
-            raise ValueError("网关密钥长度不足")
+            raise ValueError("Gateway key is too short")
         return value
 
     def add_account(self, account_id, provider, directory=None):
         identifier(account_id)
         if provider not in PROVIDERS:
-            raise ValueError("provider 仅支持 claude、codex、agy")
+            raise ValueError("provider must be claude, codex, or agy")
         if directory is not None:
             if not isinstance(directory, str) or not Path(directory).expanduser().is_absolute():
-                raise ValueError("原生账号目录须为绝对路径")
+                raise ValueError("Native account directory must be an absolute path")
             path = Path(directory).expanduser().resolve()
             if not path.is_dir():
-                raise ValueError("原生目录不存在；先通过 account add --isolated 创建或指定已有目录")
+                raise ValueError("Native directory does not exist; run account add --isolated or specify an existing directory")
             directory = str(path)
         try:
             with self.db() as db:
-                # 不把同一目录伪装为两个可隔离账号。
+                # Do not present one directory as two independently isolated accounts.
                 if db.execute("SELECT 1 FROM accounts WHERE provider=? AND directory IS ?", (provider, directory)).fetchone():
-                    raise ValueError("该原生目录已经登记；不会复制账号")
+                    raise ValueError("This native directory is already registered; accounts are not duplicated")
                 db.execute("INSERT INTO accounts VALUES(?,?,?,?,?)", (account_id, provider, directory, 1, time.time()))
         except sqlite3.IntegrityError as exc:
-            raise ValueError("账号标识已存在") from exc
+            raise ValueError("Account ID already exists") from exc
         return self.account(account_id)
 
     def account(self, account_id):
         with self.db() as db:
             row = db.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
         if row is None:
-            raise ValueError("账号不存在")
+            raise ValueError("Account does not exist")
         return Account(row["id"], row["provider"], row["directory"], bool(row["enabled"]))
 
     def accounts(self):
@@ -172,7 +172,7 @@ class Store:
 
     def enable(self, account_id, enabled):
         if type(enabled) is not bool:
-            raise ValueError("enabled 必须为布尔值")
+            raise ValueError("enabled must be a boolean")
         self.account(account_id)
         with self.db() as db:
             db.execute("UPDATE accounts SET enabled=? WHERE id=?", (int(enabled), account_id))
@@ -182,15 +182,15 @@ class Store:
         with self.db() as db:
             db.execute("DELETE FROM routes WHERE account_id=?", (account_id,))
             db.execute("DELETE FROM accounts WHERE id=?", (account_id,))
-        # 刻意不删除原生目录、登录或历史使用统计。
+        # Intentionally preserve native directories, sign-in sessions, and historical usage.
 
     def route(self, alias, account_id, model, enabled=True):
         if not isinstance(alias, str) or not MODEL.fullmatch(alias):
-            raise ValueError("模型别名无效")
+            raise ValueError("Invalid model alias")
         if not isinstance(model, str) or not MODEL.fullmatch(model):
-            raise ValueError("原生模型标识无效")
+            raise ValueError("Invalid native model ID")
         if type(enabled) is not bool:
-            raise ValueError("enabled 必须为布尔值")
+            raise ValueError("enabled must be a boolean")
         self.account(account_id)
         with self.db() as db:
             db.execute("""INSERT INTO routes(alias,account_id,model,enabled) VALUES(?,?,?,?)
@@ -214,7 +214,7 @@ class Store:
                 ORDER BY COALESCE(s.priority,0) DESC,CAST(r.uses AS REAL)/COALESCE(s.weight,1),a.id""", (alias,)).fetchall()
             row = next((r for r in candidates if self._eligible(r)), None)
             if row is None:
-                raise ValueError("模型别名不存在，或账号已停用、处于本地冷却或原生额度限制中")
+                raise ValueError("Model alias does not exist, or its account is disabled, cooling down locally, or restricted by native quota")
             db.execute("UPDATE routes SET uses=uses+1 WHERE alias=? AND account_id=?", (alias, row["account_id"]))
             return Target(row["model"], Account(row["account_id"], row["provider"], row["directory"]), alias)
 
@@ -255,17 +255,17 @@ class Store:
     def configure_account(self, account_id, changes):
         self.account(account_id)
         if not isinstance(changes, dict) or set(changes) - {"label", "tags", "priority", "weight", "enabled"}:
-            raise ValueError("账号仅支持 label、tags、priority、weight、enabled")
+            raise ValueError("Account fields are limited to label, tags, priority, weight, and enabled")
         if "label" in changes and (not isinstance(changes["label"], str) or not 0 <= len(changes["label"]) <= 120):
-            raise ValueError("label 须为最多120字文本；留空使用账号 ID")
+            raise ValueError("label must be text of at most 120 characters; leave blank to use the account ID")
         if "tags" in changes and (not isinstance(changes["tags"], list) or len(changes["tags"]) > 16
                 or any(not isinstance(t, str) or not 1 <= len(t) <= 32 for t in changes["tags"])):
-            raise ValueError("tags 须为最多16个短文本标签")
+            raise ValueError("tags must contain at most 16 short text labels")
         for key, low, high in (("priority", -100, 100), ("weight", 1, 100)):
             if key in changes and (type(changes[key]) is not int or not low <= changes[key] <= high):
-                raise ValueError(f"{key} 须为{low}–{high}整数")
+                raise ValueError(f"{key} must be an integer from {low} to {high}")
         if "enabled" in changes and type(changes["enabled"]) is not bool:
-            raise ValueError("enabled 必须为布尔值")
+            raise ValueError("enabled must be a boolean")
         with self.db() as db:
             db.execute("INSERT OR IGNORE INTO account_settings(account_id) VALUES(?)", (account_id,))
             for key, value in changes.items():
@@ -320,18 +320,18 @@ class Store:
     def bulk(self, account_ids, action):
         if (not isinstance(account_ids, list) or not 1 <= len(account_ids) <= 100
                 or any(not isinstance(v, str) for v in account_ids) or len(set(account_ids)) != len(account_ids)):
-            raise ValueError("请选择1–100个不同账号")
+            raise ValueError("Select 1–100 distinct accounts")
         if action not in {"enable", "disable", "reset_state", "reset_usage", "remove"}:
-            raise ValueError("未知批量动作")
+            raise ValueError("Unknown bulk action")
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             if any(not db.execute("SELECT 1 FROM accounts WHERE id=?", (value,)).fetchone() for value in account_ids):
-                raise ValueError("选择中存在已移除的账号；未应用任何动作")
+                raise ValueError("Selection contains a removed account; no actions were applied")
             for account_id in account_ids:
                 if action in {"enable", "disable"}:
                     db.execute("UPDATE accounts SET enabled=? WHERE id=?", (int(action == "enable"), account_id))
                 elif action == "reset_state":
-                    # 只清除本地错误/冷却与选路计数，不清除供应商额度或重新启用账号。
+                    # Clear only local errors, cooldowns, and routing counters; preserve provider quota and disabled status.
                     db.execute("UPDATE account_state SET cooldown_until=0,last_error_code=NULL,last_error_at=NULL WHERE account_id=?", (account_id,))
                     db.execute("UPDATE routes SET uses=0 WHERE account_id=?", (account_id,))
                 elif action == "reset_usage":

@@ -1,0 +1,138 @@
+# CliWeave usage guide
+
+[Project home](../README.md) · [Contributing](../CONTRIBUTING.md)
+
+This reference covers operations, compatibility, and verification. For a first run, start with the project home. Run the commands below from the source root or an environment with the CLI installed.
+
+## Standalone deployment
+
+```bash
+cliweave serve --host 127.0.0.1 --port 47321 --model claude-opus-5-5 --max-sessions 4
+# In another terminal: startup registers installed clients' default native directories without reading credentials.
+cliweave account list
+cliweave account models local-codex --register
+cliweave account models local-agy --register
+curl -4 http://127.0.0.1:47321/health
+```
+
+Open `http://127.0.0.1:47321/` and connect using the `management.key` file identified at startup. State defaults to `$XDG_DATA_HOME/cliweave` (usually `~/.local/share/cliweave`); override it with `CLIWEAVE_HOME` or `--home`. The separate management and inference keys are stored in `management.key` and `client.key` with mode `0600`. The console does not persist keys in the browser. Client requests use `Authorization: Bearer <contents-of-client.key>` or `X-Api-Key`; management endpoints accept only the separate management key.
+
+```bash
+# Choose a registered alias. These commands affect only this process, not shared configuration.
+cliweave route list
+cliweave front --client claude --model codex/gpt-5.6-luna --cwd /path/to/project
+cliweave front --client codex --model claude-official --cwd /path/to/project
+# Single-turn requests also pass through the native frontend.
+cliweave front --client claude --model codex/gpt-5.6-luna --print --prompt 'Reply only OK'
+```
+
+Model names must come from the account's own catalog; the examples are not guaranteed to be available to every account. Generation consumes native quota. Health checks and gateway/native model catalog queries do not submit inference. The service binds only to loopback. Separate gateway authentication does not provide public TLS, multi-tenant isolation, or public deployment guarantees: **do not expose it directly to public or multi-tenant networks**. An existing process manager can supervise the service. The deployer configures native client installation, sign-in, and egress; do not copy personal credentials into images.
+
+### Account management
+
+```bash
+# Create an empty isolated native directory, then sign in through the official client.
+cliweave account add work-codex --provider codex --isolated
+cliweave account login work-codex
+cliweave account check work-codex
+cliweave account models work-codex --register
+# Register an existing native configuration directory without reading or copying authentication files.
+cliweave account add work-claude --provider claude --directory /absolute/native/profile
+cliweave route set coding --account work-codex --model gpt-5.6-luna
+cliweave account disable work-codex
+cliweave account enable work-codex
+cliweave account quota work-codex       # Read-only native quota; no inference.
+cliweave account reset-state work-codex # Local errors, cooldowns, and routing counters only.
+cliweave account reset-usage work-codex # Selected account's local usage aggregates only.
+cliweave account remove work-codex
+```
+
+Supported providers are `claude`, `codex`, and `agy`. A provider's default directory can be registered only once; duplicate references are not separate accounts. Claude uses `CLAUDE_CONFIG_DIR`, Codex uses `CODEX_HOME`, and agy uses native `--app-data-dir`; the host HOME is unchanged. Removing a registration removes associated routes but preserves native directories and sign-in. Enabling or disabling an account does not affect tool sessions already in progress. `check` does not verify inference or quota. If agy has no read-only sign-in status command, it explicitly returns unknown rather than triggering interactive sign-in.
+
+The console supports account search and tag/provider filters, priority and weight editing, atomic enable/disable/remove/local-reset operations for up to 100 accounts per batch, and per-account read-only quota refresh. Authentication and quota observations older than five minutes are marked stale/unknown. Historical generation successes have separate timestamps and do not establish current availability. New requests exclude disabled accounts, accounts whose providers explicitly disallow ordinary usage, and accounts with valid exhausted account-level windows. Selection uses priority and usage count/weight; exhaustion of a single model window does not automatically block the entire account.
+
+Quota sources differ: Codex uses native `account/rateLimits/read`; default agy uses `agy usage --json`, while isolated agy profiles have no verified read-only entry point. Claude uses structured `rate_limit_event` observations from actual turns, without a verified proactive read-only query. Unknown percentages are not drawn as full or empty. Failed refreshes retain earlier windows and a failure marker. Provider reset times and available reset credits are displayed only, never redeemed. **Clearing local state neither resets provider quota nor re-enables disabled accounts.**
+
+The management API under `/v0/management` provides `accounts` listing/registration, account PATCH settings/DELETE removal, `accounts/bulk`, `accounts/{id}/check`, `accounts/{id}/quota`, `accounts/{id}/models`, `routes`, `overview`, `usage`, and `capabilities`. It accepts no subscription tokens and exposes no arbitrary file reading or command execution. Usage aggregates include only accounts, aliases, outcomes, and reported tokens. `known_usage_count` distinguishes missing usage reports; unknown consumption is not zero.
+
+### Other gateways
+
+Configure `http://127.0.0.1:47321/v1` as the upstream for the matching protocol and use the inference key:
+
+| Interface | Path | Content |
+| --- | --- | --- |
+| Anthropic Messages | `POST /v1/messages` | Text, client tools, JSON/SSE |
+| OpenAI Responses | `POST /v1/responses` | Text, function/custom/namespace client tools, incremental SSE |
+| Chat Completions | `POST /v1/chat/completions` | Text, function tools, JSON/SSE |
+| Model catalog | `GET /v1/models` | Registered aliases with enabled accounts only |
+
+These are explicitly bounded compatibility interfaces. Claude's native CLI enforces its token limit. Current Codex/agy interfaces lack a matching exact output-token limit: `max_tokens`/`max_output_tokens` are model instructions only, disclosed through `x-cliweave-token-limit: advisory`, **not a hard spending budget**. Timeouts and process cleanup remain enforced. Responses custom tools relay an `input` string without validating grammar. Clients can return complete ordered history, tool definitions, and results while preserving tool IDs.
+
+Responses also supports `previous_response_id` after explicit `store: true`. It stores only visible input/output history in-process, defaults off, and is bounded to 900 seconds, 128 entries, and 32 MiB total; eviction can occur earlier and restart loses history. Continuation requires the same session owner and model alias. It does not inherit this turn's instructions/tool configuration or store hidden reasoning/provider cache. Missing or expired history returns 409 `invalid_previous_response`. Server-side conversation is unsupported. If supplied, `metadata.user_id`/`user` or `x-session-id` must remain consistent through tool continuation. Tool IDs, output item IDs, and SSE ordering are preserved; failed streams never become successful completion.
+
+The host manages quota fallback, handling only explicit 429 responses before output in the current turn. Authentication failures, permission denials, mid-stream SSE errors, and unknown terminal states are not automatically replayed. Configure only previously authorized targets; bridging does not authorize new paid channels.
+
+### Orchestra plugin
+
+CliWeave provides `claude-official` / `codex-official` entry points under `orchestra.native_backends`, a compatible `ClaudeBridgeSession`, and `cliweave.orchestra.session_for`. Orchestra retains pools, spending admission, HTTP successors, and tool execution. The plugin owns only native connections and turns. Other hosts can use the [generic plugin API](plugins.md), which requires neither FastAPI nor Orchestra.
+
+Install the CliWeave wheel and a compatible Orchestra version, then set the following in the instance's candidate configuration:
+
+```yaml
+settings:
+  native_cliweave_bridge: true # Requires Orchestra's multi-backend adapter; defaults off.
+  # native_claude_bridge: true # Legacy switch remains Claude-only for compatibility.
+```
+
+The new host adapter accepts only `claude-official` / `codex-official`. The agy SeatMux automatic account pool stays with its original host owner; do not substitute the local default account. A CliWeave version alone does not prove host adapter availability. Check the host version and switch support before deployment rather than adding unsupported switches to running configuration.
+
+Publish through the instance's established `orchestra publish` process, not by overwriting running configuration. Default `orchestra super` connects the frontend to the full Super pool; explicit `--target`/`--channel` remains a single-target entry point. Without the switch enabled, CLI-only targets must not be presented as available HTTP models.
+
+## Session boundaries and recovery
+
+- CLI processes persist across consecutive tool turns in a conversation. Stream disconnection, errors, final exit, or tool-wait timeout cleans up owned process groups and temporary sockets.
+- `toolu_cw_` IDs must match a live session. After process restart, unfinished tool results are rejected rather than restarting tasks to simulate seamless recovery.
+- Completed external tool history can be imported as ordered text/JSON. This does not migrate hidden reasoning, raw Messages bytes, or cache state.
+- A read-only side question copied from the main history must contain complete paired tool history and a new independent user message, with tools cleared or `tool_choice: none`. It uses a separate native process without waking, consuming, or cancelling the main tool session. Tool results alone, without a new question, cannot replay lost calls.
+- Protocol conversion preserves ordered developer/system messages, tool error markers, namespace tool selection, and reported cache/reasoning tokens. Chat `stream_options.include_usage` supports a final usage block. Truncated UTF-8/SSE or missing native success states fail explicitly; no success is synthesized.
+- Direct image, document, audio, and video history is unsupported. Textual base64 does not establish visual input support. The standalone service does not implement provider server tools; hosts may inject explicit adapters.
+- Sessions are not shared across processes. Load balancing must keep active tool turns on the same instance. Do not restart a service during an active native tool turn.
+- Native CLI hook, managed-permission, and organization-policy denials remain authoritative. Other accounts/backends must not bypass them.
+
+## Performance and verification
+
+Incremental stream-json → SSE conversion, same-process tool continuation, local Unix sockets, and asynchronous pipe draining avoid restarting the CLI on every tool turn. No throughput or speedup figure is claimed: first response still includes official CLI startup and provider inference latency, and history import costs tokens. Unknown runtime serving models are not inferred from configuration.
+
+```bash
+python -m pip install '.[server,dev]'
+python -m pytest -q tests/test_native_connections.py tests/test_process.py tests/test_claude_tool_relay.py
+python -m pytest -q tests/test_bridge.py tests/test_server.py tests/test_cli.py
+python -m build
+```
+
+Additional tests use synthetic CLIs/events and consume no real quota:
+
+```bash
+python -m pytest -q tests/test_accounts.py tests/test_rpc_backends.py tests/test_interoperability.py
+python -m pytest -q tests/test_http_relay.py tests/test_account_cli.py
+python -m pytest -q tests/test_quota_management.py tests/test_protocol_fidelity.py tests/test_plugin_contract.py
+python -m pytest -q tests/test_readonly_isolation.py
+```
+
+### Recorded v0.2 acceptance
+
+The real **Claude Code frontend → CliWeave Messages/routes → native Codex app-server → `OK`** path completed with exit code 0, `is_error=false`, and no permission denials. Native Codex dynamic tools completed a round trip. Real Claude Code/Codex frontends also consumed protocols through synthetic backends. An isolated local browser verified console connection, account registration, route saving, and phone-width layout. Native Claude quota rejection and agy quota warnings blocked their corresponding real generation checks. agy warning + `end_turn` must not count as success and has a targeted regression. Catalogs, sign-in status, and synthetic tests do not establish production readiness for all combinations.
+
+### Recorded v0.3 acceptance
+
+A real Codex backend completed two streaming Responses turns using `store: true` → `previous_response_id`, returning exactly `OK` / `DONE` with native token usage. Generation was not retried to diagnose UI issues. An isolated browser verified quota reading, account registration/editing/filtering, bulk disable/local reset/explicit enable, route saving, usage numbers, and dark phone layout without horizontal overflow or console errors. Orchestra's new adapter passed synthetic stdio same-process tool round trips, channel labeling, and legacy-switch regressions; this is not proof of production deployment. Native agy read-only queries returned region/eligibility denial, which was not bypassed. Corresponding real Claude/agy generation remained unaccepted in that round.
+
+## Origin and license
+
+MIT. Copyright and origin notices for components extracted from Orchestra are preserved in [LICENSE](../LICENSE) and [NOTICE](../NOTICE). Provider CLIs, accounts, models, and trademarks belong to their respective owners.
+
+Design references:
+- [Claude Code headless](https://code.claude.com/docs/en/headless): official incremental events and native CLI arguments.
+- [Model configuration](https://code.claude.com/docs/en/model-config): native model and fallback boundaries; native fallback is distinct from cross-gateway quota pools.
+- [LLM gateway](https://code.claude.com/docs/en/llm-gateway): frontend Messages integration.
+- [MCP](https://modelcontextprotocol.io/specification/2025-06-18): standard tool declarations/calls, without credential extraction or permission bypass.

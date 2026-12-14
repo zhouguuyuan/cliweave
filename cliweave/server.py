@@ -1,4 +1,4 @@
-"""本机 Messages 上游：模型由官方 CLI 提供，工具和池策略由调用方持有。"""
+"""Local Messages upstream: official CLIs supply models; callers own tools and pool policy."""
 from __future__ import annotations
 
 import asyncio
@@ -34,7 +34,7 @@ def _error(event):
     safe = event.get("safe_fallback") is True
     return RequestError(429 if safe else 400 if error.get("code") == "unsupported_request_option" else 502,
                         "rate_limit_error" if safe else error.get("code", "native_failed"),
-                        error.get("message", "原生模型未完成；不会重放"))
+                        error.get("message", "Native model did not complete; no replay"))
 
 
 def _catalog(tools):
@@ -51,66 +51,66 @@ def _process_controls(body):
 
 def _validate(body):
     if not isinstance(body, dict) or not isinstance(body.get("model"), str) or not body["model"]:
-        raise ValueError("需要非空模型路由名称")
+        raise ValueError("A non-empty model route name is required")
     if error := request_option_error(body):
         raise RequestError(400, "unsupported_request_option", error)
     if type(body.get("max_tokens")) is not int or body["max_tokens"] <= 0:
-        raise ValueError("max_tokens 须为正整数")
+        raise ValueError("max_tokens must be a positive integer")
     if type(body.get("stream", False)) is not bool:
-        raise ValueError("stream 须为布尔值")
+        raise ValueError("stream must be a boolean")
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
-        raise ValueError("需要非空有序 messages")
+        raise ValueError("Non-empty ordered messages are required")
     for message in messages:
         if not isinstance(message, dict) or message.get("role") not in {"user", "assistant", "system"}:
-            raise ValueError("消息角色无效")
+            raise ValueError("Invalid message role")
         content = message.get("content")
         if not isinstance(content, (str, list)) or isinstance(content, list) and any(
                 not isinstance(b, dict) or not isinstance(b.get("type"), str) for b in content):
-            raise ValueError("消息内容须为文本或内容块列表")
+            raise ValueError("Message content must be text or a list of content blocks")
         if isinstance(content, list) and any(b["type"] == "tool_result" and b.get("status") is not None for b in content):
-            raise RequestError(400, "unsupported_async_tool_result", "暂不支持异步工具状态；未消费结果或续接活动会话")
+            raise RequestError(400, "unsupported_async_tool_result", "Asynchronous tool state is unsupported; no results consumed or active session continued")
     system = body.get("system", [])
     if not isinstance(system, str) and not (isinstance(system, list) and all(
             isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) for b in system)):
-        raise ValueError("system 须为文本系统指令")
+        raise ValueError("system must contain text system instructions")
     tools = body.get("tools", [])
     if not isinstance(tools, list):
-        raise TypeError("tools 须为列表")
+        raise TypeError("tools must be a list")
     names = set()
     for tool in tools:
         if not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or not tool["name"] or tool["name"] in names:
-            raise ValueError("工具名称须为唯一非空字符串")
+            raise ValueError("Tool names must be unique non-empty strings")
         if tool.get("type", "custom") != "custom":
-            raise RequestError(400, "unsupported_server_tool", "独立服务只支持客户端工具；服务端工具须由宿主适配")
+            raise RequestError(400, "unsupported_server_tool", "The standalone service supports only client tools; server tools require host adaptation")
         if not isinstance(tool.get("input_schema"), dict):
-            raise TypeError("客户端工具需要 input_schema")
+            raise TypeError("Client tools require input_schema")
         Draft202012Validator.check_schema(tool["input_schema"])
         names.add(tool["name"])
     config = body.get("output_config", {})
     if not isinstance(config, dict) or config.get("effort") is not None and not isinstance(config["effort"], str):
-        raise ValueError("output_config.effort 须为文本")
+        raise ValueError("output_config.effort must be text")
     choice = body.get("tool_choice", {"type": "auto"})
     if not isinstance(choice, dict) or choice.get("type") not in {"auto", "none", "any", "tool"}:
-        raise ValueError("tool_choice 无效")
+        raise ValueError("tool_choice is invalid")
     if choice["type"] == "tool" and choice.get("name") not in names:
-        raise ValueError("tool_choice 引用了未知工具")
+        raise ValueError("tool_choice refers to an unknown tool")
     metadata = body.get("metadata", {})
     if not isinstance(metadata, dict) or metadata.get("user_id") is not None and not isinstance(metadata["user_id"], str):
-        raise ValueError("metadata.user_id 须为字符串")
+        raise ValueError("metadata.user_id must be a string")
     messages = body["messages"] = coalesce_messages(messages)
     last = max((i for i, m in enumerate(messages) if m["role"] == "assistant"), default=-1)
     results = [b for m in messages[last + 1:] if m["role"] == "user" and isinstance(m["content"], list)
                for b in m["content"] if b["type"] == "tool_result"]
     ids = [b.get("tool_use_id") for b in results]
     if any(not isinstance(i, str) or not i for i in ids) or len(ids) != len(set(ids)):
-        raise ValueError("工具结果 ID 须为唯一非空字符串")
+        raise ValueError("Tool result IDs must be unique non-empty strings")
     for result in results:
         content = result.get("content", "")
         if not isinstance(content, (str, list)) or isinstance(content, list) and any(not isinstance(b, dict) for b in content):
-            raise ValueError("工具结果内容无效")
+            raise ValueError("Invalid tool result content")
         if type(result.get("is_error", False)) is not bool:
-            raise ValueError("is_error 须为布尔值")
+            raise ValueError("is_error must be a boolean")
     return tools, choice, results
 
 
@@ -126,9 +126,9 @@ def _usage(value):
 
 def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=None, api_key=None, management_key=None):
     if not 1 <= timeout <= 3600 or type(max_sessions) is not int or not 1 <= max_sessions <= 64:
-        raise ValueError("超时须为1–3600秒，会话上限为1–64")
+        raise ValueError("Timeout must be 1–3600 seconds and session limit 1–64")
     if store is not None and (not api_key or not management_key or api_key == management_key):
-        raise ValueError("多账号服务需要不同的推理密钥和管理密钥")
+        raise ValueError("Multi-account service requires distinct inference and management keys")
     sessions = {}
 
     async def remove(key, session):
@@ -153,12 +153,12 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
         management = path.startswith("/v0/management")
         key = management_key if management else api_key if path.startswith("/v1/") else None
         if management and (store is None or not management_key):
-            return JSONResponse({"error": {"type": "management_disabled", "message": "管理接口未启用"}}, status_code=404)
+            return JSONResponse({"error": {"type": "management_disabled", "message": "Management interface is disabled"}}, status_code=404)
         if key:
             supplied = request.headers.get("authorization", "")
             supplied = supplied[7:] if supplied.startswith("Bearer ") else request.headers.get("x-api-key", "")
             if not secrets.compare_digest(supplied.encode(), key.encode()):
-                return JSONResponse({"error": {"type": "authentication_error", "message": "网关密钥无效"}}, status_code=401)
+                return JSONResponse({"error": {"type": "authentication_error", "message": "Invalid gateway key"}}, status_code=401)
         return await call_next(request)
 
     @app.exception_handler(RequestError)
@@ -186,32 +186,32 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                 raw = bytearray()
                 async for chunk in request.stream():
                     if len(raw) + len(chunk) > LIMIT:
-                        raise RequestError(413, "request_too_large", "请求超过8MiB；未启动模型")
+                        raise RequestError(413, "request_too_large", "Request exceeds 8 MiB; model not started")
                     raw.extend(chunk)
                 body = json.loads(raw)
             tools, choice, results = _validate(body)
         except RequestError:
             raise
         except (ValueError, TypeError, KeyError, SchemaError) as exc:
-            raise RequestError(400, "invalid_request_error", "请求格式无效；检查 messages、tools、system 和 token 上限") from exc
+            raise RequestError(400, "invalid_request_error", "Invalid request format; check messages, tools, system, and token limits") from exc
         scope = (body["model"], request.headers.get("x-session-id") or body.get("metadata", {}).get("user_id"))
         snapshot = readonly_snapshot(body, results, tools, choice)
         ids = {b["tool_use_id"] for b in results}
         matches = [(k, s) for k, (s, owner) in sessions.items() if results and not snapshot and owner == scope and s.pending == ids]
         if results and not snapshot and len(matches) != 1 and not (
                 not matches and importable_history(body, results) and not any(owner == scope for _, owner in sessions.values())):
-            raise RequestError(409, "invalid_tool_result", "没有唯一匹配的活动会话；不会重启或重放工具")
+            raise RequestError(409, "invalid_tool_result", "No unique matching active session; tools will not be restarted or replayed")
         if matches:
             key, session = matches[0]
             if session.lock.locked():
-                raise RequestError(409, "native_session_busy", "同一会话已有在途请求")
+                raise RequestError(409, "native_session_busy", "This session already has a request in flight")
             if _catalog(tools) != _catalog(session.tools) or choice != session.choice:
-                raise RequestError(400, "tool_catalog_changed", "活动会话的工具或选择策略已变化；未发送结果")
+                raise RequestError(400, "tool_catalog_changed", "Active session tools or selection policy changed; no results sent")
             if _process_controls(body) != session.http_controls:
-                raise RequestError(400, "continuation_control_changed", "活动原生进程暂不能更新 system、max_tokens 或 effort；未发送工具结果")
+                raise RequestError(400, "continuation_control_changed", "The active native process cannot update system, max_tokens, or effort; no tool results sent")
         else:
             if len(sessions) >= max_sessions:
-                raise RequestError(503, "session_capacity", "活动会话已达上限；未启动模型")
+                raise RequestError(503, "session_capacity", "Active session limit reached; model not started")
             key = uuid.uuid4().hex
             target = SimpleNamespace(model=model)
             factory = ClaudeBridgeSession
@@ -228,7 +228,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                     factory = AgyBridgeSession
             session = factory(target, timeout=timeout)
             session.http_controls = _process_controls(body)
-            sessions[key] = (session, scope)  # 首个 await 前占位，容量检查不会竞态超售。
+            sessions[key] = (session, scope)  # Reserve before the first await so capacity checks cannot overbook through a race.
         await session.lock.acquire()
         if session.timer:
             session.timer.cancel()
@@ -260,7 +260,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
             if store is not None:
                 store.record(session.target, "start_failed")
             if isinstance(exc, (OSError, ValueError, TypeError, TimeoutError)) and not isinstance(exc, RequestError):
-                raise RequestError(502, "native_failed", "原生会话无法启动或续接；不会重放") from exc
+                raise RequestError(502, "native_failed", "Native session cannot start or continue; no replay") from exc
             raise
         response_id = "msg_" + uuid.uuid4().hex
         base = {"id": response_id, "type": "message", "role": "assistant", "model": body["model"],
@@ -292,7 +292,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                         if kind == "tool":
                             if event.get("name") not in {t["name"] for t in tools} or choice["type"] == "none" or (
                                     choice["type"] == "tool" and choice["name"] != event.get("name")):
-                                raise ValueError("未声明或禁止的工具")
+                                raise ValueError("Undeclared or forbidden tool")
                             session.tool_seen = True
                             session.pending.add(event["id"])
                             yield {"type": "content_block_start", "index": index, "content_block": {
@@ -308,7 +308,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                         else:
                             await session.wait_runner(5)
                             if not session.completed(event) or choice["type"] in {"any", "tool"} and not session.tool_seen:
-                                raise ValueError("终态未满足成功或工具调用契约")
+                                raise ValueError("Terminal state did not satisfy the success or tool call contract")
                             stop = event.get("stop_reason") or "end_turn"
                         outcome = "tool_use" if kind == "tool" else "success"
                         measured_usage = event.get("usage")
@@ -321,8 +321,8 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                             store.note_result(session.target, error=event)
                         raise _error(event)
                     else:
-                        raise ValueError("未知模型事件")
-                raise TimeoutError("模型响应超时")
+                        raise ValueError("Unknown model event")
+                raise TimeoutError("Model response timed out")
             finally:
                 if store is not None:
                     store.record(session.target, outcome, measured_usage)
@@ -347,7 +347,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                     async for event in iterator:
                         yield "event: " + event["type"] + "\ndata: " + json.dumps(event, ensure_ascii=False) + "\n\n"
                 except (ValueError, OSError, TimeoutError):
-                    error = {"type": "error", "error": {"type": "native_stream_error", "message": "原生输出失败；未跨目标重放"}}
+                    error = {"type": "error", "error": {"type": "native_stream_error", "message": "Native output failed; no cross-target replay"}}
                     yield "event: error\ndata: " + json.dumps(error, ensure_ascii=False) + "\n\n"
                 finally:
                     await iterator.aclose()
@@ -376,7 +376,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
         except (ValueError, OSError, TimeoutError) as exc:
             if isinstance(exc, RequestError):
                 raise
-            raise RequestError(502, "native_failed", "原生输出未完成；不会重放") from exc
+            raise RequestError(502, "native_failed", "Native output did not complete; no replay") from exc
         finally:
             await iterator.aclose()
 

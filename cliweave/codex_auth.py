@@ -1,4 +1,4 @@
-"""本机 Codex app-server 托管认证；只使用官方账户协议，不接收外部令牌。"""
+"""Local Codex app-server authentication using only the official account protocol; external tokens are not accepted."""
 from __future__ import annotations
 
 import asyncio
@@ -25,11 +25,11 @@ def _public_status(result: dict) -> dict:
                                       "method": "chatgpt" if authenticated else "unknown"},
             "generation_verified": False,
             **({} if authenticated else {"error": {"code": "official_login_required",
-                "message": "未确认 Codex ChatGPT 原生认证；请显式登录，不会改用 API key"}})}
+                "message": "Native Codex ChatGPT authentication is unconfirmed; sign in explicitly. API keys will not be used as a fallback"}})}
 
 
 class CodexRPC:
-    """私有 stdio 连接，只消费本进程协议；不会开放任意 RPC/命令给 HTTP 调用者。"""
+    """Private stdio connection consuming only this process protocol; arbitrary RPC and commands are not exposed to HTTP callers."""
     def __init__(self, session):
         self.session = session
         self.process = None
@@ -70,10 +70,10 @@ class CodexRPC:
             while line := await self.process.stdout.readline():
                 row = json.loads(line)
                 if not isinstance(row, dict):
-                    raise TypeError("无效协议对象")
+                    raise TypeError("Invalid protocol object")
                 request_id = row.get("id")
                 if "method" in row and request_id is not None:
-                    # 认证连接绝不代答执行/权限请求，未知服务端请求明确拒绝。
+                    # Authentication connections never answer execution or permission requests on behalf of users; reject unknown server requests explicitly.
                     await self.send({"id": request_id, "error": {"code": -32601,
                         "message": "Authentication connection does not execute tools"}})
                 elif type(request_id) is int and request_id in self.pending:
@@ -81,7 +81,7 @@ class CodexRPC:
                     if not future.done():
                         result = row.get("result")
                         if "error" in row or not isinstance(result, dict):
-                            future.set_exception(ValueError("官方客户端拒绝认证请求"))
+                            future.set_exception(ValueError("Official client rejected the authentication request"))
                         else:
                             future.set_result(result)
                 elif row.get("method") == "account/login/completed":
@@ -91,7 +91,7 @@ class CodexRPC:
         finally:
             for future in self.pending.values():
                 if not future.done():
-                    future.set_exception(ValueError("官方客户端连接已关闭"))
+                    future.set_exception(ValueError("Official client connection closed"))
             with contextlib.suppress(asyncio.QueueFull):
                 self.notifications.put_nowait(None)
 
@@ -152,7 +152,7 @@ class CodexAuth:
                 await rpc.connect()
                 return _public_status(await rpc.request("account/read", {"refreshToken": False}))
             except (OSError, ValueError, asyncio.TimeoutError) as exc:
-                raise AuthFlowError(409, "无法确认 Codex 认证；请检查官方客户端安装、版本及原生策略") from exc
+                raise AuthFlowError(409, "Cannot confirm Codex authentication; check the official client installation, version, and native policy") from exc
             finally:
                 if rpc:
                     await rpc.close()
@@ -160,7 +160,7 @@ class CodexAuth:
     async def start(self, *, device=False):
         async with self.lock:
             if any(row.phase == "waiting" for row in self.sessions.values()):
-                raise AuthFlowError(409, "已有 Codex 登录正在进行；请完成或取消")
+                raise AuthFlowError(409, "A Codex sign-in is already in progress; complete or cancel it")
             for old in self.sessions.values():
                 if old.task:
                     await old.task
@@ -180,7 +180,7 @@ class CodexAuth:
                         or parsed.hostname not in {"auth.openai.com", "chatgpt.com", "auth0.openai.com"}
                         or parsed.username or parsed.password or parsed.port not in {None, 443}
                         or (device and (not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9-]{4,64}", code)))):
-                    raise ValueError("官方客户端未提供有效授权信息")
+                    raise ValueError("Official client did not provide valid authorization information")
                 row = _Login(uuid.uuid4().hex, login_id, rpc, directory, url, code if device else None)
                 self.sessions[row.id] = row
                 row.task = asyncio.create_task(self._watch(row))
@@ -194,11 +194,11 @@ class CodexAuth:
                 if rpc:
                     await rpc.close()
                 directory.cleanup()
-                raise AuthFlowError(409, "Codex 登录启动失败；请检查客户端版本和组织策略，不会自动换渠道") from exc
+                raise AuthFlowError(409, "Codex sign-in failed to start; check client version and organization policy. Channels will not be switched automatically") from exc
 
     def _get(self, session_id):
         if session_id not in self.sessions:
-            raise AuthFlowError(404, "Codex 登录会话不存在或已清理")
+            raise AuthFlowError(404, "Codex sign-in session does not exist or has been cleaned up")
         return self.sessions[session_id]
 
     def get(self, session_id):
@@ -208,26 +208,26 @@ class CodexAuth:
         while True:
             notice = await row.rpc.notifications.get()
             if notice is None:
-                raise ValueError("认证连接意外结束")
+                raise ValueError("Authentication connection ended unexpectedly")
             if isinstance(notice, dict) and notice.get("loginId") == row.login_id:
                 if notice.get("success") is not True or notice.get("error") is not None:
-                    raise ValueError("官方认证未成功")
+                    raise ValueError("Official authentication was unsuccessful")
                 status = _public_status(await row.rpc.request("account/read", {"refreshToken": False}))
                 row.authentication_status = status["authentication_status"]
                 row.phase = "authenticated" if status["status"] == "authenticated" else "failed"
                 if row.phase == "failed":
-                    row.error = "官方客户端未确认 ChatGPT 原生认证"
+                    row.error = "Official client did not confirm native ChatGPT authentication"
                 return
 
     async def _watch(self, row):
         try:
             await asyncio.wait_for(self._wait_login(row), self.timeout)
         except asyncio.TimeoutError:
-            row.phase, row.error = "expired", "Codex 登录已超时，不会自动重试"
+            row.phase, row.error = "expired", "Codex sign-in timed out; no automatic retry"
         except asyncio.CancelledError:
             row.phase = "cancelled"
         except (OSError, ValueError):
-            row.phase, row.error = "failed", "Codex 登录未确认成功，不会改用其他认证渠道"
+            row.phase, row.error = "failed", "Codex sign-in success is unconfirmed; no fallback to other authentication channels"
         finally:
             await row.rpc.close()
             row.directory.cleanup()

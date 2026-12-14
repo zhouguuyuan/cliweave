@@ -1,4 +1,4 @@
-"""Gemini JSON 终态解析；保留工具失败、权限拒绝和未知统计，不冒充任务验收。"""
+"""Parse Gemini JSON terminal results; preserve tool failures, permission denials, and unknown statistics without claiming task acceptance."""
 import json
 import time
 
@@ -8,7 +8,7 @@ def _counter(mapping, key):
         return None
     value = mapping[key]
     if type(value) is not int or value < 0:
-        raise ValueError("无效原生工具统计")
+        raise ValueError("Invalid native tool statistics")
     return value
 
 
@@ -16,22 +16,22 @@ def parse_result(stdout, diagnostic, returncode, descendants, channel, started):
     try:
         payload = json.loads(stdout)
         if not isinstance(payload, dict):
-            raise TypeError("原生终态不是对象")
+            raise TypeError("Native terminal result is not an object")
         stats = payload.get("stats")
         if stats is not None and not isinstance(stats, dict):
-            raise TypeError("原生统计不是对象")
+            raise TypeError("Native statistics are not an object")
         tools = (stats or {}).get("tools", {})
         if not isinstance(tools, dict):
-            raise TypeError("原生工具统计不是对象")
+            raise TypeError("Native tool statistics are not an object")
         decisions = tools.get("totalDecisions", {})
         if not isinstance(decisions, dict):
-            raise TypeError("原生工具决策不是对象")
+            raise TypeError("Native tool decisions are not an object")
         rejected, failed = _counter(decisions, "reject"), _counter(tools, "totalFail")
         warnings = payload.get("warnings", [])
         if not isinstance(warnings, list) or any(not isinstance(item, str) for item in warnings):
-            raise ValueError("原生警告不是字符串数组")
+            raise ValueError("Native warnings are not a string array")
     except (ValueError, TypeError, UnicodeDecodeError):
-        return {"status": "error", "error": {"code": "invalid_result", "message": "Gemini CLI 未返回有效 JSON 终态或统计"},
+        return {"status": "error", "error": {"code": "invalid_result", "message": "Gemini CLI did not return valid terminal JSON or statistics"},
                 "native_exit_code": returncode, "exit_code": returncode, "descendants_at_exit": descendants}, 1, diagnostic
     response = payload.get("response")
     error = ("process_group_remained" if descendants else "permission_denied" if rejected
@@ -51,5 +51,5 @@ def parse_result(stdout, diagnostic, returncode, descendants, channel, started):
               "usage_format": "gemini_session_metrics" if isinstance(models, dict) and models else None,
               "duration_seconds": round(time.monotonic() - started, 4), "descendants_at_exit": descendants}
     if error:
-        result["error"] = {"code": error, "message": "Gemini CLI 退出、工具决策、警告或终态未满足成功契约；不重放"}
+        result["error"] = {"code": error, "message": "Gemini CLI exit, tool decisions, warnings, or terminal result did not satisfy the success contract; no replay"}
     return result, 1 if error else 0, diagnostic

@@ -40,12 +40,12 @@ function setText(selector, text) {
   if (element) element.textContent = text === undefined || text === null ? '' : String(text);
 }
 
-function displayValue(value, unknown = '未知') {
+function displayValue(value, unknown = 'Unknown') {
   return hasValue(value) ? String(value) : unknown;
 }
 
-function numberValue(value, unknown = '未知') {
-  return isNumber(value) ? value.toLocaleString('zh-CN') : unknown;
+function numberValue(value, unknown = 'Unknown') {
+  return isNumber(value) ? value.toLocaleString('en-US') : unknown;
 }
 
 function providerName(provider) {
@@ -62,7 +62,7 @@ function statusMessage(message, isError = false) {
 
 function setConnection(connected) {
   state.connected = connected;
-  ['#connection-label', '#sidebar-connection-label'].forEach(selector => setText(selector, connected ? '已连接' : '未连接'));
+  ['#connection-label', '#sidebar-connection-label'].forEach(selector => setText(selector, connected ? 'Connected' : 'Disconnected'));
   ['#connection-state', '#sidebar-connection-dot'].forEach(selector => {
     const element = $(selector);
     if (element) element.classList.toggle('is-connected', connected);
@@ -83,14 +83,14 @@ async function run(task, button) {
   try {
     await task();
   } catch (error) {
-    statusMessage(error instanceof Error ? error.message : '操作失败。', true);
+    statusMessage(error instanceof Error ? error.message : 'Operation failed.', true);
   } finally {
     setBusy(button, false);
   }
 }
 
 async function api(path, method = 'GET', body) {
-  if (!state.key) throw new Error('请先输入 CliWeave 管理密钥。');
+  if (!state.key) throw new Error('Enter the CliWeave management key first.');
   const generation = state.connectionGeneration;
   const headers = { Authorization: `Bearer ${state.key}` };
   const options = { method, headers, cache: 'no-store' };
@@ -102,30 +102,30 @@ async function api(path, method = 'GET', body) {
   try {
     response = await fetch(`/v0/management${path}`, options);
   } catch {
-    throw new Error('无法连接本机控制面，请确认服务正在运行。');
+    throw new Error('Cannot reach the local control plane. Check that the service is running.');
   }
-  if (generation !== state.connectionGeneration || !state.key) throw new Error('连接已更改，旧请求结果已丢弃。');
+  if (generation !== state.connectionGeneration || !state.key) throw new Error('The connection changed. The previous request\'s result was discarded.');
   if (response.status === 401) clearLocalState();
   const contentType = response.headers.get('content-type') || '';
   const payload = contentType.includes('json') ? await response.json() : null;
-  if (response.ok && generation !== state.connectionGeneration) throw new Error('连接已更改，旧请求结果已丢弃。');
+  if (response.ok && generation !== state.connectionGeneration) throw new Error('The connection changed. The previous request\'s result was discarded.');
   if (!response.ok) {
     const message = payload && payload.error && payload.error.message;
-    throw new Error(message || `请求失败：${response.status}`);
+    throw new Error(message || `Request failed: ${response.status}`);
   }
   return payload || {};
 }
 
 function epochDate(epoch) {
-  if (!isNumber(epoch)) return '未知时间';
+  if (!isNumber(epoch)) return 'Unknown time';
   const milliseconds = epoch < 100000000000 ? epoch * 1000 : epoch;
   const date = new Date(milliseconds);
-  if (Number.isNaN(date.getTime())) return '未知时间';
-  return new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }).format(date);
+  if (Number.isNaN(date.getTime())) return 'Unknown time';
+  return new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short' }).format(date);
 }
 
 function relativeUpdated(epoch) {
-  if (!isNumber(epoch)) return '未知时间';
+  if (!isNumber(epoch)) return 'Unknown time';
   return epochDate(epoch);
 }
 
@@ -142,22 +142,22 @@ function quotaFromResponse(payload) {
 }
 
 function authenticationLabel(account) {
-  if (account.authentication === 'authenticated') return ['已认证', 'status-good'];
-  if (account.authentication === 'error') return ['认证错误', 'status-error'];
-  return ['认证未知', 'status-warn'];
+  if (account.authentication === 'authenticated') return ['Authenticated', 'status-good'];
+  if (account.authentication === 'error') return ['Authentication error', 'status-error'];
+  return ['Authentication unknown', 'status-warn'];
 }
 
 function quotaSummary(quota) {
   if (!quota || quota.status !== 'known') {
-    if (!quota) return ['额度未知', 'status-warn'];
-    if (quota.status === 'unsupported') return ['额度查询不支持', 'status-warn'];
-    if (quota.status === 'error') return ['额度查询错误', 'status-error'];
-    return ['额度未知', 'status-warn'];
+    if (!quota) return ['Quota unknown', 'status-warn'];
+    if (quota.status === 'unsupported') return ['Quota lookup unsupported', 'status-warn'];
+    if (quota.status === 'error') return ['Quota lookup error', 'status-error'];
+    return ['Quota unknown', 'status-warn'];
   }
-  if (quota.refresh_error) return ['额度刷新失败，保留旧观测', 'status-warn'];
-  if (quota.stale) return ['额度观测已过期', 'status-warn'];
-  if (quota.ordinary_usage_allowed === false) return ['供应商额度受限', 'status-error'];
-  return ['额度已读取', 'status-good'];
+  if (quota.refresh_error) return ['Quota refresh failed; previous observation retained', 'status-warn'];
+  if (quota.stale) return ['Quota observation expired', 'status-warn'];
+  if (quota.ordinary_usage_allowed === false) return ['Provider quota restricted', 'status-error'];
+  return ['Quota loaded', 'status-good'];
 }
 
 function createPill(text, className = '') {
@@ -181,26 +181,26 @@ function createActionButton(label, action, id, danger = false) {
 }
 
 function statusForAccount(account) {
-  if (!account.enabled) return ['已停用', 'status-warn'];
-  if (isNumber(account.cooldown_until) && account.cooldown_until > Date.now() / 1000) return ['本地冷却中', 'status-warn'];
-  if (account.quota && account.quota.ordinary_usage_allowed === false) return ['供应商额度受限', 'status-error'];
-  if (account.authentication === 'error' || hasValue(account.last_error_code)) return ['有错误', 'status-error'];
-  if (account.authentication === 'authenticated') return ['已启用', 'status-good'];
-  return ['状态未知', 'status-warn'];
+  if (!account.enabled) return ['Disabled', 'status-warn'];
+  if (isNumber(account.cooldown_until) && account.cooldown_until > Date.now() / 1000) return ['Local cooldown', 'status-warn'];
+  if (account.quota && account.quota.ordinary_usage_allowed === false) return ['Provider quota restricted', 'status-error'];
+  if (account.authentication === 'error' || hasValue(account.last_error_code)) return ['Error', 'status-error'];
+  if (account.authentication === 'authenticated') return ['Enabled', 'status-good'];
+  return ['Unknown status', 'status-warn'];
 }
 
 function renderQuota(quota) {
   const wrapper = makeElement('div', undefined, 'quota-block');
   const heading = makeElement('div', undefined, 'quota-heading');
   const [summary, summaryClass] = quotaSummary(quota);
-  heading.append(makeElement('strong', '额度窗口'), createPill(summary, summaryClass));
+  heading.append(makeElement('strong', 'Quota windows'), createPill(summary, summaryClass));
   wrapper.append(heading);
   if (!quota || quota.status !== 'known' || !Array.isArray(quota.windows) || !quota.windows.length) {
     const unknown = makeElement('div', undefined, `quota-unknown ${quota && quota.status === 'error' ? 'quota-error' : ''}`.trim());
-    const title = quota && quota.status === 'unsupported' ? '供应商不支持只读额度查询' : quota && quota.status === 'error' ? '额度查询返回错误' : '额度未知';
+    const title = quota && quota.status === 'unsupported' ? 'Provider does not support read-only quota queries' : quota && quota.status === 'error' ? 'Quota query returned an error' : 'Quota unknown';
     appendText(unknown, 'strong', title);
     const reason = quota && (quota.message || quota.error || quota.refresh_error);
-    appendText(unknown, 'span', reason || '尚未执行额度查询，或服务端没有返回可用窗口。');
+    appendText(unknown, 'span', reason || 'No quota query has run, or the server returned no usable windows.');
     wrapper.append(unknown);
     return wrapper;
   }
@@ -211,25 +211,25 @@ function renderQuota(quota) {
     const hasRemaining = isNumber(window.remaining_percent);
     const hasUsed = isNumber(window.used_percent);
     const amount = hasRemaining ? clampPercent(window.remaining_percent) : hasUsed ? clampPercent(window.used_percent) : null;
-    const amountText = hasRemaining ? `剩余 ${window.remaining_percent}%` : hasUsed ? `已用 ${window.used_percent}%` : '数值未知';
+    const amountText = hasRemaining ? `Remaining ${window.remaining_percent}%` : hasUsed ? `Used ${window.used_percent}%` : 'Value unknown';
     appendText(rowHead, 'span', amountText);
     row.append(rowHead);
     if (amount !== null) {
       const progress = document.createElement('progress');
       progress.max = 100;
       progress.value = amount;
-      progress.setAttribute('aria-label', `${displayValue(window.name || window.id)}：${amountText}`);
+      progress.setAttribute('aria-label', `${displayValue(window.name || window.id)}: ${amountText}`);
       row.append(progress);
     } else {
-      const unknown = makeElement('div', '该窗口没有返回百分比。', 'quota-unknown');
+      const unknown = makeElement('div', 'No percentage was returned for this window.', 'quota-unknown');
       row.append(unknown);
     }
-    const resetText = isNumber(window.resets_at) ? `重置时间：${epochDate(window.resets_at)}` : '重置时间：未知';
-    const scopeText = hasValue(window.scope) ? ` · 范围：${window.scope}` : '';
+    const resetText = isNumber(window.resets_at) ? `Reset time: ${epochDate(window.resets_at)}` : 'Reset time: unknown';
+    const scopeText = hasValue(window.scope) ? ` · Scope: ${window.scope}` : '';
     appendText(row, 'div', resetText + scopeText, 'quota-reset');
     wrapper.append(row);
   });
-  if (quota.stale) appendText(wrapper, 'div', `缓存检查时间：${epochDate(quota.checked_at)}`, 'quota-reset');
+  if (quota.stale) appendText(wrapper, 'div', `Cached observation: ${epochDate(quota.checked_at)}`, 'quota-reset');
   return wrapper;
 }
 
@@ -243,7 +243,7 @@ function renderAccountCard(account) {
   checkbox.className = 'account-select';
   checkbox.checked = state.selectedAccounts.has(account.id);
   checkbox.dataset.accountSelect = account.id;
-  checkbox.setAttribute('aria-label', `选择账号 ${account.id}`);
+  checkbox.setAttribute('aria-label', `Select account ${account.id}`);
   head.append(checkbox);
   const heading = makeElement('div', undefined, 'account-heading');
   appendText(heading, 'h3', hasValue(account.label) ? account.label : account.id);
@@ -251,11 +251,11 @@ function renderAccountCard(account) {
   head.append(heading);
   const actions = makeElement('div', undefined, 'account-actions');
   actions.append(
-    createActionButton('刷新额度', 'refresh-quota', account.id),
-    createActionButton('认证检查', 'check-account', account.id),
-    createActionButton('编辑', 'edit-account', account.id),
-    createActionButton('清除状态', 'reset-state', account.id),
-    createActionButton('原生登录命令', 'login-account', account.id),
+    createActionButton('Refresh quota', 'refresh-quota', account.id),
+    createActionButton('Check authentication', 'check-account', account.id),
+    createActionButton('Edit', 'edit-account', account.id),
+    createActionButton('Clear state', 'reset-state', account.id),
+    createActionButton('Native sign-in command', 'login-account', account.id),
   );
   head.append(actions);
   card.append(head);
@@ -274,13 +274,13 @@ function renderAccountCard(account) {
   const details = makeElement('div', undefined, 'account-details');
   const detailList = makeElement('dl', undefined, 'detail-list');
   const detailEntries = [
-    ['原生目录', hasValue(account.directory) ? account.directory : '当前原生默认目录'],
-    ['优先级 / 权重', `${displayValue(account.priority)} / ${displayValue(account.weight)}`],
-    ['认证检查', isNumber(account.auth_checked) ? epochDate(account.auth_checked) : '尚未检查'],
-    ['本地冷却', isNumber(account.cooldown_until) && account.cooldown_until > Date.now() / 1000 ? `至 ${epochDate(account.cooldown_until)}` : '无生效中的冷却'],
-    ['历史生成', isNumber(account.last_success_at) ? `成功于 ${epochDate(account.last_success_at)}` : '尚无成功记录'],
+    ['Native directory', hasValue(account.directory) ? account.directory : 'Current native default directory'],
+    ['Priority / Weight', `${displayValue(account.priority)} / ${displayValue(account.weight)}`],
+    ['Check authentication', isNumber(account.auth_checked) ? epochDate(account.auth_checked) : 'Not checked'],
+    ['Local cooldown', isNumber(account.cooldown_until) && account.cooldown_until > Date.now() / 1000 ? `Until ${epochDate(account.cooldown_until)}` : 'No active cooldown'],
+    ['Generation history', isNumber(account.last_success_at) ? `Succeeded at ${epochDate(account.last_success_at)}` : 'No successful generation recorded'],
   ];
-  if (hasValue(account.last_error_code)) detailEntries.push(['最近错误', `${account.last_error_code}${isNumber(account.last_error_at) ? ` · ${epochDate(account.last_error_at)}` : ''}`]);
+  if (hasValue(account.last_error_code)) detailEntries.push(['Latest error', `${account.last_error_code}${isNumber(account.last_error_at) ? ` · ${epochDate(account.last_error_at)}` : ''}`]);
   detailEntries.forEach(([term, value]) => {
     const line = document.createElement('div');
     appendText(line, 'dt', term);
@@ -314,9 +314,9 @@ function renderAccounts() {
   const accounts = filteredAccounts();
   if (!accounts.length) {
     const empty = makeElement('div', undefined, 'empty-state');
-    appendText(empty, 'span', state.accounts.length ? '没有匹配账号' : '◎', 'empty-mark');
-    appendText(empty, 'strong', state.accounts.length ? '筛选条件没有匹配项' : '尚未登记账号');
-    appendText(empty, 'p', state.accounts.length ? '清除筛选后查看全部账号。' : '新增账号或从终端执行 cliweave account add。');
+    appendText(empty, 'span', state.accounts.length ? 'No matching accounts' : '◎', 'empty-mark');
+    appendText(empty, 'strong', state.accounts.length ? 'No results match these filters' : 'No accounts registered');
+    appendText(empty, 'p', state.accounts.length ? 'Clear filters to view all accounts.' : 'Add an account here or run cliweave account add in a terminal.');
     host.append(empty);
   } else {
     accounts.forEach(account => host.append(renderAccountCard(account)));
@@ -332,7 +332,7 @@ function syncRouteAccountOptions(selected = '') {
   if (!select) return;
   select.replaceChildren();
   if (!state.accounts.length) {
-    const option = makeElement('option', '先登记账号');
+    const option = makeElement('option', 'Register an account first');
     option.value = '';
     select.append(option);
     return;
@@ -353,8 +353,8 @@ function renderRoutes() {
   if (!state.routes.length) {
     const empty = makeElement('div', undefined, 'empty-state');
     appendText(empty, 'span', '↗', 'empty-mark');
-    appendText(empty, 'strong', '尚未配置模型路由');
-    appendText(empty, 'p', '新增路由后，前端可以使用稳定的模型别名。');
+    appendText(empty, 'strong', 'No model routes configured');
+    appendText(empty, 'p', 'Add a route to make a stable model alias available to frontends.');
     host.append(empty);
     return;
   }
@@ -362,12 +362,12 @@ function renderRoutes() {
     const card = makeElement('article', undefined, 'route-card');
     const alias = makeElement('div');
     appendText(alias, 'div', route.alias, 'route-alias');
-    alias.append(createPill(route.enabled ? '已启用' : '已停用', route.enabled ? 'status-good' : 'status-warn'));
+    alias.append(createPill(route.enabled ? 'Enabled' : 'Disabled', route.enabled ? 'status-good' : 'status-warn'));
     const account = state.accounts.find(item => item.id === route.account_id);
     const accountText = makeElement('div', `${displayValue(route.account_id)}${account ? ` · ${providerName(account.provider)}` : ''}`, 'route-account');
     const model = makeElement('div', displayValue(route.model), 'route-model');
     const actions = makeElement('div', undefined, 'route-actions');
-    actions.append(createActionButton('移除', 'remove-route', route.alias, true));
+    actions.append(createActionButton('Remove', 'remove-route', route.alias, true));
     actions.firstChild.dataset.accountId = route.account_id || '';
     card.append(alias, accountText, model, actions);
     host.append(card);
@@ -375,7 +375,7 @@ function renderRoutes() {
 }
 
 function outcomeLabel(outcome) {
-  return hasValue(outcome) ? String(outcome) : '未知结果';
+  return hasValue(outcome) ? String(outcome) : 'Unknown outcome';
 }
 
 function filteredUsage() {
@@ -395,15 +395,15 @@ function renderUsage() {
   if (!rows.length) {
     const empty = makeElement('div', undefined, 'empty-state');
     appendText(empty, 'span', '▤', 'empty-mark');
-    appendText(empty, 'strong', state.usage.length ? '筛选条件没有匹配项' : '尚未有调用统计');
-    appendText(empty, 'p', state.usage.length ? '清除筛选后查看全部统计。' : '服务端返回调用后，这里才会显示真实聚合数据。');
+    appendText(empty, 'strong', state.usage.length ? 'No results match these filters' : 'No usage recorded');
+    appendText(empty, 'p', state.usage.length ? 'Clear filters to view all usage.' : 'Usage aggregates appear after the server records calls.');
     host.append(empty);
     return;
   }
   const table = document.createElement('table');
   const head = document.createElement('thead');
   const headRow = document.createElement('tr');
-  ['账号 / 别名', '结果', '回合数', '输入 token', '输出 token', '已知用量', '最近更新'].forEach(label => headRow.append(makeElement('th', label)));
+  ['Account / alias', 'Outcome', 'Turns', 'Input tokens', 'Output tokens', 'Known usage', 'Last updated'].forEach(label => headRow.append(makeElement('th', label)));
   head.append(headRow);
   table.append(head);
   const body = document.createElement('tbody');
@@ -438,26 +438,26 @@ function renderOverview() {
   grid.replaceChildren();
   if (!state.overview) {
     const empty = makeElement('div', undefined, 'empty-state empty-state-card');
-    appendText(empty, 'strong', '连接后查看实例概览');
-    appendText(empty, 'p', '这里仅显示服务端真实返回的数据。');
+    appendText(empty, 'strong', 'Connect to view the instance overview');
+    appendText(empty, 'p', 'Only data actually returned by the server is shown here.');
     grid.append(empty);
   } else {
     const overview = state.overview;
     grid.append(
-      metricCard('账号', overview.accounts, '已登记的原生目录'),
-      metricCard('启用', overview.enabled_accounts, '允许新回合选用'),
-      metricCard('会话', overview.active_sessions, '当前活动会话'),
-      metricCard('模型', overview.models, '已配置且启用的别名'),
-      metricCard('完成', overview.completed_rounds, '成功结束的回合'),
-      metricCard('失败', overview.failed_rounds, '未成功结束的回合'),
-      metricCard('已知用量', overview.usage_known_rounds, '原生报告用量的回合'),
-      metricCard('输入 token', overview.input_tokens, '仅汇总已报告用量'),
+      metricCard('Accounts', overview.accounts, 'Registered native directories'),
+      metricCard('Enabled', overview.enabled_accounts, 'Eligible for new turns'),
+      metricCard('Sessions', overview.active_sessions, 'Currently active sessions'),
+      metricCard('Models', overview.models, 'Configured, enabled aliases'),
+      metricCard('Completed', overview.completed_rounds, 'Successfully completed turns'),
+      metricCard('Failed', overview.failed_rounds, 'Unsuccessful turns'),
+      metricCard('Known usage', overview.usage_known_rounds, 'Turns with native usage reports'),
+      metricCard('Input tokens', overview.input_tokens, 'Reported usage only'),
     );
   }
   const summary = $('#overview-account-summary');
   summary.replaceChildren();
   if (!state.accounts.length) {
-    appendText(summary, 'p', state.connected ? '服务端没有返回登记账号。' : '连接后显示账号状态。', 'empty-state');
+    appendText(summary, 'p', state.connected ? 'The server returned no registered accounts.' : 'Connect to view account status.', 'empty-state');
   } else {
     state.accounts.slice(0, 8).forEach(account => {
       const row = makeElement('div', undefined, 'summary-row');
@@ -477,9 +477,9 @@ function capabilityEntries() {
   const value = state.capabilities;
   if (!value || typeof value !== 'object') return [];
   const entries = [];
-  if (hasValue(value.description)) entries.push(['描述', value.description]);
+  if (hasValue(value.description)) entries.push(['Description', value.description]);
   ['protocols', 'backends', 'features', 'plugins'].forEach(key => {
-    if (Array.isArray(value[key])) entries.push([key, value[key].map(item => typeof item === 'object' ? JSON.stringify(item) : String(item)).join('、')]);
+    if (Array.isArray(value[key])) entries.push([key, value[key].map(item => typeof item === 'object' ? JSON.stringify(item) : String(item)).join(', ')]);
   });
   ['supports_websocket', 'supports_multimodal', 'independent_deployment'].forEach(key => {
     if (typeof value[key] === 'boolean') entries.push([key, value[key] ? 'true' : 'false']);
@@ -493,13 +493,13 @@ function renderCapabilities(selector) {
   host.replaceChildren();
   const entries = capabilityEntries();
   if (!entries.length) {
-    appendText(host, 'p', state.connected ? '服务端没有返回可展示的 capabilities 字段。' : '连接后读取基本协议与后端描述。', 'empty-state');
+    appendText(host, 'p', state.connected ? 'The server returned no capabilities to display.' : 'Connect to read protocol and backend details.', 'empty-state');
     return;
   }
   entries.forEach(([label, value]) => {
     const item = makeElement('div', undefined, 'capability-item');
     const content = makeElement('span');
-    appendText(content, 'strong', `${label}：`);
+    appendText(content, 'strong', `${label}: `);
     content.append(document.createTextNode(value));
     item.append(content);
     host.append(item);
@@ -528,7 +528,7 @@ function updateOutcomeOptions() {
   if (!select) return;
   const current = state.usageFilters.outcome;
   const outcomes = Array.from(new Set(state.usage.map(item => outcomeLabel(item.outcome))));
-  select.replaceChildren(makeElement('option', '全部结果'));
+  select.replaceChildren(makeElement('option', 'All outcomes'));
   select.firstChild.value = 'all';
   outcomes.forEach(outcome => {
     const option = makeElement('option', outcome);
@@ -540,7 +540,7 @@ function updateOutcomeOptions() {
 }
 
 async function loadData() {
-  if (!state.key) throw new Error('请先输入 CliWeave 管理密钥。');
+  if (!state.key) throw new Error('Enter the CliWeave management key first.');
   const [overview, accounts, routes, usage, capabilities] = await Promise.all([
     api('/overview'),
     api('/accounts'),
@@ -558,7 +558,7 @@ async function loadData() {
   updateOutcomeOptions();
   renderAll();
   setConnection(true);
-  setText('#last-updated', `刚刚更新 · ${new Intl.DateTimeFormat('zh-CN', { timeStyle: 'short' }).format(new Date())}`);
+  setText('#last-updated', `Updated just now · ${new Intl.DateTimeFormat('en-US', { timeStyle: 'short' }).format(new Date())}`);
 }
 
 function clearLocalState() {
@@ -573,7 +573,7 @@ function clearLocalState() {
   state.selectedAccounts.clear();
   $('#management-key').value = '';
   setConnection(false);
-  setText('#last-updated', '尚未读取');
+  setText('#last-updated', 'Not loaded');
   renderAll();
 }
 
@@ -595,9 +595,9 @@ function fillAccountForm(account) {
   const form = $('#account-form');
   state.editingAccountId = account ? account.id : null;
   form.reset();
-  $('#account-modal-title').textContent = account ? '编辑账号' : '新增账号';
-  $('#account-modal-description').textContent = account ? '账号 ID、客户端和原生目录不可修改；这里只保存本地调度偏好。' : '只登记原生目录引用，不读取或复制其中的 token。';
-  $('#account-submit').textContent = account ? '保存更改' : '登记账号';
+  $('#account-modal-title').textContent = account ? 'Edit account' : 'Add account';
+  $('#account-modal-description').textContent = account ? 'Account ID, client, and native directory are immutable. This form saves local scheduling preferences only.' : 'Register a reference to a native directory without reading or copying its tokens.';
+  $('#account-submit').textContent = account ? 'Save changes' : 'Register account';
   $('#edit-only-fields').hidden = !account;
   $('#account-id').disabled = Boolean(account);
   $('#account-provider').disabled = Boolean(account);
@@ -645,7 +645,7 @@ async function submitAccountForm(event) {
       await api(`/accounts/${encodeURIComponent(state.editingAccountId)}`, 'PATCH', accountPatchFromForm(form));
       closeModal('account-modal');
       await loadData();
-      statusMessage('账号本地调度设置已保存。');
+      statusMessage('Local account scheduling settings saved.');
       return;
     }
     const id = String(data.get('id') || '').trim();
@@ -663,15 +663,15 @@ async function submitAccountForm(event) {
       } catch (failure) {
         closeModal('account-modal');
         if (state.connected) await loadData();
-        statusMessage(`账号 ${id} 已登记，但偏好保存失败；请编辑现有账号，不要重复登记。${failure.message}`, 'error');
+        statusMessage(`Account ${id} was registered, but saving preferences failed. Edit the existing account instead of registering it again. ${failure.message}`, 'error');
         return;
       }
     }
     closeModal('account-modal');
     await loadData();
-    statusMessage('账号已登记；原生登录和推理尚未验证。');
+    statusMessage('Account registered. Native sign-in and inference remain unverified.');
   }, submit);
-  if (!state.connected) error.textContent = '操作失败，请检查管理密钥和服务状态。';
+  if (!state.connected) error.textContent = 'Operation failed. Check the management key and service status.';
 }
 
 function openRouteForm() {
@@ -686,7 +686,7 @@ function openRouteForm() {
 
 async function discoverModels(button) {
   const accountId = $('#route-account').value;
-  if (!accountId) throw new Error('请先登记并选择账号。');
+  if (!accountId) throw new Error('Register and select an account first.');
   const payload = await api(`/accounts/${encodeURIComponent(accountId)}/models`);
   const models = Array.isArray(payload.data) ? payload.data : [];
   const list = $('#native-models');
@@ -699,7 +699,7 @@ async function discoverModels(button) {
   });
   const defaultModel = models.find(model => model && model.default === true) || models[0];
   if (defaultModel && hasValue(defaultModel.id)) $('#route-model').value = defaultModel.id;
-  statusMessage(models.length ? `已读取 ${models.length} 个原生模型目录项；不代表有额度或生成成功。` : '原生模型目录没有返回模型。');
+  statusMessage(models.length ? `Read ${models.length} native model catalog entries. This does not verify quota or successful generation.` : 'The native catalog returned no models.');
 }
 
 async function submitRouteForm(event) {
@@ -716,11 +716,11 @@ async function submitRouteForm(event) {
     await api('/routes', 'POST', body);
     closeModal('route-modal');
     await loadData();
-    statusMessage('模型路由已保存。');
+    statusMessage('Model route saved.');
   }, event.submitter);
 }
 
-function openConfirm({ title, message, warning, label = '确认', action }) {
+function openConfirm({ title, message, warning, label = 'Confirm', action }) {
   state.pendingConfirm = action;
   setText('#confirm-modal-title', title);
   setText('#confirm-message', message);
@@ -746,13 +746,13 @@ function selectedIds() {
 
 async function refreshQuotaForAccount(id) {
   const account = state.accounts.find(item => item.id === id);
-  if (!account) throw new Error('账号已不在当前列表中。');
+  if (!account) throw new Error('The account is no longer in the current list.');
   const payload = await api(`/accounts/${encodeURIComponent(id)}/quota`, 'POST');
   const quota = quotaFromResponse(payload);
   account.quota = quota;
   renderAccounts();
   const [summary] = quotaSummary(quota);
-  statusMessage(`${id}：${summary}。额度查询是只读缓存，不会重置供应商额度。`);
+  statusMessage(`${id}: ${summary}. Quota queries update a read-only cache; they do not reset provider quotas.`);
 }
 
 async function runBulkQuotaRefresh() {
@@ -764,13 +764,13 @@ async function runBulkQuotaRefresh() {
       const quota = quotaFromResponse(payload);
       const account = state.accounts.find(item => item.id === id);
       if (account) account.quota = quota;
-      results.push(`${id}：${quota ? quotaSummary(quota)[0] : '额度未知'}`);
+      results.push(`${id}: ${quota ? quotaSummary(quota)[0] : 'Quota unknown'}`);
     } catch (error) {
-      results.push(`${id}：查询失败（${error.message}）`);
+      results.push(`${id}: query failed (${error.message})`);
     }
     renderAccounts();
   }
-  statusMessage(`额度刷新完成：${results.join('；')}`);
+  statusMessage(`Quota refresh complete: ${results.join('; ')}`);
 }
 
 function handleBulkAction(action) {
@@ -784,21 +784,21 @@ function handleBulkAction(action) {
     run(async () => {
       await api('/accounts/bulk', 'POST', { ids, action });
       await loadData();
-      statusMessage(action === 'enable' ? '已启用所选账号。' : '已停用所选账号。');
+      statusMessage(action === 'enable' ? 'Selected accounts enabled.' : 'Selected accounts disabled.');
     }, $(`[data-bulk-action="${action}"]`));
     return;
   }
   const descriptions = {
-    reset_state: ['清除本地状态', '确认清除所选账号的本地错误、冷却和路由轮换计数？', '不会重置供应商额度，也不会启用已停用账号。'],
-    reset_usage: ['清空本地统计', '确认清空所选账号的 CliWeave 本地统计？', '这不会清除供应商侧的额度或使用记录。'],
-    remove: ['移除账号登记', '确认移除所选账号的登记及关联路由？', '此操作不删除原生目录、不退出登录，也不删除原生凭据。'],
+    reset_state: ['Clear local state', 'Clear local errors, cooldowns, and route rotation counters for the selected accounts?', 'Provider quotas are not reset and disabled accounts remain disabled.'],
+    reset_usage: ['Clear local usage', 'Clear local CliWeave usage for the selected accounts?', 'Provider quota and usage records are not affected.'],
+    remove: ['Remove account registrations', 'Remove the selected account registrations and their associated routes?', 'This preserves native directories, sign-in sessions, and credentials.'],
   };
   const [title, message, warning] = descriptions[action];
-  openConfirm({ title, message: `${message}（${ids.length} 个账号）`, warning, label: action === 'remove' ? '移除登记' : '确认', action: async () => {
+  openConfirm({ title, message: `${message} (${ids.length} accounts)`, warning, label: action === 'remove' ? 'Remove registration' : 'Confirm', action: async () => {
     await api('/accounts/bulk', 'POST', { ids, action });
     if (action === 'remove') ids.forEach(id => state.selectedAccounts.delete(id));
     await loadData();
-    statusMessage(action === 'reset_state' ? '已清除本地状态；供应商额度未改变。' : action === 'reset_usage' ? '已清空本地统计；供应商记录未改变。' : '账号登记已移除，原生凭据未删除。');
+    statusMessage(action === 'reset_state' ? 'Local state cleared. Provider quotas are unchanged.' : action === 'reset_usage' ? 'Local usage cleared. Provider records are unchanged.' : 'Account registrations removed. Native credentials are preserved.');
   }});
 }
 
@@ -813,24 +813,24 @@ function accountAction(action, id) {
   if (action === 'check-account') run(async () => {
     const payload = await api(`/accounts/${encodeURIComponent(id)}/check`, 'POST');
     const result = hasValue(payload.status) ? payload.status : 'unknown';
-    statusMessage(`${id}：认证状态 ${result}。认证检查不等于额度或推理验收。${hasValue(payload.message) ? ` ${payload.message}` : ''}`);
+    statusMessage(`${id}: authentication status ${result}. Authentication checks do not verify quota or successful inference.${hasValue(payload.message) ? ` ${payload.message}` : ''}`);
     await loadData();
   }, accountButton(action, id));
   if (action === 'edit-account') fillAccountForm(account);
-  if (action === 'login-account') statusMessage(`请在终端执行：cliweave account login ${id}。浏览器不会执行供应商登录。`);
-  if (action === 'reset-state') openConfirm({ title: '清除本地状态', message: `确认清除账号 ${id} 的本地错误、冷却和路由轮换计数？`, warning: '不会重置供应商额度，也不会启用已停用账号。', action: async () => {
+  if (action === 'login-account') statusMessage(`Run cliweave account login ${id} in a terminal. Provider sign-in is not performed in the browser.`);
+  if (action === 'reset-state') openConfirm({ title: 'Clear local state', message: `Clear local errors, cooldowns, and route rotation counters for account ${id}?`, warning: 'Provider quotas are not reset and disabled accounts remain disabled.', action: async () => {
     await api('/accounts/bulk', 'POST', { ids: [id], action: 'reset_state' });
     await loadData();
-    statusMessage('已清除本地状态；供应商额度未改变。');
+    statusMessage('Local state cleared. Provider quotas are unchanged.');
   }});
 }
 
 function routeAction(action, alias, accountId) {
   if (action !== 'remove-route') return;
-  openConfirm({ title: '移除模型路由', message: `确认移除路由 ${alias}？`, warning: '只移除 CliWeave 路由登记，不修改原生账号或模型目录。', label: '移除路由', action: async () => {
+  openConfirm({ title: 'Remove model route', message: `Remove route ${alias}?`, warning: 'Only the CliWeave route registration is removed. Native accounts and model catalogs remain unchanged.', label: 'Remove route', action: async () => {
     await api(`/routes/${encodeURIComponent(alias)}?account_id=${encodeURIComponent(accountId || '')}`, 'DELETE');
     await loadData();
-    statusMessage('模型路由已移除。');
+    statusMessage('Model route removed.');
   }});
 }
 
@@ -845,11 +845,11 @@ function switchTab(tab) {
   });
   $$('.tab-panel').forEach(item => { item.hidden = item.id !== tab; });
   const titles = {
-    overview: ['概览', '查看实例状态、账号可用性与已报告用量。'],
-    accounts: ['账号管理', '登记、检查和调度原生账号；不搬运供应商凭据。'],
-    routes: ['模型路由', '用稳定别名连接真实账号与原生模型目录。'],
-    usage: ['调用统计', '查看服务端聚合的调用结果与已报告用量。'],
-    integrate: ['接入与插件', '查看当前 origin 的协议地址和独立部署边界。'],
+    overview: ['Overview', 'View instance status, account availability, and reported usage.'],
+    accounts: ['Accounts', 'Register, check, and schedule native accounts without moving provider credentials.'],
+    routes: ['Model routes', 'Connect stable aliases to registered accounts and native models.'],
+    usage: ['Usage', 'View server-side aggregates of call outcomes and reported usage.'],
+    integrate: ['Integration & plugins', 'View protocol endpoints for this origin and standalone deployment boundaries.'],
   };
   setText('#page-title', titles[tab][0]);
   setText('#page-description', titles[tab][1]);
@@ -863,18 +863,18 @@ function bindEvents() {
     state.key = keyInput.value;
     keyInput.value = '';
     run(async () => {
-      if (!state.key) throw new Error('请输入管理密钥。');
+      if (!state.key) throw new Error('Enter the management key.');
       await loadData();
-      statusMessage('已连接本机控制面。账号认证、额度和生成状态需分别验证。');
+      statusMessage('Connected to the local control plane. Authentication, quota, and generation must be verified separately.');
     }, event.submitter);
   });
   $('#disconnect').addEventListener('click', () => {
     clearLocalState();
-    statusMessage('已断开，页面内存中的管理密钥已清除。');
+    statusMessage('Disconnected. The management key has been cleared from page memory.');
   });
   $('#global-refresh').addEventListener('click', event => run(async () => {
     await loadData();
-    statusMessage('已刷新列表；没有自动触发额度查询。');
+    statusMessage('Lists refreshed. No quota queries were triggered automatically.');
   }, event.currentTarget));
   $$('.nav-item').forEach(button => button.addEventListener('click', () => switchTab(button.dataset.tab)));
   $$('[data-tab-jump]').forEach(button => button.addEventListener('click', () => switchTab(button.dataset.tabJump)));
@@ -890,7 +890,7 @@ function bindEvents() {
       if (state.selectedAccounts.size >= 100) break;
       state.selectedAccounts.add(account.id);
     }
-    if (state.selectedAccounts.size >= 100) statusMessage('每批最多选择 100 个账号；可清除选择后操作下一批。');
+    if (state.selectedAccounts.size >= 100) statusMessage('Select up to 100 accounts per batch. Clear the selection before processing the next batch.');
     renderAccounts();
   });
   $('#clear-selection').addEventListener('click', () => { state.selectedAccounts.clear(); renderAccounts(); });
@@ -914,7 +914,7 @@ function bindEvents() {
     if (!checkbox) return;
     if (checkbox.checked && state.selectedAccounts.size >= 100) {
       checkbox.checked = false;
-      statusMessage('每批最多选择 100 个账号。', 'error');
+      statusMessage('Select up to 100 accounts per batch.', 'error');
     } else if (checkbox.checked) state.selectedAccounts.add(checkbox.dataset.accountSelect);
     else state.selectedAccounts.delete(checkbox.dataset.accountSelect);
     renderAccounts();
@@ -935,7 +935,7 @@ function bindEvents() {
     const current = root.dataset.theme;
     root.dataset.theme = current === 'dark' ? 'light' : 'dark';
     $('#theme-toggle').textContent = root.dataset.theme === 'dark' ? '☾' : '☼';
-    $('#theme-toggle').setAttribute('aria-label', root.dataset.theme === 'dark' ? '切换到浅色主题' : '切换到深色主题');
+    $('#theme-toggle').setAttribute('aria-label', root.dataset.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme');
   });
   ['account-modal', 'route-modal', 'confirm-modal'].forEach(id => {
     const dialog = $(`#${id}`);

@@ -1,4 +1,4 @@
-"""原生渠道连接与认证边界；只运行合成客户端/monkeypatch，不登录、不推理。"""
+"""Native channel and authentication boundaries; synthetic clients/monkeypatch only, without sign-in or inference."""
 from __future__ import annotations
 
 import asyncio

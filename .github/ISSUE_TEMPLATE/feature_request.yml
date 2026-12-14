@@ -1,25 +1,25 @@
-name: Feature idea / 功能建议
+name: Feature idea
 description: Describe a workflow that CliWeave could make easier.
 body:
   - type: markdown
     attributes:
-      value: "English and 简体中文 are welcome. Start with the workflow and its constraints; a proposal is a discussion, not a release commitment."
+      value: " Start with the workflow and its constraints; a proposal is a discussion, not a release commitment."
   - type: textarea
     id: problem
     attributes:
-      label: Workflow and need / 使用场景与需求
+      label: Workflow and need
       description: Which frontend, backend, or protocol is involved? What are you trying to accomplish, and what blocks you today?
     validations:
       required: true
   - type: textarea
     id: result
     attributes:
-      label: Observable result / 可验证的结果
+      label: Observable result
       description: Describe the smallest useful outcome and how someone could verify it. Include tool-ownership, permission, and vendor-policy constraints where relevant.
     validations:
       required: true
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives and contribution / 现有替代与参与方式
+      label: Alternatives and contribution
       description: Optional existing tools, workarounds, public references, or help you would like to offer. Keep credentials and private conversations out of examples.

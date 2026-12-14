@@ -1,9 +1,9 @@
-"""未修改原生 Claude CLI 的最小 stdio MCP 中继。
+"""Minimal stdio MCP relay for the unmodified native Claude CLI.
 
-入口：python -I claude_tool_relay.py <private_unix_socket_path>
+Entry point: python -I claude_tool_relay.py <private_unix_socket_path>
 
-仅使用标准库。本地处理 initialize/ping，tools/list 与 tools/call 每次
-通过新的 AF_UNIX 连接原样交给父进程；各发送和接收一行 JSON。
+Uses only the standard library. Handles initialize/ping locally; forwards each tools/list and tools/call
+unchanged to the parent over a new AF_UNIX connection, sending and receiving one JSON line.
 """
 
 import json
@@ -68,27 +68,27 @@ def _forward(sock_path, message):
 
 
 def handle(sock_path, raw):
-    """处理一行输入；返回响应对象，通知返回 None。"""
+    """Handle one input line; return a response object, or None for notifications."""
     try:
         message = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        return _error(None, -32700, "JSON 解析失败")
+        return _error(None, -32700, "JSON parsing failed")
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-        return _error(None, -32600, "非法请求")
+        return _error(None, -32600, "Invalid request")
     method = message.get("method")
     if "id" not in message:
-        # 通知和本中继未发送过的请求响应均不产生输出。
+        # Notifications and responses to requests not sent by this relay produce no output.
         if isinstance(method, str) or "result" in message or "error" in message:
             return None
-        return _error(None, -32600, "非法请求")
+        return _error(None, -32600, "Invalid request")
     req_id = message["id"]
     if not _valid_id(req_id):
-        return _error(None, -32600, "非法请求")
+        return _error(None, -32600, "Invalid request")
     if not isinstance(method, str):
-        return _error(req_id, -32600, "非法请求")
+        return _error(req_id, -32600, "Invalid request")
     params = message.get("params")
     if params is not None and not isinstance(params, (dict, list)):
-        return _error(req_id, -32600, "非法请求")
+        return _error(req_id, -32600, "Invalid request")
 
     if method == "initialize":
         requested = params.get("protocolVersion") if isinstance(params, dict) else None
@@ -108,8 +108,8 @@ def handle(sock_path, raw):
         try:
             return _forward(sock_path, message)
         except RelayError:
-            return _error(req_id, -32603, "工具中继内部错误")
-    return _error(req_id, -32601, "未知方法")
+            return _error(req_id, -32603, "Internal tool relay error")
+    return _error(req_id, -32601, "Unknown method")
 
 
 def main(argv):
@@ -129,7 +129,7 @@ def main(argv):
                     rest = stdin.readline(MAX_LINE)
                     if not rest or rest.endswith(b"\n"):
                         break
-                response = _error(None, -32600, "请求过大")
+                response = _error(None, -32600, "Request too large")
             elif not line.strip():
                 continue
             else:

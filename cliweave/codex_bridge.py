@@ -1,4 +1,4 @@
-"""Codex app-server 动态工具模型桥；认证和供应商请求由 Codex 持有。"""
+"""Codex app-server model bridge with dynamic tools; Codex owns authentication and provider requests."""
 from __future__ import annotations
 
 import asyncio
@@ -26,7 +26,7 @@ class CodexBridgeSession(RPCBridgeSession):
             account = self.execution_account
             if account:
                 session = replace(session, environment={**session.environment, **account.environment})
-            # 关闭原生业务执行能力；read-only 沙箱和 never 审批只收紧、不放宽权限。
+            # Disable native business execution; read-only sandbox and never approval settings restrict rather than expand permissions.
             restrictions = {
                 "features.shell_tool": False, "features.unified_exec": False,
                 "features.apply_patch_freeform": False, "features.multi_agent": False,
@@ -43,16 +43,16 @@ class CodexBridgeSession(RPCBridgeSession):
             auth = await self.request("account/read", {"refreshToken": False})
             if (not isinstance(auth.get("account"), dict) or auth["account"].get("type") != "chatgpt"
                     or auth.get("requiresOpenaiAuth") is not True):
-                return _error("official_login_required", "Codex 未确认 ChatGPT 原生认证；未启动推理")
-            # 配置目录中的 MCP 也不能隐式执行业务工具。逐个关闭已配置服务，托管拒绝保留。
+                return _error("official_login_required", "Codex did not confirm native ChatGPT authentication; inference not started")
+            # Configured MCP services must not execute business tools implicitly. Disable each configured service while preserving managed denials.
             config = await self.request("config/read", {"includeLayers": False})
             servers = config.get("config", {}).get("mcp_servers", {})
             overrides = {f"mcp_servers.{name}.enabled": False for name in servers}
             tools = [{"type": "function", "name": name, "description": f'{tool["name"]}: ' + tool.get("description", ""),
                       "inputSchema": tool["input_schema"]} for name, tool in self._names.items()]
-            instructions = ("你是调用方的模型后端。输入 JSON 是完整有序历史，继续最后未回答请求。"
-                            "只使用声明的动态工具，真实操作由调用方审批执行；禁止原生 shell、文件、网络、代理和其他工具。"
-                            "工具映射：" + json.dumps({k: v["name"] for k, v in self._names.items()}, ensure_ascii=False))
+            instructions = ("You are the model backend for the caller. Input JSON contains the complete ordered history; continue the last unanswered request."
+                            "Use only declared dynamic tools; the caller approves and executes actual operations. Native shell, file, network, agent, and other tools are forbidden."
+                            "Tool mappings:" + json.dumps({k: v["name"] for k, v in self._names.items()}, ensure_ascii=False))
             thread = await self.request("thread/start", {"model": self.target.model, "cwd": self._tmp.name,
                 "ephemeral": True, "sandbox": "read-only", "approvalPolicy": "never", "config": overrides,
                 "baseInstructions": instructions, "dynamicTools": tools})
@@ -65,7 +65,7 @@ class CodexBridgeSession(RPCBridgeSession):
             await self.request("turn/start", turn)
             return await self.prefetch()
         except (ValueError, TypeError, KeyError, OSError, TimeoutError):
-            return _error("native_start_failed", "Codex 模型桥无法启动；检查原生版本、登录及策略")
+            return _error("native_start_failed", "Cannot start the Codex model bridge; check native version, sign-in, and policy")
 
     async def native_event(self, row):
         method, params = row["method"], row.get("params", {})
@@ -74,7 +74,7 @@ class CodexBridgeSession(RPCBridgeSession):
                 self._spawn(self._tool(row["id"], params))
             else:
                 await self.write_rpc({"id": row["id"], "error": {"code": -32601, "message": "Native business tools are disabled"}})
-                self.fail("permission_denied", "Codex 请求原生操作或权限；已拒绝，不会重放")
+                self.fail("permission_denied", "Codex requested native operations or permissions; denied without replay")
         elif method == "item/agentMessage/delta":
             text = params.get("delta")
             if isinstance(text, str) and text:
@@ -92,14 +92,14 @@ class CodexBridgeSession(RPCBridgeSession):
             self.served_model = params.get("toModel")
         elif method == "item/started":
             if params.get("item", {}).get("type") not in {"userMessage", "agentMessage", "reasoning", "dynamicToolCall", "contextCompaction", "plan"}:
-                self.fail("native_tool_forbidden", "Codex 启动了未授权原生业务工具；已中止")
+                self.fail("native_tool_forbidden", "Codex started an unauthorized native business tool; aborted")
         elif method == "error":
             if params.get("willRetry") is not True:
-                self.fail("native_failed", "Codex 返回原生模型错误")
+                self.fail("native_failed", "Codex returned a native model error")
         elif method == "turn/completed":
             turn = params.get("turn", {})
             if turn.get("status") != "completed" or turn.get("error") or self._waiters:
-                self.fail("native_failed", "Codex 回合没有满足成功契约")
+                self.fail("native_failed", "Codex turn did not satisfy the success contract")
             elif not self._failed:
                 self._native_done = True
                 self._queue.put_nowait({"type": "done", "status": "success", "usage": self.usage, "stop_reason": "end_turn"})
@@ -111,7 +111,7 @@ class CodexBridgeSession(RPCBridgeSession):
             tool = self._names.get(params.get("tool"))
             args = params.get("arguments")
             if self._failed or tool is None or not isinstance(args, dict):
-                raise ValueError("未知动态工具")
+                raise ValueError("Unknown dynamic tool")
             validate(args, tool["input_schema"], registry=Registry())
             future = asyncio.get_running_loop().create_future()
             self._waiters[call_id] = future
@@ -121,10 +121,10 @@ class CodexBridgeSession(RPCBridgeSession):
             content = []
             for block in result["content"]:
                 if block.get("type") != "text":
-                    raise ValueError("Codex 工具结果暂只支持文本")
+                    raise ValueError("Codex tool results currently support text only")
                 content.append({"type": "inputText", "text": block["text"]})
             await self.write_rpc({"id": request_id, "result": {"contentItems": content, "success": not result.get("isError", False)}})
         except (ValueError, KeyError, TypeError, OSError, ValidationError, SchemaError, Unresolvable):
-            self.fail("native_tool_failed", "Codex 工具中继失败；不会重放")
+            self.fail("native_tool_failed", "Codex tool relay failed; no replay")
         finally:
             self._waiters.pop(call_id, None)

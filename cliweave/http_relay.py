@@ -1,4 +1,4 @@
-"""私有 loopback Streamable HTTP MCP 中继；无业务工具实现和凭据。"""
+"""Private loopback Streamable HTTP MCP relay without business tool implementations or credentials."""
 from __future__ import annotations
 
 import asyncio
@@ -42,7 +42,7 @@ class HTTPRelay:
             try:
                 done, _ = await asyncio.wait((result, closed), return_when=asyncio.FIRST_COMPLETED)
                 if closed in done:
-                    raise ConnectionError("MCP 调用方已断开")
+                    raise ConnectionError("MCP caller disconnected")
                 return json.loads(await result)
             finally:
                 result.cancel()

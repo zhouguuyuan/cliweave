@@ -1,4 +1,4 @@
-"""请求控制项必须映射到真实能力，不能悄悄退回默认采样或思考级别。"""
+"""Request controls must map to actual capabilities, never silently revert to default sampling or reasoning levels."""
 import asyncio
 from types import SimpleNamespace
 
@@ -54,7 +54,7 @@ def test_invalid_or_conflicting_effort_is_not_ignored(extra):
 
 
 def forbidden(*args, **kwargs):
-    raise AssertionError("不支持的控制项不得启动原生客户端或认证检查")
+    raise AssertionError("Unsupported controls must not start native clients or authentication checks")
 
 
 @pytest.mark.parametrize("backend", [ClaudeBridgeSession, CodexBridgeSession, AgyBridgeSession])
@@ -124,7 +124,7 @@ def test_running_tool_result_does_not_complete_or_consume_pending(monkeypatch, h
                 {"role": "assistant", "content": first.json()["content"]},
                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": next(iter(pending)), "status": "running"}]}]}
             if historical:
-                follow["messages"] += [{"role": "assistant", "content": "旧回合文本"}, {"role": "user", "content": "新问题"}]
+                follow["messages"] += [{"role": "assistant", "content": "Previous turn text"}, {"role": "user", "content": "New question"}]
             response = await c.post("/v1/messages", json=follow)
             assert response.status_code == 400, response.text
             assert session.pending == pending and not session.sent and not session.closed

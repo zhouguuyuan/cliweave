@@ -1,4 +1,4 @@
-"""有界、短期的 Responses 可见历史；不是供应商隐藏状态或跨进程恢复。"""
+"""Bounded short-lived visible Responses history, separate from provider hidden state or cross-process recovery."""
 from __future__ import annotations
 
 import json
@@ -37,13 +37,13 @@ class ResponseHistory:
             return body
         row = self.entries.get(previous)
         if row is None or row["owner"] != owner:
-            raise HistoryError("previous_response_id 已过期、未保存或不属于当前会话；不会伪造恢复")
+            raise HistoryError("previous_response_id expired, was not stored, or belongs to another session; recovery will not be fabricated")
         if body.get("model", row["model"]) != row["model"]:
-            raise HistoryError("previous_response_id 不能跨模型别名迁移")
+            raise HistoryError("previous_response_id cannot migrate across model aliases")
         inputs = self.items(body.get("input", []))
         if not isinstance(inputs, list):
-            raise HistoryError("input 须为文本或有序条目")
-        # 不继承工具策略或 instructions；调用方应像标准 Responses 一样显式给出本轮配置。
+            raise HistoryError("input must be text or ordered items")
+        # Do not inherit tool policy or instructions; callers must supply this turn configuration explicitly, as in standard Responses.
         return {**body, "model": row["model"], "input": deepcopy(row["history"]) + inputs, "previous_response_id": None}
 
     def save(self, body, response, owner):
