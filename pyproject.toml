@@ -1,7 +1,7 @@
 [project]
 name = "cliweave"
 version = "0.3.3"
-description = "Native CLI model sessions with caller-owned tools, not credential reverse proxying"
+description = "Connect coding frontends to native CLI model sessions with caller-owned tools and approvals"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
