@@ -267,26 +267,50 @@ def finish_chat(payload):
                       "total_tokens": usage["total_tokens"], **details}}
 
 
-async def message_events(response):
-    buffer = ""
-    decoder = codecs.getincrementaldecoder("utf-8")()
-    async for chunk in response.body_iterator:
-        buffer += decoder.decode(chunk) if isinstance(chunk, bytes) else chunk
-        buffer = buffer.replace("\r\n", "\n")
-        while "\n\n" in buffer:
-            frame, buffer = buffer.split("\n\n", 1)
-            if len(frame.encode()) > LIMIT:
-                raise ProtocolError("上游 SSE 帧超过大小限制")
+class _PythonEventFrames:
+    def __init__(self, limit):
+        self.limit = limit
+        self.buffer = ""
+
+    def feed(self, text):
+        self.buffer = (self.buffer + text).replace("\r\n", "\n")
+        while "\n\n" in self.buffer:
+            frame, self.buffer = self.buffer.split("\n\n", 1)
+            if len(frame.encode()) > self.limit:
+                yield None
+                return
             data = "\n".join(line[5:].lstrip(" ") for line in frame.splitlines() if line.startswith("data:"))
             if data:
-                event = json.loads(data)
-                if not isinstance(event, dict) or not isinstance(event.get("type"), str):
-                    raise ProtocolError("上游 SSE 事件结构无效")
-                yield event
-        if len(buffer.encode()) > LIMIT:
-            raise ProtocolError("上游 SSE 帧超过大小限制")
+                yield data
+        if len(self.buffer.encode()) > self.limit:
+            yield None
+
+    def incomplete(self):
+        return bool(self.buffer.strip())
+
+
+try:
+    from cliweave_stream_kernel import EventFrames as _EventFrames
+except ModuleNotFoundError as exc:
+    if exc.name != "cliweave_stream_kernel":
+        raise
+    _EventFrames = _PythonEventFrames
+
+
+async def message_events(response):
+    frames = _EventFrames(LIMIT)
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    async for chunk in response.body_iterator:
+        text = decoder.decode(chunk) if isinstance(chunk, bytes) else chunk
+        for data in frames.feed(text):
+            if data is None:
+                raise ProtocolError("上游 SSE 帧超过大小限制")
+            event = json.loads(data)
+            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                raise ProtocolError("上游 SSE 事件结构无效")
+            yield event
     decoder.decode(b"", final=True)
-    if buffer.strip():
+    if frames.incomplete():
         raise ProtocolError("上游 SSE 在完整帧结束前断开")
 
 
