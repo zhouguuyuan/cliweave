@@ -100,6 +100,36 @@ def tool_body():
     return request
 
 
+def test_schema_memo_is_per_app_and_never_caches_errors(monkeypatch):
+    original = server.Draft202012Validator.check_schema
+    calls = []
+
+    def check(schema):
+        calls.append(schema)
+        original(schema)
+
+    monkeypatch.setattr(server.Draft202012Validator, "check_schema", staticmethod(check))
+
+    async def run():
+        async with client(server.create_app()) as c:
+            request = tool_body()
+            for _ in range(2):
+                assert (await c.post("/v1/messages", json=request)).status_code == 200
+            assert len(calls) == 1
+            request["tools"][0]["input_schema"]["type"] = 42
+            for _ in range(2):
+                assert (await c.post("/v1/messages", json=request)).status_code == 400
+            assert len(calls) == 3
+            changed = {**tool_body(), "tool_choice": {"type": "tool", "name": "missing"}}
+            assert (await c.post("/v1/messages", json=changed)).status_code == 400
+            assert len(FakeSession.instances) == 2
+        async with client(server.create_app()) as c:
+            assert (await c.post("/v1/messages", json=tool_body())).status_code == 200
+        assert len(calls) == 4
+
+    asyncio.run(run())
+
+
 def continued(request, payload):
     return {**request, "messages": request["messages"] + [
         {"role": "assistant", "content": payload["content"]},

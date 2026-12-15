@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import secrets
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -49,7 +51,22 @@ def _process_controls(body):
     return text, inline, body["max_tokens"], body.get("output_config", {}).get("effort")
 
 
-def _validate(body):
+def _check_schema(schema, validated):
+    if validated is None:
+        Draft202012Validator.check_schema(schema)
+        return
+    # 只记住本应用中通过元模式校验的内容摘要，不保留调用方定义或任何执行授权。
+    key = hashlib.blake2b(json.dumps(schema, separators=(",", ":")).encode(), digest_size=32).digest()
+    if key in validated:
+        validated.move_to_end(key)
+        return
+    Draft202012Validator.check_schema(schema)
+    validated[key] = None
+    if len(validated) > 512:
+        validated.popitem(last=False)
+
+
+def _validate(body, validated=None):
     if not isinstance(body, dict) or not isinstance(body.get("model"), str) or not body["model"]:
         raise ValueError("需要非空模型路由名称")
     if error := request_option_error(body):
@@ -85,7 +102,7 @@ def _validate(body):
             raise RequestError(400, "unsupported_server_tool", "独立服务只支持客户端工具；服务端工具须由宿主适配")
         if not isinstance(tool.get("input_schema"), dict):
             raise TypeError("客户端工具需要 input_schema")
-        Draft202012Validator.check_schema(tool["input_schema"])
+        _check_schema(tool["input_schema"], validated)
         names.add(tool["name"])
     config = body.get("output_config", {})
     if not isinstance(config, dict) or config.get("effort") is not None and not isinstance(config["effort"], str):
@@ -132,6 +149,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
     if store is not None and (not api_key or not management_key or api_key == management_key):
         raise ValueError("多账号服务需要不同的推理密钥和管理密钥")
     sessions = {}
+    validated = OrderedDict()
 
     async def remove(key, session):
         if sessions.get(key, (None,))[0] is session:
@@ -191,7 +209,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                         raise RequestError(413, "request_too_large", "请求超过8MiB；未启动模型")
                     raw.extend(chunk)
                 body = json.loads(raw)
-            tools, choice, results = _validate(body)
+            tools, choice, results = _validate(body, validated)
         except RequestError:
             raise
         except (ValueError, TypeError, KeyError, SchemaError) as exc:
