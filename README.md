@@ -1,4 +1,4 @@
-# CliWeave
+# ![CliWeave](docs/images/wordmark.svg)
 
 **Keep your coding frontend. Connect it to native model sessions.**
 
@@ -18,6 +18,28 @@ CliWeave connects compatible coding frontends and applications to locally instal
 - **Stream across protocol boundaries.** Incremental events become JSON or SSE responses, with tool IDs, ordered history, reported usage, and failures preserved.
 - **Manage connections locally.** A Web console brings account directories, routes, available quota observations, and aggregate usage together.
 - **Embed only what you need.** Use the standalone server, the [backend API](docs/plugins.md), or the optional Orchestra integration.
+
+## Console preview
+
+The overview ranks model aliases by turn count and shows how often clients reported token usage. Open **Usage** to filter by account, alias or outcome and regroup the chart.
+
+![Turn counts by model alias and a ring chart of usage reporting coverage](docs/images/console.png)
+
+*Preview with synthetic data. [View the dark theme](docs/images/console-alternate.png) · [Mobile layout](docs/images/console-mobile.png)*
+
+<details>
+<summary>Terminal lettering</summary>
+
+Run `cliweave --help` in a wide UTF-8 terminal to see the wordmark. Redirected help stays plain.
+
+```text
+▄▀▀▀▀ █     ▀▀█▀▀ █   █ █▀▀▀▀ ▄▀▀▀▄ █   █ █▀▀▀▀
+█     █       █   █ ▄ █ █▄▄▄  █▄▄▄█ █   █ █▄▄▄
+█     █       █   █ █ █ █     █   █ ▀▄ ▄▀ █
+ ▀▀▀▀ ▀▀▀▀▀ ▀▀▀▀▀  ▀ ▀  ▀▀▀▀▀ ▀   ▀   ▀   ▀▀▀▀▀
+```
+
+</details>
 
 ## Quick start
 

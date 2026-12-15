@@ -10,7 +10,34 @@ from . import __version__
 from .native import CHANNELS, prepare_session, replace_with_native, session_status
 
 
+_WORDMARK = """▄▀▀▀▀ █     ▀▀█▀▀ █   █ █▀▀▀▀ ▄▀▀▀▄ █   █ █▀▀▀▀
+█     █       █   █ ▄ █ █▄▄▄  █▄▄▄█ █   █ █▄▄▄
+█     █       █   █ █ █ █     █   █ ▀▄ ▄▀ █
+ ▀▀▀▀ ▀▀▀▀▀ ▀▀▀▀▀  ▀ ▀  ▀▀▀▀▀ ▀   ▀   ▀   ▀▀▀▀▀"""
+
+
+def _show_wordmark():
+    """Decorate interactive help only. Pipes and narrow terminals keep plain help."""
+    import os
+    import shutil
+
+    if not sys.stdout.isatty() or shutil.get_terminal_size().columns < 48:
+        return
+    try:
+        _WORDMARK.encode(sys.stdout.encoding or "ascii")
+    except UnicodeEncodeError:
+        return
+    term = os.environ.get("TERM", "")
+    if "NO_COLOR" not in os.environ and "256color" in term:
+        print("\033[38;5;75m" + _WORDMARK + "\033[0m\n")
+    else:
+        print(_WORDMARK + "\n")
+
+
 def main(argv=None):
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments in (["--help"], ["-h"]):
+        _show_wordmark()
     parser = argparse.ArgumentParser(prog="cliweave", description="Official CLIs own authentication; callers own tools and approvals")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -32,7 +59,7 @@ def main(argv=None):
     serve.add_argument("--home", help="Directory for account registrations, routes, and private gateway keys")
     from .account_cli import add_commands
     add_commands(commands)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
     try:
         if args.command in {"account", "route", "front"}:
             from .account_cli import run

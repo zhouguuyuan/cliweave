@@ -13,15 +13,15 @@
   <div class="app-shell">
     <aside class="sidebar" aria-label="Main navigation">
       <a class="wordmark" href="#overview" aria-label="CliWeave overview">
-        <span class="wordmark-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span>CliWeave</span>
+        <span class="wordmark-mark"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="3.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7H9C16 7 16 25 23 25H29M3 25H9C16 25 16 7 23 7H29M3 16H9M23 16H29"/></svg></span>
+        <span><svg class="type-art" viewBox="0 0 89.3 13.2" aria-hidden="true"><g transform="translate(1.6 1.6)" fill="none" stroke="currentColor" stroke-width="1.98" stroke-linejoin="round" stroke-linecap="square"><path transform="translate(0 0)" d="M8 2.8Q7.4 0 4 0Q0 0 0 4V6Q0 10 4 10Q7.4 10 8 7.2"/><path transform="translate(11.8 0)" d="M0 0V10H6.5"/><path transform="translate(22.1 0)" d="M0 0V10"/><path transform="translate(25.9 0)" d="M0 0 2.5 10H3.5L6.5 2 9.5 10H10.5L13 0"/><path transform="translate(42.7 0)" d="M7 0H0V10H7M0 5H5.5"/><path transform="translate(53.5 0)" d="M0 10 4 0H5L9 10M2 6.5H7"/><path transform="translate(66.3 0)" d="M0 0 4 10H5L9 0"/><path transform="translate(79.1 0)" d="M7 0H0V10H7M0 5H5.5"/></g></svg></span>
       </a>
       <nav class="side-nav" aria-label="Management areas">
-        <button id="tab-overview" class="nav-item is-active" type="button" role="tab" aria-selected="true" aria-controls="overview" data-tab="overview"><span class="nav-icon" aria-hidden="true">⌂</span><span>Overview</span></button>
-        <button id="tab-accounts" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="accounts" data-tab="accounts"><span class="nav-icon" aria-hidden="true">◎</span><span>Accounts</span></button>
-        <button id="tab-routes" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="routes" data-tab="routes"><span class="nav-icon" aria-hidden="true">↗</span><span>Model routes</span></button>
-        <button id="tab-usage" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="usage" data-tab="usage"><span class="nav-icon" aria-hidden="true">▤</span><span>Usage</span></button>
-        <button id="tab-integrate" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="integrate" data-tab="integrate"><span class="nav-icon" aria-hidden="true">⌘</span><span>Integration & plugins</span></button>
+        <button id="tab-overview" aria-label="Overview" title="Overview" class="nav-item is-active" type="button" role="tab" aria-selected="true" aria-controls="overview" data-tab="overview"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg></span><span>Overview</span></button>
+        <button id="tab-accounts" aria-label="Accounts" title="Accounts" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="accounts" data-tab="accounts"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3a4 4 0 1 0 .01 0M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2"/></svg></span><span>Accounts</span></button>
+        <button id="tab-routes" aria-label="Model routes" title="Model routes" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="routes" data-tab="routes"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 4v11q0 4 4 4h12m-4-4 4 4-4 4M4 10q0-4 5-4h11m-4-4 4 4-4 4"/></svg></span><span>Model routes</span></button>
+        <button id="tab-usage" aria-label="Usage" title="Usage" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="usage" data-tab="usage"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 20V9m8 11V3m8 17v-7"/></svg></span><span>Usage</span></button>
+        <button id="tab-integrate" aria-label="Integration & plugins" title="Integration & plugins" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="integrate" data-tab="integrate"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 8 3 12l5 4m8-8 5 4-5 4m-3-11-2 14"/></svg></span><span>Integration & plugins</span></button>
       </nav>
       <div class="sidebar-footer">
         <p>Local control plane</p>
@@ -32,10 +32,10 @@
 
     <div class="main-shell">
       <header class="topbar">
-        <div class="mobile-brand"><span class="wordmark-mark" aria-hidden="true"><i></i><i></i><i></i></span><strong>CliWeave</strong></div>
         <div class="topbar-context"><span class="eyebrow">Local console</span><span id="instance-origin">Current origin</span></div>
         <div class="topbar-actions">
           <span class="connection-state" id="connection-state"><span class="connection-dot" aria-hidden="true"></span><span id="connection-label">Disconnected</span></span>
+            <button class="button button-quiet" type="button" id="disconnect">Disconnect</button>
           <button class="icon-button" type="button" id="theme-toggle" aria-label="Toggle theme" title="Toggle theme">☼</button>
         </div>
       </header>
@@ -44,15 +44,59 @@
         <div class="status-region" id="status" role="status" aria-live="polite"></div>
         <section class="access-strip" aria-labelledby="access-title">
           <div class="access-copy">
-                        <h1 id="access-title">Manage local accounts and routes</h1>
-            <p>CliWeave registers native client directories without moving provider credentials.</p>
+            <h1 id="access-title">Connect to CliWeave</h1>
+            <p>Enter the key from the management file listed at startup. It stays in this tab.</p>
           </div>
+          <svg class="weave" viewBox="0 0 550 280" aria-hidden="true"><g transform="translate(-650 0)"><path d="M640 40H759C926 40 912 190 1072 190H1210" stroke="#80acff" stroke-width="1.6" opacity="0.38" fill="none"/>
+<path d="M640 43H759C926 43 912 193 1072 193H1210" stroke="#80acff" stroke-width="1.6" opacity="0.43" fill="none"/>
+<path d="M640 46H759C926 46 912 196 1072 196H1210" stroke="#80acff" stroke-width="1.6" opacity="0.47" fill="none"/>
+<path d="M640 49H759C926 49 912 199 1072 199H1210" stroke="#80acff" stroke-width="1.6" opacity="0.52" fill="none"/>
+<path d="M640 52H759C926 52 912 202 1072 202H1210" stroke="#80acff" stroke-width="1.6" opacity="0.56" fill="none"/>
+<path d="M640 55H759C926 55 912 205 1072 205H1210" stroke="#80acff" stroke-width="1.6" opacity="0.61" fill="none"/>
+<path d="M640 58H759C926 58 912 208 1072 208H1210" stroke="#80acff" stroke-width="1.6" opacity="0.65" fill="none"/>
+<path d="M640 61H759C926 61 912 211 1072 211H1210" stroke="#80acff" stroke-width="1.6" opacity="0.7" fill="none"/>
+<path d="M640 64H759C926 64 912 214 1072 214H1210" stroke="#80acff" stroke-width="1.6" opacity="0.74" fill="none"/>
+<path d="M640 67H759C926 67 912 217 1072 217H1210" stroke="#80acff" stroke-width="1.6" opacity="0.79" fill="none"/>
+<path d="M640 70H759C926 70 912 220 1072 220H1210" stroke="#80acff" stroke-width="1.6" opacity="0.83" fill="none"/>
+<path d="M640 73H759C926 73 912 223 1072 223H1210" stroke="#80acff" stroke-width="1.6" opacity="0.88" fill="none"/>
+<path d="M640 76H759C926 76 912 226 1072 226H1210" stroke="#80acff" stroke-width="1.6" opacity="0.93" fill="none"/>
+<circle cx="710" cy="58" r="7" fill="#80acff" stroke="#0c1433" stroke-width="2"/>
+<circle cx="1120" cy="208" r="7" fill="#80acff" stroke="#0c1433" stroke-width="2"/>
+<path d="M640 120H759C926 120 912 50 1072 50H1210" stroke="#60ebdb" stroke-width="1.6" opacity="0.38" fill="none"/>
+<path d="M640 123H759C926 123 912 53 1072 53H1210" stroke="#60ebdb" stroke-width="1.6" opacity="0.43" fill="none"/>
+<path d="M640 126H759C926 126 912 56 1072 56H1210" stroke="#60ebdb" stroke-width="1.6" opacity="0.47" fill="none"/>
+<path d="M640 129H759C926 129 912 59 1072 59H1210" stroke="#60ebdb" stroke-width="1.6" opacity="0.52" fill="none"/>
+<path d="M640 132H759C926 132 912 62 1072 62H1210" stroke="#60ebdb" stroke-width="1.6" opacity="0.56" fill="none"/>
+<path d="M640 135H759C926 135 912 65 1072 65H1210" stroke="#60ebdb" stroke-width="1.6" opacity="0.61" fill="none"/>
+<path d="M640 138H759C926 138 912 68 1072 68H1210" stroke="#60ebdb" stroke-width="1.6" opacity="0.65" fill="none"/>
+<path d="M640 141H759C926 141 912 71 1072 71H1210" stroke="#60ebdb" stroke-width="1.6" opacity="0.7" fill="none"/>
+<path d="M640 144H759C926 144 912 74 1072 74H1210" stroke="#60ebdb" stroke-width="1.6" opacity="0.74" fill="none"/>
+<path d="M640 147H759C926 147 912 77 1072 77H1210" stroke="#60ebdb" stroke-width="1.6" opacity="0.79" fill="none"/>
+<path d="M640 150H759C926 150 912 80 1072 80H1210" stroke="#60ebdb" stroke-width="1.6" opacity="0.83" fill="none"/>
+<path d="M640 153H759C926 153 912 83 1072 83H1210" stroke="#60ebdb" stroke-width="1.6" opacity="0.88" fill="none"/>
+<path d="M640 156H759C926 156 912 86 1072 86H1210" stroke="#60ebdb" stroke-width="1.6" opacity="0.93" fill="none"/>
+<circle cx="710" cy="138" r="7" fill="#60ebdb" stroke="#0c1433" stroke-width="2"/>
+<circle cx="1120" cy="68" r="7" fill="#60ebdb" stroke="#0c1433" stroke-width="2"/>
+<path d="M640 200H759C926 200 912 125 1072 125H1210" stroke="#ad92fc" stroke-width="1.6" opacity="0.38" fill="none"/>
+<path d="M640 203H759C926 203 912 128 1072 128H1210" stroke="#ad92fc" stroke-width="1.6" opacity="0.43" fill="none"/>
+<path d="M640 206H759C926 206 912 131 1072 131H1210" stroke="#ad92fc" stroke-width="1.6" opacity="0.47" fill="none"/>
+<path d="M640 209H759C926 209 912 134 1072 134H1210" stroke="#ad92fc" stroke-width="1.6" opacity="0.52" fill="none"/>
+<path d="M640 212H759C926 212 912 137 1072 137H1210" stroke="#ad92fc" stroke-width="1.6" opacity="0.56" fill="none"/>
+<path d="M640 215H759C926 215 912 140 1072 140H1210" stroke="#ad92fc" stroke-width="1.6" opacity="0.61" fill="none"/>
+<path d="M640 218H759C926 218 912 143 1072 143H1210" stroke="#ad92fc" stroke-width="1.6" opacity="0.65" fill="none"/>
+<path d="M640 221H759C926 221 912 146 1072 146H1210" stroke="#ad92fc" stroke-width="1.6" opacity="0.7" fill="none"/>
+<path d="M640 224H759C926 224 912 149 1072 149H1210" stroke="#ad92fc" stroke-width="1.6" opacity="0.74" fill="none"/>
+<path d="M640 227H759C926 227 912 152 1072 152H1210" stroke="#ad92fc" stroke-width="1.6" opacity="0.79" fill="none"/>
+<path d="M640 230H759C926 230 912 155 1072 155H1210" stroke="#ad92fc" stroke-width="1.6" opacity="0.83" fill="none"/>
+<path d="M640 233H759C926 233 912 158 1072 158H1210" stroke="#ad92fc" stroke-width="1.6" opacity="0.88" fill="none"/>
+<path d="M640 236H759C926 236 912 161 1072 161H1210" stroke="#ad92fc" stroke-width="1.6" opacity="0.93" fill="none"/>
+<circle cx="710" cy="218" r="7" fill="#ad92fc" stroke="#0c1433" stroke-width="2"/>
+<circle cx="1120" cy="143" r="7" fill="#ad92fc" stroke="#0c1433" stroke-width="2"/></g></svg>
           <form class="access-form" id="access-form" method="post" action="/">
             <label for="management-key">Management key
-              <input id="management-key" type="password" autocomplete="off" placeholder="Kept only in this page's memory" required>
+              <input id="management-key" type="password" autocomplete="off" placeholder="Paste management key" required>
             </label>
             <button class="button button-primary" type="submit">Connect</button>
-            <button class="button button-quiet" type="button" id="disconnect">Disconnect</button>
           </form>
         </section>
 
@@ -68,8 +112,21 @@
         </div>
 
         <section class="tab-panel" id="overview" role="tabpanel" aria-labelledby="tab-overview">
-          <div class="overview-grid" id="overview-grid">
-            <div class="empty-state empty-state-card"><span class="empty-mark" aria-hidden="true">—</span><strong>Connect to view the instance overview</strong><p>Only data actually returned by the server is shown here.</p></div>
+          <ol class="connect-guide">
+            <li><strong>Find your key</strong>Open the management.key file listed by cliweave serve.</li>
+            <li><strong>Register an account</strong>Point CliWeave to an existing CLI profile or create an isolated one.</li>
+            <li><strong>Choose a route</strong>Map a frontend alias to a native account and model.</li>
+          </ol>
+          <div class="overview-grid" id="overview-grid"></div>
+          <div class="content-grid traffic">
+            <article class="surface-panel">
+              <div class="panel-heading"><h3>Turns by model alias</h3><button class="text-button" type="button" data-tab-jump="usage">View usage →</button></div>
+              <div id="turns-chart"></div>
+            </article>
+            <article class="surface-panel">
+              <div class="panel-heading"><h3>Usage reporting</h3><span class="summary-meta">All recorded turns</span></div>
+              <div id="coverage"></div>
+            </article>
           </div>
           <div class="content-grid overview-lower">
             <article class="surface-panel" aria-labelledby="overview-accounts-title">
@@ -119,6 +176,12 @@
         <section class="tab-panel" id="usage" role="tabpanel" aria-labelledby="tab-usage" hidden>
           <div class="section-intro"><div><p>View server-side aggregates by account, alias, outcome, and reported tokens. Unknown usage is never treated as zero.</p></div></div>
           <div class="filter-bar usage-filter-bar" aria-label="Usage filters"><label class="search-field" for="usage-search"><span class="sr-only">Search usage</span><span aria-hidden="true">⌕</span><input id="usage-search" type="search" placeholder="Search accounts or aliases"></label><label><span class="sr-only">Outcome</span><select id="usage-outcome-filter"><option value="all">All outcomes</option></select></label></div>
+          <article class="surface-panel usage-chart">
+            <div class="panel-heading"><h3>Recorded turns</h3>
+              <select id="group-usage" aria-label="Group recorded turns by"><option value="alias">By model alias</option><option value="account_id">By account</option></select>
+            </div>
+            <div id="filtered-chart"></div>
+          </article>
           <div id="usage-list" class="table-panel"><div class="empty-state"><span class="empty-mark" aria-hidden="true">▤</span><strong>Connect to view usage</strong><p>Turns without reported tokens remain in the unknown-usage count.</p></div></div>
         </section>
 

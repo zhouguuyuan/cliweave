@@ -62,6 +62,9 @@ function statusMessage(message, isError = false) {
 
 function setConnection(connected) {
   state.connected = connected;
+  document.body.classList.toggle('connected', connected);
+  $('#disconnect').hidden = !connected;
+  $('#global-refresh').disabled = !connected;
   ['#connection-label', '#sidebar-connection-label'].forEach(selector => setText(selector, connected ? 'Connected' : 'Disconnected'));
   ['#connection-state', '#sidebar-connection-dot'].forEach(selector => {
     const element = $(selector);
@@ -387,11 +390,81 @@ function filteredUsage() {
   });
 }
 
+// Row counts are aggregated on the server, so one row can represent many turns.
+function drawTurns(host, rows, by) {
+  host.replaceChildren();
+  const groups = new Map();
+  for (const row of rows) {
+    if (!isNumber(row.count) || row.count <= 0) continue;
+    const label = displayValue(row[by]);
+    groups.set(label, (groups.get(label) || 0) + row.count);
+  }
+  const sorted = [...groups].sort((a, b) => b[1] - a[1]);
+  if (!sorted.length) {
+    appendText(host, 'p', 'No recorded turns to compare.', 'empty-state');
+    return;
+  }
+  for (const [label, count] of sorted.slice(0, 5)) {
+    const line = makeElement('div', undefined, 'turn-row');
+    appendText(line, 'span', label).title = label;
+    const bar = makeElement('progress');
+    bar.max = sorted[0][1];
+    bar.value = count;
+    bar.setAttribute('aria-hidden', 'true');
+    line.append(bar);
+    appendText(line, 'strong', numberValue(count));
+    host.append(line);
+  }
+  if (sorted.length > 5) appendText(host, 'small', 'Top 5 of ' + numberValue(sorted.length), 'summary-meta');
+}
+
+function reportedTokens(count, known) {
+  return !known && count === 0 ? 'Unknown' : numberValue(count);
+}
+
+function drawCoverage() {
+  const host = $('#coverage');
+  host.replaceChildren();
+  if (!state.overview) return;
+  const turns = state.usage.reduce((sum, row) => sum + row.count, 0);
+  const known = state.usage.reduce((sum, row) => sum + row.known_usage_count, 0);
+  if (!Number.isFinite(turns) || !Number.isFinite(known) || turns <= 0 || known < 0 || known > turns) {
+    appendText(host, 'p', 'No usage coverage available.', 'empty-state');
+    return;
+  }
+  const dial = makeElement('div', undefined, 'coverage-dial');
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 100 100');
+  svg.setAttribute('aria-hidden', 'true');
+  const ring = document.createElementNS(ns, 'circle');
+  for (const [key, value] of Object.entries({cx:50, cy:50, r:43, pathLength:100})) ring.setAttribute(key, value);
+  svg.append(ring.cloneNode());
+  ring.setAttribute('stroke-dasharray', (100 * known / turns) + ' 100');
+  svg.append(ring);
+  dial.append(svg);
+  const percent = 100 * known / turns;
+  const label = percent > 99 && known < turns ? '>99%' : percent < 1 && known ? '<1%' : Math.round(percent) + '%';
+  appendText(dial, 'strong', label);
+  const list = makeElement('dl');
+  // Use the same usage snapshot for the ring and its legend.
+  const tokens = key => reportedTokens(state.usage.reduce((sum, row) =>
+    isNumber(row[key]) ? sum + row[key] : NaN, 0), known);
+  for (const [title, value] of [['Known usage', numberValue(known)], ['Unknown usage', numberValue(turns - known)],
+      ['Reported input tokens', tokens('input_tokens')], ['Reported output tokens', tokens('output_tokens')]]) {
+    appendText(list, 'dt', title);
+    appendText(list, 'dd', value);
+  }
+  host.append(dial, list);
+}
+
 function renderUsage() {
   const host = $('#usage-list');
   if (!host) return;
   host.replaceChildren();
   const rows = filteredUsage();
+  $('.usage-chart').hidden = !rows.length;
+  drawTurns($('#filtered-chart'), rows, $('#group-usage').value);
   if (!rows.length) {
     const empty = makeElement('div', undefined, 'empty-state');
     appendText(empty, 'span', '▤', 'empty-mark');
@@ -413,8 +486,8 @@ function renderUsage() {
     appendText(identity, 'strong', `${displayValue(item.account_id)} / ${displayValue(item.alias)}`);
     const outcome = makeElement('td', outcomeLabel(item.outcome));
     const count = makeElement('td', numberValue(item.count), 'numeric');
-    const input = makeElement('td', numberValue(item.input_tokens), isNumber(item.input_tokens) ? 'numeric' : 'unknown-number');
-    const output = makeElement('td', numberValue(item.output_tokens), isNumber(item.output_tokens) ? 'numeric' : 'unknown-number');
+    const input = makeElement('td', reportedTokens(item.input_tokens, item.known_usage_count), 'numeric');
+    const output = makeElement('td', reportedTokens(item.output_tokens, item.known_usage_count), 'numeric');
     const known = makeElement('td', `${numberValue(item.known_usage_count)} / ${numberValue(item.count)}`, 'numeric');
     const updated = makeElement('td', relativeUpdated(item.updated));
     row.append(identity, outcome, count, input, output, known, updated);
@@ -436,22 +509,15 @@ function renderOverview() {
   const grid = $('#overview-grid');
   if (!grid) return;
   grid.replaceChildren();
-  if (!state.overview) {
-    const empty = makeElement('div', undefined, 'empty-state empty-state-card');
-    appendText(empty, 'strong', 'Connect to view the instance overview');
-    appendText(empty, 'p', 'Only data actually returned by the server is shown here.');
-    grid.append(empty);
-  } else {
-    const overview = state.overview;
+  drawCoverage();
+  drawTurns($('#turns-chart'), state.usage, 'alias');
+  if (state.overview) {
+    const o = state.overview;
     grid.append(
-      metricCard('Accounts', overview.accounts, 'Registered native directories'),
-      metricCard('Enabled', overview.enabled_accounts, 'Eligible for new turns'),
-      metricCard('Sessions', overview.active_sessions, 'Currently active sessions'),
-      metricCard('Models', overview.models, 'Configured, enabled aliases'),
-      metricCard('Completed', overview.completed_rounds, 'Successfully completed turns'),
-      metricCard('Failed', overview.failed_rounds, 'Unsuccessful turns'),
-      metricCard('Known usage', overview.usage_known_rounds, 'Turns with native usage reports'),
-      metricCard('Input tokens', overview.input_tokens, 'Reported usage only'),
+      metricCard('Accounts', numberValue(o.accounts), numberValue(o.enabled_accounts) + ' enabled'),
+      metricCard('Models', numberValue(o.models), 'Enabled aliases'),
+      metricCard('Sessions', numberValue(o.active_sessions), 'Currently active'),
+      metricCard('Completed', numberValue(o.completed_rounds), numberValue(o.failed_rounds) + ' failed turns'),
     );
   }
   const summary = $('#overview-account-summary');
@@ -556,8 +622,8 @@ async function loadData() {
   const validIds = new Set(state.accounts.map(account => account.id));
   state.selectedAccounts = new Set(Array.from(state.selectedAccounts).filter(id => validIds.has(id)));
   updateOutcomeOptions();
-  renderAll();
   setConnection(true);
+  renderAll();
   setText('#last-updated', `Updated just now · ${new Intl.DateTimeFormat('en-US', { timeStyle: 'short' }).format(new Date())}`);
 }
 
@@ -856,6 +922,7 @@ function switchTab(tab) {
 }
 
 function bindEvents() {
+  $('#group-usage').addEventListener('change', renderUsage);
   $('#access-form').addEventListener('submit', event => {
     event.preventDefault();
     const keyInput = $('#management-key');
@@ -932,7 +999,7 @@ function bindEvents() {
   $$('[data-bulk-action]').forEach(button => button.addEventListener('click', () => handleBulkAction(button.dataset.bulkAction)));
   $('#theme-toggle').addEventListener('click', () => {
     const root = document.documentElement;
-    const current = root.dataset.theme;
+    const current = root.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
     root.dataset.theme = current === 'dark' ? 'light' : 'dark';
     $('#theme-toggle').textContent = root.dataset.theme === 'dark' ? '☾' : '☼';
     $('#theme-toggle').setAttribute('aria-label', root.dataset.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme');
