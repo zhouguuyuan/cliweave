@@ -21,6 +21,51 @@ def test_compact_history_preserves_tool_order_and_text():
     assert len(prompt.encode()) < len(json.dumps(expected, ensure_ascii=False).encode())
 
 
+@pytest.mark.parametrize('kind,keys', [('none', []), ('tool', ['t47']), ('auto', [f't{i}' for i in range(48)])])
+def test_model_mapping_filters_tools_before_adapting_without_renumbering(kind, keys):
+    adapted = []
+    tools = [{'name': f'Lookup_{i}', 'input_schema': {'type': 'object'}} for i in range(48)]
+    session = ClaudeBridgeSession(SimpleNamespace(model='fixture'), tool_adapter=lambda t: adapted.append(t) or t)
+    choice = {'type': kind, 'name': 'Lookup_47'} if kind == 'tool' else {'type': kind}
+    session._configure_tools({'tools': tools, 'tool_choice': choice})
+    assert session.tools == tools and session.choice == choice
+    assert list(session._names) == keys
+    assert adapted == list(session._names.values())
+    assert json.loads(session._tool_mapping()) == {key: tools[int(key[1:])]['name'] for key in keys}
+
+
+@pytest.mark.parametrize('kind', ['none', 'tool'])
+def test_native_start_exposes_only_effective_mapping(kind, tmp_path):
+    async def run():
+        source = '''import json,sys
+from pathlib import Path
+args=sys.argv[1:]
+raw=sys.stdin.read()
+Path('capture.json').write_text(json.dumps([args,Path(args[args.index('--system-prompt-file')+1]).read_text()]))
+print(json.dumps({'type':'result','subtype':'success','is_error':False}))'''
+        native = SimpleNamespace(cwd=tmp_path, environment={}, command=lambda *args: [sys.executable, '-c', source, *args])
+        host = SimpleNamespace(prepare_session=lambda *args: native, session_status=lambda session: ({}, 0))
+        session = ClaudeBridgeSession(SimpleNamespace(model='fixture'), connection=host, timeout=3)
+        tools = [{'name': name, 'input_schema': {}} for name in ['Unused', 'Selected']]
+        choice = {'type': 'none'} if kind == 'none' else {'type': 'tool', 'name': 'Selected'}
+        try:
+            await session.start({'messages': [{'role': 'user', 'content': '测试'}], 'tools': tools, 'tool_choice': choice})
+            args, system = json.loads((tmp_path / 'capture.json').read_text())
+            assert '--strict-mcp-config' in args and args[args.index('--tools')+1] == ''
+            servers = json.loads(args[args.index('--mcp-config')+1])['mcpServers']
+            assert 'Unused' not in system
+            if kind == 'none':
+                assert not servers and session._server is None and '--allowedTools' not in args
+                assert 'Selected' not in system
+            else:
+                assert list(servers) == ['cliweave'] and 'mcp__cliweave__' in system
+                assert json.loads(system.splitlines()[-1]) == {'t1': 'Selected'}
+                assert args[args.index('--allowedTools')+1] == 'mcp__cliweave__t1'
+        finally:
+            await session.close()
+    asyncio.run(run())
+
+
 def test_mixed_user_message_is_preserved_in_tool_continuation():
     async def run():
         session = ClaudeBridgeSession(SimpleNamespace(model="claude-opus-5-5"))

@@ -93,6 +93,8 @@ def _validate(body):
     choice = body.get("tool_choice", {"type": "auto"})
     if not isinstance(choice, dict) or choice.get("type") not in {"auto", "none", "any", "tool"}:
         raise ValueError("tool_choice 无效")
+    if choice["type"] == "any" and not names:
+        raise RequestError(400, "invalid_request_error", "tool_choice=any 需要至少一个工具；未启动模型")
     if choice["type"] == "tool" and choice.get("name") not in names:
         raise ValueError("tool_choice 引用了未知工具")
     metadata = body.get("metadata", {})

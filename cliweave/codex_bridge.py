@@ -52,7 +52,7 @@ class CodexBridgeSession(RPCBridgeSession):
                       "inputSchema": tool["input_schema"]} for name, tool in self._names.items()]
             instructions = ("你是调用方的模型后端。输入 JSON 是完整有序历史，继续最后未回答请求。"
                             "只使用声明的动态工具，真实操作由调用方审批执行；禁止原生 shell、文件、网络、代理和其他工具。"
-                            "工具映射：" + json.dumps({k: v["name"] for k, v in self._names.items()}, ensure_ascii=False))
+                            "工具映射：" + self._tool_mapping())
             thread = await self.request("thread/start", {"model": self.target.model, "cwd": self._tmp.name,
                 "ephemeral": True, "sandbox": "read-only", "approvalPolicy": "never", "config": overrides,
                 "baseInstructions": instructions, "dynamicTools": tools})

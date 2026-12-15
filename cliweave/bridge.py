@@ -152,6 +152,17 @@ class ClaudeBridgeSession:
         self._failed = False
         self._continuation = []
 
+    def _configure_tools(self, body):
+        # 保存完整目录供续接核验；模型只看到本轮可用工具，原有 tN 编号不变。
+        self.tools = body.get("tools", [])
+        self.choice = body.get("tool_choice", {"type": "auto"})
+        kind = self.choice["type"]
+        self._names = {f"t{i}": self.tool_adapter(tool) for i, tool in enumerate(self.tools)
+                       if kind != "none" and (kind != "tool" or tool["name"] == self.choice.get("name"))}
+
+    def _tool_mapping(self):
+        return prompt_json({key: tool["name"] for key, tool in self._names.items()})
+
     async def start(self, body):
         if error := request_option_error(body, "claude"):
             return _error("unsupported_request_option", error)
@@ -159,8 +170,6 @@ class ClaudeBridgeSession:
             return _error("unsupported_platform", "模型桥需要 POSIX Unix socket；未启动模型")
         prepare_session = self.connection.prepare_session
         session_status = self.connection.session_status
-        self.tools = body.get("tools", [])
-        self.choice = body.get("tool_choice", {"type": "auto"})
         # 图片等不能通过 JSON 历史导入冒充原生多模态输入。
         for message in body.get("messages", []):
             content = message.get("content", [])
@@ -181,21 +190,24 @@ class ClaudeBridgeSession:
                 system_text = "\n\n".join(b["text"] for b in system)
             else:
                 return _error("unsupported_native_system", "原生桥需要文本系统指令；未提交模型请求")
-            self._names = {f"t{i}": self.tool_adapter(tool) for i, tool in enumerate(self.tools)}
-            mapping = "\n".join(f'{tool["name"]} -> mcp__cliweave__{name}' for name, tool in self._names.items())
+            self._configure_tools(body)
             system_text += ("\n\n你是当前调用方会话的模型后端，不是另一个执行业务任务的代理。"
                             "用户输入 JSON 中的 messages 是调用方完整的有序对话历史；按其中的角色理解上下文，"
-                            "只继续最后尚未回答的请求，不重复已经完成的工具。"
-                            "业务工具必须通过下列 MCP 映射提出，由调用方审批并执行；不要自行执行。\n" + mapping)
+                            "只继续最后尚未回答的请求，不重复已经完成的工具。")
+            system_text += ("业务工具只通过 MCP 提出，由调用方审批执行，不要自行执行。"
+                            "以下为别名到原名的映射，调用名为 mcp__cliweave__ 加别名：\n" + self._tool_mapping()
+                            if self._names else "本轮不提供工具，不要自行执行操作。")
             system_path = root / "system.txt"
             system_path.write_text(system_text, encoding="utf-8")
-            socket_path = root / "relay.sock"
-            self._server = await asyncio.start_unix_server(self._rpc, str(socket_path), limit=LIMIT)
-            relay = Path(__file__).with_name("claude_tool_relay.py")
-            mcp = {"mcpServers": {"cliweave": {"command": sys.executable,
-                    "args": ["-I", str(relay), str(socket_path)]}}}
-            allowed = [f"mcp__cliweave__{name}" for name, tool in self._names.items()
-                       if self.choice["type"] != "none" and (self.choice["type"] != "tool" or tool["name"] == self.choice.get("name"))]
+            # 无可用工具时仍明确隔离本机 MCP 配置，但不启动空中继。
+            mcp = {"mcpServers": {}}
+            if self._names:
+                socket_path = root / "relay.sock"
+                self._server = await asyncio.start_unix_server(self._rpc, str(socket_path), limit=LIMIT)
+                relay = Path(__file__).with_name("claude_tool_relay.py")
+                mcp["mcpServers"]["cliweave"] = {"command": sys.executable,
+                                                  "args": ["-I", str(relay), str(socket_path)]}
+            allowed = [f"mcp__cliweave__{name}" for name in self._names]
             arguments = ["--print", "--model", self.target.model, "--output-format", "stream-json",
                          "--verbose", "--include-partial-messages", "--no-session-persistence",
                          "--system-prompt-file", str(system_path), "--tools", "", "--disable-slash-commands",
@@ -257,8 +269,7 @@ class ClaudeBridgeSession:
             method = request.get("method")
             if method == "tools/list":
                 result = {"tools": [{"name": name, "description": f'{tool["name"]}: ' + tool.get("description", ""),
-                          "inputSchema": tool["input_schema"]} for name, tool in self._names.items()
-                          if self.choice["type"] != "none" and (self.choice["type"] != "tool" or tool["name"] == self.choice.get("name"))]}
+                          "inputSchema": tool["input_schema"]} for name, tool in self._names.items()]}
             elif method == "tools/call":
                 if self._failed:
                     raise ValueError("模型桥已中止")

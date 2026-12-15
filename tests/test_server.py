@@ -1,15 +1,16 @@
 """独立 Messages 服务的协议/生命周期测试；不调用真实上游。"""
 import asyncio
 from types import SimpleNamespace
+from typing import ClassVar
 
 import httpx
 import pytest
 
-import cliweave.server as server
+from cliweave import server
 
 
 class FakeSession:
-    instances = []
+    instances: ClassVar[list] = []
     mode = "text"
 
     def __init__(self, target, timeout=600):
@@ -178,6 +179,20 @@ def test_capacity_shutdown_and_lost_tool_do_not_replay():
         async with client(app) as c:
             lost = await c.post("/v1/messages", json=follow)
             assert lost.status_code == 409 and len(FakeSession.instances) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('path,fields', [
+    ('/v1/messages', {'tool_choice': {'type': 'any'}}),
+    ('/v1/chat/completions', {'tool_choice': 'required'}),
+    ('/v1/responses', {'tool_choice': 'required', 'input': '测试'}),
+])
+def test_required_but_empty_catalog_never_starts_a_model(path, fields):
+    async def run():
+        data = body() if path != '/v1/responses' else {'model': 'official-alias'}
+        async with client(server.create_app()) as c:
+            response = await c.post(path, json={**data, **fields})
+            assert response.status_code == 400 and not FakeSession.instances
     asyncio.run(run())
 
 
