@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+import zlib
 from collections import OrderedDict
 
 
@@ -18,7 +19,7 @@ class ResponseHistory:
 
     def _drop(self, key):
         row = self.entries.pop(key)
-        self.bytes -= len(row["history"])
+        self.bytes -= row["size"]
 
     def _expire(self):
         # 写入按单调时间排序，读取不改变顺序，替换会先删除再插入。
@@ -47,7 +48,8 @@ class ResponseHistory:
         if not isinstance(inputs, list):
             raise HistoryError("input 须为文本或有序条目")
         # 不继承工具策略或 instructions；调用方应像标准 Responses 一样显式给出本轮配置。
-        history = json.loads(row["history"])
+        data = row["history"]
+        history = json.loads(zlib.decompress(data) if len(data) < row["size"] else data)
         history.extend(inputs)
         return {**body, "model": row["model"], "input": history, "previous_response_id": None}
 
@@ -63,8 +65,15 @@ class ResponseHistory:
         key = response["id"]
         if key in self.entries:
             self._drop(key)
-        self.entries[key] = {"owner": owner, "model": body["model"], "history": history, "created": time.monotonic()}
-        self.bytes += len(history)
+        # 按未压缩字节执行原容量/淘汰规则，不能因压缩率高而扩大恢复预算。
+        size = len(history)
+        if size >= 32 * 1024:
+            packed = zlib.compress(history, level=1)
+            if len(packed) < size:
+                history = packed
+        self.entries[key] = {"owner": owner, "model": body["model"], "history": history,
+                             "size": size, "created": time.monotonic()}
+        self.bytes += size
         while len(self.entries) > self.max_entries or self.bytes > self.max_bytes:
             self._drop(next(iter(self.entries)))
         return True

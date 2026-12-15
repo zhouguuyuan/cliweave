@@ -173,3 +173,29 @@ def test_history_eviction_expiry_and_store_false():
     with pytest.raises(HistoryError):
         cache.expand({"previous_response_id": "b", "input": "x"}, "owner")
     assert not cache.save({**body, "store": False}, response("c"), "owner")
+
+
+def test_large_history_keeps_uncompressed_budget_and_owner():
+    text = "工具结果🚀" * 6000
+    body = {"store": True, "input": text, "model": "m"}
+    response = {"status": "completed", "id": "a", "output": []}
+    logical = len(json.dumps(ResponseHistory.items(text), ensure_ascii=False).encode())
+    cache = ResponseHistory(max_bytes=logical)
+    assert cache.save(body, response, "one")
+    assert len(cache.entries["a"]["history"]) < logical == cache.bytes
+    query = {"previous_response_id": "a", "input": "more"}
+    with pytest.raises(HistoryError):
+        cache.expand(query, "two")
+    assert cache.expand(query, "one")["input"][0]["content"] == text
+    assert cache.save(body, {**response, "id": "b"}, "one")
+    assert list(cache.entries) == ["b"] and cache.bytes == logical
+    assert not ResponseHistory(max_bytes=logical - 1).save(body, response, "one")
+
+
+def test_rpc_prefix_is_stable_without_rewriting_tool_inputs():
+    from cliweave.rpc_bridge import history_prompt
+
+    block = {"type": "tool_use", "id": "x", "input": {"z": 1, "a": 2}}
+    left = history_prompt({"messages": [{"role": "assistant", "content": [block]}]})
+    right = history_prompt({"messages": [{"content": [block], "role": "assistant"}]})
+    assert left == right and '"input":{"z":1,"a":2}' in left

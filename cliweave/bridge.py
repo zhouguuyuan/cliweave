@@ -23,6 +23,11 @@ def prompt_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def prompt_messages(messages):
+    """仅固定消息外层键序；不重排消息、内容块、工具输入或原文。"""
+    return [dict(sorted(message.items())) for message in messages]
+
+
 def importable_history(body, results):
     """已有前端/HTTP 上游的已完成工具可导入；丢失的本桥调用绝不能重新启动。"""
     ids = {result.get("tool_use_id") for result in results}
@@ -226,7 +231,7 @@ class ClaudeBridgeSession:
                 stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=LIMIT)
             self._spawn(self._pump())
             self._spawn(self._drain_stderr())
-            prompt = prompt_json({"messages": body.get("messages", []), "tool_choice": self.choice})
+            prompt = prompt_json({"messages": prompt_messages(body.get("messages", [])), "tool_choice": self.choice})
             self.process.stdin.write(prompt.encode())
             await self.process.stdin.drain()
             self.process.stdin.close()
