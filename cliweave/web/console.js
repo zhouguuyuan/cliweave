@@ -65,11 +65,8 @@ function setConnection(connected) {
   document.body.classList.toggle('connected', connected);
   $('#disconnect').hidden = !connected;
   $('#global-refresh').disabled = !connected;
-  ['#connection-label', '#sidebar-connection-label'].forEach(selector => setText(selector, connected ? 'Connected' : 'Disconnected'));
-  ['#connection-state', '#sidebar-connection-dot'].forEach(selector => {
-    const element = $(selector);
-    if (element) element.classList.toggle('is-connected', connected);
-  });
+  setText('#connection-label', connected ? 'Connected' : 'Disconnected');
+  $('#connection-state').classList.toggle('is-connected', connected);
   const topDot = $('#connection-state .connection-dot');
   if (topDot) topDot.classList.toggle('is-connected', connected);
 }
@@ -382,9 +379,10 @@ function outcomeLabel(outcome) {
 }
 
 function filteredUsage() {
-  const { search, outcome } = state.usageFilters;
+  const { search, outcome, endpoint } = state.usageFilters;
   const needle = search.trim().toLocaleLowerCase();
   return state.usage.filter(item => {
+    if (endpoint && displayValue(item[endpoint.key]) !== endpoint.label) return false;
     const haystack = `${displayValue(item.account_id)} ${displayValue(item.alias)}`.toLocaleLowerCase();
     return (!needle || haystack.includes(needle)) && (outcome === 'all' || outcomeLabel(item.outcome) === outcome);
   });
@@ -417,6 +415,116 @@ function drawTurns(host, rows, by) {
   }
   if (sorted.length > 5) appendText(host, 'small', 'Top 5 of ' + numberValue(sorted.length), 'summary-meta');
 }
+
+// Keep both ends on one scale. Merge small groups only after counting all turns.
+function drawFlow(host, usage) {
+  host.replaceChildren();
+  const rows = usage.filter(row => isNumber(row.count) && row.count > 0);
+  const total = rows.reduce((sum, row) => sum + row.count, 0);
+  if (!total) {
+    appendText(host, 'p', 'No recorded turns to compare.', 'empty-state');
+    return;
+  }
+
+  const height = 260;
+  const palette = ['#265dff', '#00b8bf', '#8a63f5', '#ff835b', '#1b9be5', '#8f9eb5'];
+  function endpoints(key) {
+    const counts = new Map();
+    for (const row of rows) {
+      const name = displayValue(row[key]);
+      counts.set(name, (counts.get(name) || 0) + row.count);
+    }
+    const sorted = [...counts].sort((a, b) => b[1] - a[1]);
+    const nodes = sorted.slice(0, 5).map(([label, count]) => ({ key, label, count }));
+    if (sorted.length > 5) {
+      const count = sorted.slice(5).reduce((sum, pair) => sum + pair[1], 0);
+      nodes.push({ label: 'Other (' + (sorted.length - 5) + ')', count });
+    }
+    const lookup = new Map(nodes.filter(node => node.key).map(node => [node.label, node]));
+    return { nodes, find: row => lookup.get(displayValue(row[key])) || nodes.at(-1) };
+  }
+  const left = endpoints('alias');
+  const right = endpoints('account_id');
+  const scale = (height - 32 * Math.max(left.nodes.length, right.nodes.length)) / total;
+  const links = new Map(left.nodes.map(node => [node, new Map()]));
+  for (const row of rows) {
+    const destinations = links.get(left.find(row));
+    const target = right.find(row);
+    destinations.set(target, (destinations.get(target) || 0) + row.count);
+  }
+
+  const graph = makeElement('div', undefined, 'flow-graph');
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 500 ' + height);
+  svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  const paths = [];
+  function labels(side, title, tag) {
+    const column = makeElement('div', undefined, 'flow-labels');
+    appendText(column, 'span', title, 'eyebrow');
+    const gap = (height - total * scale) / side.nodes.length;
+    let y = gap / 2;
+    for (const node of side.nodes) {
+      const size = node.count * scale;
+      node.offset = y;
+      const entry = makeElement(node.key ? 'button' : 'div', undefined, 'flow-node');
+      entry.style.top = ((y + size / 2) / height * 100) + '%';
+      appendText(entry, 'span', node.label);
+      appendText(entry, tag, numberValue(node.count));
+      entry.title = node.label + ' · ' + numberValue(node.count) + ' turns';
+      if (node.key) {
+        entry.type = 'button';
+        entry.addEventListener('click', () => {
+          state.usageFilters = { search: '', outcome: 'all', endpoint: node };
+          $('#usage-search').value = '';
+          $('#usage-outcome-filter').value = 'all';
+          $('#group-usage').value = node.key === 'alias' ? 'account_id' : 'alias';
+          switchTab('usage');
+          renderUsage();
+          $('#clear-endpoint').focus();
+        });
+        const highlight = active => {
+          for (const {path, from, to} of paths) {
+            path.classList.toggle('dim', active && node !== from && node !== to);
+          }
+        };
+        for (const event of ['mouseenter', 'focus']) entry.addEventListener(event, () => highlight(true));
+        for (const event of ['mouseleave', 'blur']) entry.addEventListener(event, () => highlight(false));
+      }
+      column.append(entry);
+      y += size + gap;
+    }
+    return column;
+  }
+  graph.append(labels(left, 'Model alias', 'strong'), svg, labels(right, 'Account', 'b'));
+  // Stack ribbons independently at each end, in the order of the opposite column.
+  left.nodes.forEach((from, index) => {
+    for (const to of right.nodes) {
+      const count = links.get(from).get(to);
+      if (!count) continue;
+      const thickness = count * scale;
+      const a = from.offset + thickness / 2;
+      const b = to.offset + thickness / 2;
+      const path = document.createElementNS(svg.namespaceURI, 'path');
+      path.setAttribute('d', 'M0 ' + a + ' C230 ' + a + ' 270 ' + b + ' 500 ' + b);
+      path.setAttribute('stroke-width', thickness);
+      path.setAttribute('stroke', palette[index]);
+      const title = document.createElementNS(svg.namespaceURI, 'title');
+      title.textContent = from.label + ' → ' + to.label + ' · ' + numberValue(count) + ' turns';
+      path.append(title);
+      svg.append(path);
+      paths.push({path, from, to});
+      from.offset += thickness;
+      to.offset += thickness;
+    }
+  });
+  host.append(graph);
+  const details = makeElement('details', undefined, 'flow-details');
+  appendText(details, 'summary', 'Show flow counts');
+  for (const {path} of paths) appendText(details, 'div', path.textContent);
+  host.append(details);
+}
+
 
 function reportedTokens(count, known) {
   return !known && count === 0 ? 'Unknown' : numberValue(count);
@@ -462,6 +570,10 @@ function renderUsage() {
   const host = $('#usage-list');
   if (!host) return;
   host.replaceChildren();
+  const { endpoint } = state.usageFilters;
+  const clear = $('#clear-endpoint');
+  clear.hidden = !endpoint;
+  clear.textContent = endpoint ? (endpoint.key === 'alias' ? 'Model alias' : 'Account') + ' · ' + endpoint.label + ' ×' : '';
   const rows = filteredUsage();
   $('.usage-chart').hidden = !rows.length;
   drawTurns($('#filtered-chart'), rows, $('#group-usage').value);
@@ -510,7 +622,7 @@ function renderOverview() {
   if (!grid) return;
   grid.replaceChildren();
   drawCoverage();
-  drawTurns($('#turns-chart'), state.usage, 'alias');
+  drawFlow($('#turns-chart'), state.usage);
   if (state.overview) {
     const o = state.overview;
     grid.append(
@@ -634,6 +746,9 @@ function clearLocalState() {
   state.accounts = [];
   state.routes = [];
   state.usage = [];
+  state.usageFilters = { search: '', outcome: 'all' };
+  $('#usage-search').value = '';
+  $('#usage-outcome-filter').value = 'all';
   state.overview = null;
   state.capabilities = null;
   state.selectedAccounts.clear();
@@ -922,6 +1037,15 @@ function switchTab(tab) {
 }
 
 function bindEvents() {
+  $('.wordmark').addEventListener('click', event => {
+    event.preventDefault();
+    switchTab('overview');
+  });
+  $('#clear-endpoint').addEventListener('click', () => {
+    delete state.usageFilters.endpoint;
+    renderUsage();
+    $('#usage-search').focus();
+  });
   $('#group-usage').addEventListener('change', renderUsage);
   $('#access-form').addEventListener('submit', event => {
     event.preventDefault();

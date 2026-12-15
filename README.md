@@ -21,9 +21,9 @@ CliWeave connects compatible coding frontends and applications to locally instal
 
 ## Console preview
 
-The overview ranks model aliases by turn count and shows how often clients reported token usage. Open **Usage** to filter by account, alias or outcome and regroup the chart.
+Follow each ribbon from a model alias to the account that handled it. Thicker ribbons represent more turns. Select an alias or account to inspect matching usage records. Open **Usage** to filter by account, alias or outcome and regroup the chart.
 
-![Turn counts by model alias and a ring chart of usage reporting coverage](docs/images/console.png)
+![Turn flows from aliases to accounts and token reporting coverage](docs/images/console.png)
 
 *Preview with synthetic data. [View the dark theme](docs/images/console-alternate.png) · [Mobile layout](docs/images/console-mobile.png)*
 
@@ -33,10 +33,11 @@ The overview ranks model aliases by turn count and shows how often clients repor
 Run `cliweave --help` in a wide UTF-8 terminal to see the wordmark. Redirected help stays plain.
 
 ```text
-▄▀▀▀▀ █     ▀▀█▀▀ █   █ █▀▀▀▀ ▄▀▀▀▄ █   █ █▀▀▀▀
-█     █       █   █ ▄ █ █▄▄▄  █▄▄▄█ █   █ █▄▄▄
-█     █       █   █ █ █ █     █   █ ▀▄ ▄▀ █
- ▀▀▀▀ ▀▀▀▀▀ ▀▀▀▀▀  ▀ ▀  ▀▀▀▀▀ ▀   ▀   ▀   ▀▀▀▀▀
+                  ___
+    ╲  ╱     ____/ (_)      _____  ____ __   _____
+  ───╳───   / __/ / / | /| / / _ \/ __  / | / / _ \
+    ╱  ╲   / /_/ / /| |/ |/ /  __/ /_/ /| |/ /  __/
+  ──    ── \__/_/_/ |__/|__/\___/\__,_/ |___/\___/
 ```
 
 </details>

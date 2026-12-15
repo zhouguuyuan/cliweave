@@ -41,12 +41,16 @@ def test_usage_charts_follow_filters_and_clear_on_disconnect():
         assert page.inner_text(".coverage-dial") == "80%"
         assert page.locator("#turns-chart strong").all_text_contents() == ["7", "3"]
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        page.click("#tab-usage")
+        assert page.locator(".flow-graph path").count() == 3
+        page.locator(".flow-node").first.click()
+        assert page.input_value("#group-usage") == "account_id"
+        assert page.locator("#filtered-chart strong").all_text_contents() == ["5", "2"]
+        page.click("#clear-endpoint")
         assert page.locator("#usage-list tbody tr td:nth-child(4)").all_text_contents() == ["0", "Unknown", "12"]
         page.select_option("#group-usage", "account_id")
         assert page.locator("#filtered-chart strong").all_text_contents() == ["8", "2"]
         page.fill("#usage-search", "review")
         assert page.locator("#filtered-chart strong").all_text_contents() == ["5", "2"]
         page.click("#disconnect")
-        assert page.locator(".turn-row, .coverage-dial").count() == 0
+        assert page.locator(".turn-row, .coverage-dial, .flow-node").count() == 0
         browser.close()

@@ -10,10 +10,11 @@ from . import __version__
 from .native import CHANNELS, prepare_session, replace_with_native, session_status
 
 
-_WORDMARK = """▄▀▀▀▀ █     ▀▀█▀▀ █   █ █▀▀▀▀ ▄▀▀▀▄ █   █ █▀▀▀▀
-█     █       █   █ ▄ █ █▄▄▄  █▄▄▄█ █   █ █▄▄▄
-█     █       █   █ █ █ █     █   █ ▀▄ ▄▀ █
- ▀▀▀▀ ▀▀▀▀▀ ▀▀▀▀▀  ▀ ▀  ▀▀▀▀▀ ▀   ▀   ▀   ▀▀▀▀▀"""
+_WORDMARK = r"""                  ___
+    ╲  ╱     ____/ (_)      _____  ____ __   _____
+  ───╳───   / __/ / / | /| / / _ \/ __  / | / / _ \
+    ╱  ╲   / /_/ / /| |/ |/ /  __/ /_/ /| |/ /  __/
+  ──    ── \__/_/_/ |__/|__/\___/\__,_/ |___/\___/"""
 
 
 def _show_wordmark():
@@ -21,7 +22,7 @@ def _show_wordmark():
     import os
     import shutil
 
-    if not sys.stdout.isatty() or shutil.get_terminal_size().columns < 48:
+    if not sys.stdout.isatty() or shutil.get_terminal_size().columns < 53:
         return
     try:
         _WORDMARK.encode(sys.stdout.encoding or "ascii")
@@ -29,7 +30,7 @@ def _show_wordmark():
         return
     term = os.environ.get("TERM", "")
     if "NO_COLOR" not in os.environ and "256color" in term:
-        print("\033[38;5;75m" + _WORDMARK + "\033[0m\n")
+        print("\033[38;5;45m" + _WORDMARK + "\033[0m\n")
     else:
         print(_WORDMARK + "\n")
 
