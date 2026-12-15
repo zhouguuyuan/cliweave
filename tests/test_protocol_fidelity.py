@@ -139,6 +139,27 @@ def test_chat_stream_requested_usage_chunk(app):
     asyncio.run(run())
 
 
+def test_history_snapshot_isolated_on_save_and_every_read(monkeypatch):
+    clock = [0]
+    monkeypatch.setattr("cliweave.response_history.time.monotonic", lambda: clock[0])
+    cache = ResponseHistory(ttl=5)
+    body = {"store": True, "model": "m", "input": [{"content": [{"text": "中文🚀"}]}]}
+    response = {"status": "completed", "id": "a", "output": [{"text": "原始回复"}]}
+    assert cache.save(body, response, "owner")
+    size = cache.bytes
+    assert not ResponseHistory(max_bytes=size - 1).save(body, response, "owner")
+    clock[0] = 2
+    assert cache.save(body, {**response, "id": "b"}, "owner")
+    body["input"][0]["content"].clear()
+    response["output"][0]["text"] = "新回复"
+    request = {"previous_response_id": "b", "input": "继续"}
+    cache.expand(request, "owner")["input"][0].clear()
+    clock[0] = 5
+    restored = cache.expand(request, "owner")["input"]
+    assert restored[:2] == [{"content": [{"text": "中文🚀"}]}, {"text": "原始回复"}]
+    assert cache.bytes == size and list(cache.entries) == ["b"]
+
+
 def test_history_eviction_expiry_and_store_false():
     cache = ResponseHistory(max_entries=1)
     body = {"model": "m", "input": "one", "store": True}

@@ -18,6 +18,11 @@ LIMIT = 8 * 1024 * 1024
 TOOL_PREFIX = "toolu_cw_"
 
 
+def prompt_json(value):
+    """仅去除模型输入中 JSON 结构的空白，保留字符串、字段及消息顺序。"""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def importable_history(body, results):
     """已有前端/HTTP 上游的已完成工具可导入；丢失的本桥调用绝不能重新启动。"""
     ids = {result.get("tool_use_id") for result in results}
@@ -209,7 +214,7 @@ class ClaudeBridgeSession:
                 stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=LIMIT)
             self._spawn(self._pump())
             self._spawn(self._drain_stderr())
-            prompt = json.dumps({"messages": body.get("messages", []), "tool_choice": self.choice}, ensure_ascii=False)
+            prompt = prompt_json({"messages": body.get("messages", []), "tool_choice": self.choice})
             self.process.stdin.write(prompt.encode())
             await self.process.stdin.drain()
             self.process.stdin.close()
@@ -345,7 +350,7 @@ class ClaudeBridgeSession:
             raise ValueError("工具结果没有匹配的原生调用")
         content = _mcp_content(command.get("content", []))
         if self._continuation:
-            content.append({"type": "text", "text": "调用方在工具结果之后新增的有序消息：\n" + json.dumps(self._continuation, ensure_ascii=False)})
+            content.append({"type": "text", "text": "调用方在工具结果之后新增的有序消息：\n" + prompt_json(self._continuation)})
             self._continuation = []
         future.set_result({"content": content, "isError": command.get("is_error", False)})
 

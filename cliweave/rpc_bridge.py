@@ -9,7 +9,7 @@ import signal
 import tempfile
 from pathlib import Path
 
-from .bridge import LIMIT, ClaudeBridgeSession, _error
+from .bridge import LIMIT, ClaudeBridgeSession, _error, prompt_json
 
 
 def history_prompt(body):
@@ -17,9 +17,9 @@ def history_prompt(body):
         content = message.get("content", [])
         if isinstance(content, list) and any(b.get("type") not in {"text", "tool_use", "tool_result"} for b in content):
             raise ValueError("该原生桥只接受文本和客户端工具历史")
-    return json.dumps({"system": body.get("system", []), "messages": body.get("messages", []),
-                       "tool_choice": body.get("tool_choice", {"type": "auto"}),
-                       "max_output_tokens_hint": body.get("max_tokens")}, ensure_ascii=False)
+    return prompt_json({"system": body.get("system", []), "messages": body.get("messages", []),
+                        "tool_choice": body.get("tool_choice", {"type": "auto"}),
+                        "max_output_tokens_hint": body.get("max_tokens")})
 
 
 class RPCBridgeSession(ClaudeBridgeSession):

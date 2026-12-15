@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import time
 from collections import OrderedDict
-from copy import deepcopy
 
 
 class HistoryError(ValueError):
@@ -19,12 +18,16 @@ class ResponseHistory:
 
     def _drop(self, key):
         row = self.entries.pop(key)
-        self.bytes -= row["size"]
+        self.bytes -= len(row["history"])
 
     def _expire(self):
-        for key, value in list(self.entries.items()):
-            if time.monotonic() - value["created"] >= self.ttl:
-                self._drop(key)
+        # 写入按单调时间排序，读取不改变顺序，替换会先删除再插入。
+        now = time.monotonic()
+        while self.entries:
+            key = next(iter(self.entries))
+            if now - self.entries[key]["created"] < self.ttl:
+                break
+            self._drop(key)
 
     @staticmethod
     def items(value):
@@ -44,21 +47,24 @@ class ResponseHistory:
         if not isinstance(inputs, list):
             raise HistoryError("input 须为文本或有序条目")
         # 不继承工具策略或 instructions；调用方应像标准 Responses 一样显式给出本轮配置。
-        return {**body, "model": row["model"], "input": deepcopy(row["history"]) + inputs, "previous_response_id": None}
+        history = json.loads(row["history"])
+        history.extend(inputs)
+        return {**body, "model": row["model"], "input": history, "previous_response_id": None}
 
     def save(self, body, response, owner):
         if body.get("store") is not True or response.get("status") not in {"completed", "incomplete"}:
             return
-        history = self.items(body.get("input", [])) + response["output"]
-        size = len(json.dumps(history, ensure_ascii=False).encode())
-        if size > self.max_bytes:
+        # 复用计量所需的不可变快照，不另存可变对象树；每次续接单独解码。
+        items = self.items(body.get("input", [])) + response["output"]
+        history = json.dumps(items, ensure_ascii=False).encode()
+        if len(history) > self.max_bytes:
             return
         self._expire()
         key = response["id"]
         if key in self.entries:
             self._drop(key)
-        self.entries[key] = {"owner": owner, "model": body["model"], "history": deepcopy(history), "size": size, "created": time.monotonic()}
-        self.bytes += size
+        self.entries[key] = {"owner": owner, "model": body["model"], "history": history, "created": time.monotonic()}
+        self.bytes += len(history)
         while len(self.entries) > self.max_entries or self.bytes > self.max_bytes:
             self._drop(next(iter(self.entries)))
         return True

@@ -9,6 +9,18 @@ import pytest
 from cliweave.bridge import ClaudeBridgeSession, _mcp_content, importable_history
 
 
+def test_compact_history_preserves_tool_order_and_text():
+    from cliweave.rpc_bridge import history_prompt
+
+    messages = [{"role": "assistant", "content": [{"type": "tool_use", "id": "call", "input": {"q": "a, b: c"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call", "content": "中文  \n🚀"}]}]
+    body = {"messages": messages, "tool_choice": {"type": "none"}, "system": "原文", "max_tokens": 2048}
+    prompt = history_prompt(body)
+    expected = {"system": "原文", "messages": messages, "tool_choice": {"type": "none"}, "max_output_tokens_hint": 2048}
+    assert json.loads(prompt) == expected
+    assert len(prompt.encode()) < len(json.dumps(expected, ensure_ascii=False).encode())
+
+
 def test_mixed_user_message_is_preserved_in_tool_continuation():
     async def run():
         session = ClaudeBridgeSession(SimpleNamespace(model="claude-opus-5-5"))
