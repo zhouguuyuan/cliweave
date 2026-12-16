@@ -54,6 +54,8 @@ cliweave --version
 cliweave serve --host 127.0.0.1 --port 47321
 ```
 
+For a persistent Linux user service, use `cliweave service install` instead of `cliweave serve`, then `cliweave doctor` and `cliweave open`. See the [deployment guide](docs/deployment.md) for upgrades, rollback, and SSH access.
+
 In another terminal:
 
 ```bash

@@ -29,6 +29,7 @@ M1667 -210Q1648 -210 1633 -195Q1619 -180 1612 -153Q1636 -157 1651 -161Q1666 -165
         <button id="tab-routes" aria-label="Model routes" title="Model routes" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="routes" data-tab="routes"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 4v11q0 4 4 4h12m-4-4 4 4-4 4M4 10q0-4 5-4h11m-4-4 4 4-4 4"/></svg></span><span>Model routes</span></button>
         <button id="tab-usage" aria-label="Usage" title="Usage" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="usage" data-tab="usage"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 20V9m8 11V3m8 17v-7"/></svg></span><span>Usage</span></button>
         <button id="tab-integrate" aria-label="Integration & plugins" title="Integration & plugins" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="integrate" data-tab="integrate"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 8 3 12l5 4m8-8 5 4-5 4m-3-11-2 14"/></svg></span><span>Integration & plugins</span></button>
+        <button id="tab-system" aria-label="System" title="System" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="system" data-tab="system"><span class="nav-icon" aria-hidden="true">⚙</span><span>System</span></button>
       </nav>
       <div class="topbar-actions">
           <span class="connection-state" id="connection-state"><span class="connection-dot" aria-hidden="true"></span><span id="connection-label">Disconnected</span></span>
@@ -172,6 +173,9 @@ cliweave front --client codex --model &lt;alias&gt; --cwd /path/to/project</pre>
           </div>
         </section>
 
+        <section class="tab-panel" id="system" role="tabpanel" aria-labelledby="tab-system" hidden>
+          <article class="surface-panel"><h3>Current deployment</h3><p>Read-only checks. Copying commands does not run them. Service health does not verify inference.</p><dl id="system-details" class="endpoint-list"></dl><div id="system-commands"></div></article>
+        </section>
         <footer class="app-footer"><span>Local loopback only. Official CLI authentication, policies, and terms still apply.</span><span>CliWeave is independently maintained, without provider endorsement.</span></footer>
       </main>
     </div>

@@ -217,6 +217,20 @@ def install_management(app, store, error):
                 "input_tokens": sum(r["input_tokens"] for r in records), "output_tokens": sum(r["output_tokens"] for r in records),
                 "provider_quota_reset_supported": False}
 
+    @app.get("/v0/management/system")
+    async def system():
+        """部署视图：版本、监听、数据目录、服务管理器与可复制命令；不含密钥或原生凭据路径。"""
+        import os
+
+        from . import deploy
+        host, port = getattr(app.state, "listen", ("127.0.0.1", deploy.DEFAULT_PORT))
+        instance = os.environ.get("CLIWEAVE_INSTANCE", "default")
+        state = await asyncio.to_thread(deploy.service_state, instance, port, store.home)
+        state.pop("unit_path", None)
+        mode = "systemd-user" if state["under_systemd"] else "foreground"
+        return {**state, "listen": f"{host}:{port}", "mode": mode,
+                "pid": os.getpid(), "commands": deploy.commands(instance, port, store.home)}
+
     @app.get("/v0/management/routes")
     async def routes():
         return {"data": store.routes()}
