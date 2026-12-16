@@ -15,6 +15,7 @@ from datetime import datetime
 
 from . import native
 from .accounts import PROVIDERS
+from .nodes import node_environment
 
 
 class NativeQuotaError(ValueError):
@@ -120,10 +121,11 @@ async def query_quota(account):
     if account.provider == "claude":
         return snapshot("claude:native_events", status="unsupported", error="readonly_quota_command_unavailable",
                         message="Native CLI provides no verified read-only quota command; native rate_limit_event during generation will update observations.")
-    with tempfile.TemporaryDirectory(prefix="cliweave-quota-") as cwd:
+    async with contextlib.AsyncExitStack() as resources:
+        cwd = resources.enter_context(tempfile.TemporaryDirectory(prefix="cliweave-quota-"))
         if account.provider == "codex":
             from .codex_auth import CodexRPC
-            rpc = CodexRPC(prepare_account_session(account, cwd))
+            rpc = CodexRPC(prepare_account_session(account, cwd), account)
             try:
                 await rpc.connect()
                 return codex_quota(await rpc.request("account/rateLimits/read", {}))
@@ -135,8 +137,9 @@ async def query_quota(account):
         executable = shutil.which("agy")
         if not executable:
             raise ValueError("agy is not installed")
+        proxy = await resources.enter_async_context(node_environment(account))
         process = await asyncio.create_subprocess_exec(executable, "usage", "--json", cwd=cwd,
-            env=dict(os.environ), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+            env={**os.environ, **proxy}, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
         async def errors():
             prefix = bytearray()
             while chunk := await process.stderr.read(65536):

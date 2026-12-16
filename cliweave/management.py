@@ -8,6 +8,7 @@ import tempfile
 from fastapi import Request
 
 from . import native
+from .nodes import node_environment, subscription
 from .accounts import PROVIDERS, identifier
 from .quotas import prepare_account_session as account_session
 from .quotas import query_quota, snapshot
@@ -23,10 +24,12 @@ async def account_status(account):
     with tempfile.TemporaryDirectory(prefix="cliweave-check-") as cwd:
         session = account_session(account, cwd)
         if account.provider == "claude":
-            status, _ = await asyncio.to_thread(native.session_status, session)
-            return status
+            async with node_environment(account) as proxy:
+                session.environment.update(proxy)
+                status, _ = await asyncio.to_thread(native.session_status, session)
+                return status
         from .codex_auth import CodexRPC, _public_status
-        rpc = CodexRPC(session)
+        rpc = CodexRPC(session, account)
         try:
             await rpc.connect()
             return _public_status(await rpc.request("account/read", {"refreshToken": False}))
@@ -41,7 +44,7 @@ async def native_models(account):
     if account.provider == "codex":
         from .codex_auth import CodexRPC
         with tempfile.TemporaryDirectory(prefix="cliweave-models-") as cwd:
-            rpc = CodexRPC(account_session(account, cwd))
+            rpc = CodexRPC(account_session(account, cwd), account)
             try:
                 await rpc.connect()
                 models, seen = {}, set()
@@ -189,6 +192,31 @@ def install_management(app, store, error):
         except (ValueError, TypeError) as exc:
             raise error(400, "invalid_request_error", str(exc)) from exc
 
+    import_lock = asyncio.Lock()
+
+    @app.get("/v0/management/nodes")
+    async def nodes():
+        return {"data": store.nodes()}
+
+    @app.post("/v0/management/nodes")
+    async def import_nodes(request: Request):
+        row = await body(request)
+        if set(row) != {"url"}:
+            raise error(400, "invalid_request_error", "Supply only the HTTPS subscription URL")
+        if import_lock.locked():
+            raise error(409, "import_pending", "A subscription import is already running")
+        async with import_lock:
+            try:
+                entries = await asyncio.to_thread(subscription, row["url"])
+            except ValueError as exc:
+                raise error(400, "invalid_subscription", str(exc)) from exc
+            return {"data": store.import_nodes(entries)}
+
+    @app.delete("/v0/management/nodes/{node_id}")
+    async def remove_node(node_id: str):
+        mutate(store.remove_node, node_id)
+        return {"removed": True}
+
     @app.get("/v0/management/accounts")
     async def accounts():
         data = store.accounts()
@@ -201,8 +229,8 @@ def install_management(app, store, error):
     @app.post("/v0/management/accounts")
     async def add(request: Request):
         row = await body(request)
-        if set(row) - {"id", "provider", "directory", "isolated"}:
-            raise error(400, "invalid_request_error", "Account registration accepts only id, provider, directory, and isolated; credentials are not accepted")
+        if set(row) - {"id", "provider", "directory", "isolated", "node_id"}:
+            raise error(400, "invalid_request_error", "Account registration accepts only id, provider, directory, isolated, and node_id; credentials are not accepted")
         if type(row.get("isolated", False)) is not bool or row.get("isolated") and row.get("directory"):
             raise error(400, "invalid_request_error", "An isolated account and an existing directory cannot both be specified")
         directory = row.get("directory")
@@ -218,7 +246,7 @@ def install_management(app, store, error):
                 raise error(409, "profile_exists", "Isolated directory already exists or cannot be created; it will not be overwritten") from exc
             directory = str(created)
         try:
-            account = mutate(store.add_account, row.get("id"), row.get("provider"), directory)
+            account = mutate(store.add_account, row.get("id"), row.get("provider"), directory, row.get("node_id"))
         except BaseException:
             if created:
                 created.rmdir()
@@ -228,6 +256,8 @@ def install_management(app, store, error):
     @app.patch("/v0/management/accounts/{account_id}")
     async def enable(account_id: str, request: Request):
         row = await body(request)
+        if "node_id" in row:
+            require_idle([account_id])
         mutate(store.configure_account, account_id, row)
         return {"id": account_id, "updated": True, **row}
 

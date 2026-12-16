@@ -205,6 +205,10 @@ input:disabled, select:disabled { background: var(--surface-muted); color: var(-
 .account-list { display: grid; gap: 11px; }
 .account-card { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); padding: 18px 19px; box-shadow: var(--shadow); }
 .account-card.card-error { border-color: color-mix(in srgb, var(--red) 35%, var(--line)); }
+.node-subscription-tools { display: grid; min-width: 0; gap: 8px; }
+#account-node-hint:empty { display: none; }
+.node-subscription-tools .profile-actions { justify-content: flex-start; }
+.node-subscription-tools > small { color: var(--ink-faint); font-size: 11px; }
 .account-card-head { display: flex; align-items: start; gap: 13px; }
 .account-select { flex: none; width: 17px; min-height: 17px; margin-top: 4px; accent-color: var(--blue); }
 .account-heading { display: flex; min-width: 0; flex: 1; align-items: baseline; flex-wrap: wrap; gap: 8px 10px; }

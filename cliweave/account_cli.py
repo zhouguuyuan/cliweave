@@ -102,6 +102,14 @@ def run(args):
                     session = account_session(account, str(Path.cwd()))
                     command = session.command(*(["auth", "login", "--claudeai"] if account.provider == "claude" else ["login", "--device-auth"]))
                     env = session.environment
+                if account.node_config is not None:
+                    from .nodes import node_environment
+
+                    async def login():
+                        async with node_environment(account) as proxy:
+                            process = await asyncio.create_subprocess_exec(*command, env={**env, **proxy})
+                            return await process.wait()
+                    return asyncio.run(login())
                 os.execvpe(command[0], command, env)
                 return 0
     elif args.command == "route":

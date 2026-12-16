@@ -31,6 +31,7 @@ class RPCBridgeSession(ClaudeBridgeSession):
         self._native_done = False
 
     async def launch(self, command, environment):
+        environment = {**environment, **await self.proxy_environment()}
         self.process = await asyncio.create_subprocess_exec(*command, cwd=self._tmp.name, env=environment,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             start_new_session=True, limit=LIMIT)

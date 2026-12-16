@@ -8,7 +8,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 PROVIDERS = {"claude": "claude-official", "codex": "codex-official", "agy": "agy-native"}
@@ -32,6 +32,7 @@ class Account:
     provider: str
     directory: str | None
     enabled: bool = True
+    node_config: str | None = field(default=None, repr=False, compare=False)
 
     @property
     def environment(self):
@@ -71,6 +72,11 @@ class Store:
                 CREATE TABLE IF NOT EXISTS accounts(
                     id TEXT PRIMARY KEY, provider TEXT NOT NULL, directory TEXT,
                     enabled INTEGER NOT NULL DEFAULT 1, created REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS nodes(
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL UNIQUE);
+                CREATE TABLE IF NOT EXISTS account_nodes(
+                    account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                    node_id TEXT NOT NULL REFERENCES nodes(id));
                 CREATE TABLE IF NOT EXISTS account_settings(
                     account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
                     label TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]',
@@ -122,7 +128,39 @@ class Store:
             raise ValueError("Gateway key is too short")
         return value
 
-    def add_account(self, account_id, provider, directory=None):
+    def nodes(self):
+        with self.db() as db:
+            return [dict(row) for row in db.execute("SELECT id,name FROM nodes ORDER BY rowid")]
+
+    def import_nodes(self, nodes):
+        with self.db() as db:
+            result = []
+            for node in nodes:
+                config = json.dumps(node, sort_keys=True, ensure_ascii=False, allow_nan=False)
+                db.execute("INSERT INTO nodes VALUES(?,?,?) ON CONFLICT(config) DO NOTHING",
+                           (secrets.token_hex(12), node["name"], config))
+                result.append(dict(db.execute("SELECT id,name FROM nodes WHERE config=?", (config,)).fetchone()))
+            return result
+
+    def remove_node(self, node_id):
+        with self.db() as db:
+            try:
+                if not db.execute("DELETE FROM nodes WHERE id=?", (node_id,)).rowcount:
+                    raise ValueError("Node does not exist")
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("Unassign this node from all accounts before deleting it") from exc
+
+    @staticmethod
+    def _bind_node(db, account_id, node_id):
+        if node_id is None:
+            db.execute("DELETE FROM account_nodes WHERE account_id=?", (account_id,))
+            return
+        identifier(node_id)
+        if not db.execute("SELECT 1 FROM nodes WHERE id=?", (node_id,)).fetchone():
+            raise ValueError("Node does not exist; refresh the node list")
+        db.execute("INSERT OR REPLACE INTO account_nodes VALUES(?,?)", (account_id, node_id))
+
+    def add_account(self, account_id, provider, directory=None, node_id=None):
         identifier(account_id)
         if provider not in PROVIDERS:
             raise ValueError("provider must be claude, codex, or agy")
@@ -139,21 +177,26 @@ class Store:
                 if db.execute("SELECT 1 FROM accounts WHERE provider=? AND directory IS ?", (provider, directory)).fetchone():
                     raise ValueError("This native directory is already registered; accounts are not duplicated")
                 db.execute("INSERT INTO accounts VALUES(?,?,?,?,?)", (account_id, provider, directory, 1, time.time()))
+                if node_id is not None:
+                    self._bind_node(db, account_id, node_id)
         except sqlite3.IntegrityError as exc:
             raise ValueError("Account ID already exists") from exc
         return self.account(account_id)
 
     def account(self, account_id):
         with self.db() as db:
-            row = db.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
+            row = db.execute("""SELECT a.*,n.config FROM accounts a
+                LEFT JOIN account_nodes b ON b.account_id=a.id LEFT JOIN nodes n ON n.id=b.node_id
+                WHERE a.id=?""", (account_id,)).fetchone()
         if row is None:
             raise ValueError("Account does not exist")
-        return Account(row["id"], row["provider"], row["directory"], bool(row["enabled"]))
+        return Account(row["id"], row["provider"], row["directory"], bool(row["enabled"]), row["config"])
 
     def accounts(self):
         with self.db() as db:
             rows = db.execute("""SELECT a.*,s.label,s.tags,s.priority,s.weight,t.auth,t.auth_checked,t.quota,
-                t.cooldown_until,t.last_error_code,t.last_error_at,t.last_success_at FROM accounts a
+                t.cooldown_until,t.last_error_code,t.last_error_at,t.last_success_at,n.id AS node_id,n.name AS node_name FROM accounts a
+                LEFT JOIN account_nodes b ON b.account_id=a.id LEFT JOIN nodes n ON n.id=b.node_id
                 LEFT JOIN account_settings s ON s.account_id=a.id LEFT JOIN account_state t ON t.account_id=a.id
                 ORDER BY a.created,a.id""").fetchall()
         result = []
@@ -209,12 +252,13 @@ class Store:
     def select(self, alias, *, required: Target | None = None):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            candidates = db.execute("""SELECT r.*,a.provider,a.directory,a.created,t.quota,t.cooldown_until FROM routes r
+            candidates = db.execute("""SELECT r.*,a.provider,a.directory,a.created,t.quota,t.cooldown_until,n.config FROM routes r
                 JOIN accounts a ON a.id=r.account_id LEFT JOIN account_settings s ON s.account_id=a.id
+                LEFT JOIN account_nodes b ON b.account_id=a.id LEFT JOIN nodes n ON n.id=b.node_id
                 LEFT JOIN account_state t ON t.account_id=a.id WHERE r.alias=? AND r.enabled=1 AND a.enabled=1
                 ORDER BY COALESCE(s.priority,0) DESC,CAST(r.uses AS REAL)/COALESCE(s.weight,1),a.id""", (alias,))
             for row in candidates:
-                account = Account(row["account_id"], row["provider"], row["directory"])
+                account = Account(row["account_id"], row["provider"], row["directory"], node_config=row["config"])
                 target = Target(row["model"], account, alias, row["created"])
                 # 同名重建也不是原登记；必须在计次之前、同一事务内核对。
                 if required is not None and target != required:
@@ -260,8 +304,8 @@ class Store:
 
     def configure_account(self, account_id, changes):
         self.account(account_id)
-        if not isinstance(changes, dict) or set(changes) - {"label", "tags", "priority", "weight", "enabled"}:
-            raise ValueError("Account fields are limited to label, tags, priority, weight, and enabled")
+        if not isinstance(changes, dict) or set(changes) - {"label", "tags", "priority", "weight", "enabled", "node_id"}:
+            raise ValueError("Account fields are limited to label, tags, priority, weight, enabled, and node_id")
         if "label" in changes and (not isinstance(changes["label"], str) or not 0 <= len(changes["label"]) <= 120):
             raise ValueError("label must be text of at most 120 characters; leave blank to use the account ID")
         if "tags" in changes and (not isinstance(changes["tags"], list) or len(changes["tags"]) > 16
@@ -275,7 +319,9 @@ class Store:
         with self.db() as db:
             db.execute("INSERT OR IGNORE INTO account_settings(account_id) VALUES(?)", (account_id,))
             for key, value in changes.items():
-                if key == "enabled":
+                if key == "node_id":
+                    self._bind_node(db, account_id, value)
+                elif key == "enabled":
                     db.execute("UPDATE accounts SET enabled=? WHERE id=?", (int(value), account_id))
                 else:
                     db.execute(f"UPDATE account_settings SET {key}=? WHERE account_id=?",

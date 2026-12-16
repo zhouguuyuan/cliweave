@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from .codex_session import prepare_codex_session
 from .official_auth import AuthFlowError
+from .nodes import node_environment
 
 
 def _public_status(result: dict) -> dict:
@@ -30,7 +31,9 @@ def _public_status(result: dict) -> dict:
 
 class CodexRPC:
     """Private stdio connection consuming only this process protocol; arbitrary RPC and commands are not exposed to HTTP callers."""
-    def __init__(self, session):
+    def __init__(self, session, account=None):
+        self.account = account
+        self._network = contextlib.AsyncExitStack()
         self.session = session
         self.process = None
         self.reader = None
@@ -39,10 +42,11 @@ class CodexRPC:
         self.sequence = 0
 
     async def connect(self):
+        proxy = await self._network.enter_async_context(node_environment(self.account))
         self.process = await asyncio.create_subprocess_exec(
             *self.session.command("app-server", "--listen", "stdio://"),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, env=self.session.environment,
+            stderr=asyncio.subprocess.DEVNULL, env={**self.session.environment, **proxy},
             cwd=self.session.cwd, start_new_session=True, limit=1024 * 1024,
         )
         self.reader = asyncio.create_task(self._read())
@@ -96,6 +100,10 @@ class CodexRPC:
                 self.notifications.put_nowait(None)
 
     async def close(self):
+        async with self._network:
+            await self._close_process()
+
+    async def _close_process(self):
         if self.process is not None:
             if os.name == "posix":
                 with contextlib.suppress(ProcessLookupError):
@@ -175,7 +183,7 @@ class CodexAuth:
                     if account.provider != "codex" or not account.directory:
                         raise ValueError("Expected a separate Codex profile")
                     session = prepare_account_session(account, directory.name)
-                rpc = CodexRPC(session)
+                rpc = CodexRPC(session, account)
                 await rpc.connect()
                 if account is not None:
                     current = await rpc.request("account/read", {"refreshToken": False})

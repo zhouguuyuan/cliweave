@@ -13,6 +13,7 @@ const state = {
   accountFilters: { search: '', provider: 'all', status: 'all' },
   usageFilters: { search: '', outcome: 'all' },
   selectedAccounts: new Set(),
+  nodeRequestGeneration: 0,
   editingAccountId: null,
   pendingConfirm: null,
 };
@@ -278,6 +279,7 @@ function renderAccountCard(account) {
   const details = makeElement('div', undefined, 'account-details');
   const detailList = makeElement('dl', undefined, 'detail-list');
   const detailEntries = [
+    ['Proxy node', hasValue(account.node_name) ? account.node_name : 'Inherit environment'],
     ['Native directory', hasValue(account.directory) ? account.directory : 'Current native default directory'],
     ['Priority / Weight', `${displayValue(account.priority)} / ${displayValue(account.weight)}`],
     ['Check authentication', isNumber(account.auth_checked) ? epochDate(account.auth_checked) : 'Not checked'],
@@ -762,6 +764,8 @@ async function loadData() {
 function clearLocalState() {
   clearSignIn();
   closeModal('signin-modal');
+  closeModal('account-modal');
+  $('#account-node-id').replaceChildren();
   state.connectionGeneration += 1;
   state.key = '';
   state.connected = false;
@@ -909,10 +913,11 @@ async function cancelSignIn() {
 
 function fillAccountForm(account) {
   const form = $('#account-form');
+  const nodeGeneration = ++state.nodeRequestGeneration;
   state.editingAccountId = account ? account.id : null;
   form.reset();
   $('#account-modal-title').textContent = account ? 'Edit account' : 'Add account';
-  $('#account-modal-description').textContent = account ? 'Account ID, client, and native directory are immutable. This form saves local scheduling preferences only.' : 'Register a reference to a native directory without reading or copying its tokens.';
+  $('#account-modal-description').textContent = account ? 'Account ID, client, and native directory are immutable. Proxy and scheduling changes apply to new sessions only.' : 'Register a reference to a native directory without reading or copying its tokens.';
   $('#account-submit').textContent = account ? 'Save changes' : 'Register account';
   $('#edit-only-fields').hidden = !account;
   $('#account-id').disabled = Boolean(account);
@@ -928,9 +933,79 @@ function fillAccountForm(account) {
   $('#account-priority').value = account && isNumber(account.priority) ? account.priority : '';
   $('#account-weight').value = account && isNumber(account.weight) ? account.weight : '';
   $('#account-enabled').checked = account ? account.enabled !== false : true;
+  const select = $('#account-node-id');
+  select.replaceChildren(new Option('Inherit environment', ''));
+  if (account?.node_id) select.add(new Option(account.node_name, account.node_id, false, true));
+  $('#account-node-url').value = '';
+  $('#account-node-hint').textContent = '';
   $('#account-form-error').textContent = '';
   openModal('account-modal');
-  $('#account-id').focus();
+  (account ? select : $('#account-id')).focus();
+  loadAccountNodes(nodeGeneration);
+}
+
+async function loadAccountNodes(generation) {
+  try {
+    const {data} = await api('/nodes');
+    if (generation !== state.nodeRequestGeneration || !$('#account-modal').open) return;
+    updateNodeChoices(data);
+  } catch (err) {
+    if (generation === state.nodeRequestGeneration && $('#account-modal').open) {
+      $('#account-form-error').textContent = `Could not load proxy nodes. Existing selection is unchanged. ${err.message}`;
+    }
+  }
+}
+
+function updateNodeChoices(nodes) {
+  const select = $('#account-node-id');
+  const selected = select.value;
+  const options = new Map([...select.options].map(option => [option.value, option]));
+  for (const node of nodes) {
+    if (!options.has(node.id)) options.set(node.id, new Option(node.name, node.id));
+  }
+  const labels = new Map();
+  for (const option of options.values()) {
+    const label = option.dataset.name ?? option.text;
+    option.dataset.name = label;
+    if (!labels.has(label)) labels.set(label, []);
+    labels.get(label).push(option);
+  }
+  for (const [name, group] of labels) {
+    for (const option of group) {
+      option.text = group.length > 1 && option.value ? `${name} · ${option.value.slice(0, 6)}` : name;
+    }
+  }
+  select.replaceChildren(...options.values());
+  select.value = selected;
+}
+
+async function importAccountNodes() {
+  const generation = state.nodeRequestGeneration;
+  const input = $('#account-node-url');
+  const url = input.value.trim();
+  input.value = '';
+  if (!/^https:\/\//i.test(url)) throw new Error('Enter an HTTPS Clash subscription URL.');
+  const {data} = await api('/nodes', 'POST', {url});
+  if (generation !== state.nodeRequestGeneration || !$('#account-modal').open) return;
+  updateNodeChoices(data);
+  $('#account-form-error').textContent = '';
+  $('#account-node-hint').textContent = `Imported ${data.length} nodes. Choose a node above, then save the account.`;
+  $('#account-node-id').focus();
+}
+
+async function deleteSelectedAccountNode() {
+  const generation = state.nodeRequestGeneration;
+  const select = $('#account-node-id');
+  const option = select.selectedOptions[0];
+  if (!option?.value) throw new Error('Select an unused proxy node to delete.');
+  if (!window.confirm(`Delete “${option.text}” from the local node list?`)) return;
+  await api(`/nodes/${encodeURIComponent(option.value)}`, 'DELETE');
+  if (generation !== state.nodeRequestGeneration || !$('#account-modal').open) return;
+  state.nodeRequestGeneration += 1;
+  if (select.value === option.value) select.value = '';
+  option.remove();
+  $('#account-form-error').textContent = '';
+  $('#account-node-hint').textContent = 'Node deleted.';
 }
 
 function accountPatchFromForm(form) {
@@ -955,10 +1030,18 @@ async function submitAccountForm(event) {
   const error = $('#account-form-error');
   error.textContent = '';
   const data = new FormData(form);
+  if ($('#account-node-url').value.trim() || $('#account-node-import').disabled) {
+    error.textContent = 'Finish importing the subscription and select a node, or clear the URL before saving.';
+    return;
+  }
   const submit = $('#account-submit');
   await run(async () => {
     if (state.editingAccountId) {
-      await api(`/accounts/${encodeURIComponent(state.editingAccountId)}`, 'PATCH', accountPatchFromForm(form));
+      const account = state.accounts.find(item => item.id === state.editingAccountId);
+      const patch = accountPatchFromForm(form);
+      const selectedNodeId = $('#account-node-id').value || null;
+      if (String(account?.node_id ?? '') !== String(selectedNodeId ?? '')) patch.node_id = selectedNodeId;
+      await api(`/accounts/${encodeURIComponent(state.editingAccountId)}`, 'PATCH', patch);
       closeModal('account-modal');
       await loadData();
       statusMessage('Local account scheduling settings saved.');
@@ -968,7 +1051,7 @@ async function submitAccountForm(event) {
     const provider = String(data.get('provider') || '');
     const directory = String(data.get('directory') || '').trim();
     const isolated = data.get('isolated') === 'on';
-    const body = { id, provider };
+    const body = { id, provider, node_id: $('#account-node-id').value || null };
     if (directory) body.directory = directory;
     else if (isolated) body.isolated = true;
     await api('/accounts', 'POST', body);
@@ -1257,6 +1340,12 @@ function bindEvents() {
   $$('[data-tab-jump]').forEach(button => button.addEventListener('click', () => switchTab(button.dataset.tabJump)));
   $('#add-account-button').addEventListener('click', () => fillAccountForm(null));
   $('#account-form').addEventListener('submit', submitAccountForm);
+  $('#account-node-import').addEventListener('click', () => run(importAccountNodes, $('#account-node-import')));
+  $('#account-node-delete').addEventListener('click', () => run(deleteSelectedAccountNode, $('#account-node-delete')));
+  $('#account-modal').addEventListener('close', () => {
+    state.nodeRequestGeneration += 1;
+    $('#account-node-url').value = '';
+  });
   $('#account-isolated').addEventListener('change', event => {
     $('#account-directory').disabled = event.target.checked;
   });

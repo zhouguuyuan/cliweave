@@ -54,3 +54,53 @@ def test_usage_charts_follow_filters_and_clear_on_disconnect():
         page.click("#disconnect")
         assert page.locator(".turn-row, .coverage-dial, .flow-node").count() == 0
         browser.close()
+
+
+@pytest.mark.skipif(not os.environ.get("CLIWEAVE_BROWSER"), reason="Set CLIWEAVE_BROWSER to Chromium")
+def test_account_node_import_select_and_clear(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from playwright.sync_api import sync_playwright
+
+    from cliweave.accounts import Store
+    from cliweave.server import create_app
+
+    monkeypatch.setattr('cliweave.management.subscription', lambda url: [
+        {'name': label, 'type': 'http', 'server': 'example.invalid', 'port': 1234} for label in ('East', 'West')])
+    store = Store(tmp_path)
+    app = create_app(store=store, api_key='client', management_key='admin')
+    with TestClient(app) as api, sync_playwright() as playwright:
+        def respond(route):
+            req = route.request
+            result = api.request(req.method, urlsplit(req.url).path, content=req.post_data, headers=req.headers)
+            route.fulfill(status=result.status_code, body=result.content, content_type=result.headers['content-type'])
+
+        browser = playwright.chromium.launch(executable_path=os.environ['CLIWEAVE_BROWSER'])
+        page = browser.new_page(viewport={'width': 390, 'height': 844})
+        page.set_default_timeout(5000)
+        page.route('**/*', respond)
+        page.goto('http://127.0.0.1:47321/')
+        page.fill('#management-key', 'admin')
+        page.click('#access-form button')
+        page.wait_for_selector('#connection-state.is-connected', state='attached')
+        page.click('#tab-accounts')
+        page.click('#add-account-button')
+        page.fill('#account-id', 'work')
+        page.fill('#account-node-url', 'https://example.invalid/?token=SECRET')
+        page.click('#account-node-import')
+        page.wait_for_selector('#account-node-hint')
+        assert page.input_value('#account-node-url') == page.input_value('#account-node-id') == ''
+        assert page.locator('#account-form').evaluate('(el) => el.scrollWidth <= el.clientWidth')
+        page.select_option('#account-node-id', label='West')
+        page.click('#account-submit')
+        page.locator('#account-list').get_by_text('West', exact=True).wait_for()
+        page.click('[data-action="edit-account"]')
+        assert page.input_value('#account-node-id') == store.accounts()[0]['node_id']
+        page.select_option('#account-node-id', label='East')
+        page.click('#account-submit')
+        page.locator('#account-list').get_by_text('East', exact=True).wait_for()
+        page.click('[data-action="edit-account"]')
+        page.select_option('#account-node-id', value='')
+        page.click('#account-submit')
+        page.locator('#account-list').get_by_text('Inherit environment', exact=True).wait_for()
+        assert store.account('work').node_config is None
+        browser.close()

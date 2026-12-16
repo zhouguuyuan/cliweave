@@ -14,6 +14,8 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
+from .nodes import node_environment
+
 LIMIT = 8 * 1024 * 1024
 TOOL_PREFIX = "toolu_cw_"
 
@@ -119,6 +121,7 @@ class ClaudeBridgeSession:
 
         profile = account or (target.account if isinstance(getattr(target, "account", None), Account) else None)
         self.execution_account = profile
+        self._network = contextlib.AsyncExitStack()
         if profile:
             from dataclasses import replace
             source = connection or native
@@ -168,6 +171,9 @@ class ClaudeBridgeSession:
     def _tool_mapping(self):
         return prompt_json({key: tool["name"] for key, tool in self._names.items()})
 
+    async def proxy_environment(self):
+        return await self._network.enter_async_context(node_environment(self.execution_account))
+
     async def start(self, body):
         if error := request_option_error(body, "claude"):
             return _error("unsupported_request_option", error)
@@ -185,6 +191,8 @@ class ClaudeBridgeSession:
         root = Path(self._tmp.name)
         try:
             session = prepare_session("claude-official", str(root), self.target.model)
+            if self.execution_account:
+                session.environment.update(await self.proxy_environment())
             _, code = await asyncio.to_thread(session_status, session)
             if code:
                 return _error("official_login_required", "Official CLI did not confirm subscription authentication; no model request submitted")
@@ -528,7 +536,10 @@ class ClaudeBridgeSession:
 
     async def close(self):
         if self._close_task is None:
-            self._close_task = asyncio.create_task(self._close_impl())
+            async def cleanup():
+                async with self._network:
+                    await self._close_impl()
+            self._close_task = asyncio.create_task(cleanup())
         cancelled = False
         while True:
             try:
