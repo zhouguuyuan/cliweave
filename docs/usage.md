@@ -30,6 +30,12 @@ Model names must come from the account's own catalog; the examples are not guara
 
 ### Account management
 
+To connect another ChatGPT account, install the official Codex CLI on the service host. Run `cliweave open` **on that computer** and choose **Accounts → Add ChatGPT account**. Enter a new ID (for example, `gpt-work`), then **Create profile & sign in → Open OpenAI sign-in**. Verify the selected account on OpenAI's page. Codex owns the browser callback and credentials. Keep the console open while it confirms the account and checks quota. Sign-ins are sequential, expire after five minutes, and never overwrite the default account. After a refresh, use **View sign-in** to check or cancel a pending login. For a remote host use the native terminal login below instead.
+
+Select **Choose model & route** after approval, or **Add route** on a connected account. The suggested `account-id/model` alias targets just that registration. Use a unique alias to keep it separate. Saving an enabled route opens **Integration & plugins** with the base URL, model alias and a copyable Responses request. Set `CLIWEAVE_KEY` in the calling client from the instance's `client.key` (default `~/.local/share/cliweave/client.key`), not `management.key`. No inference is sent when copying. Removing a profile registration does not delete credentials or its directory.
+
+Management-key endpoints: `POST /v0/management/accounts/{id}/login` with `{}` starts official browser sign-in only for an unused, separate, managed Codex profile. Follow the private authorization URL locally; never share it. `GET` or `DELETE` the same path with `/{session_id}` appended to check or cancel. Check `/check` and `/quota` after authentication. Neither a login nor a catalog proves successful inference. This does not change provider limits or mask devices.
+
 ```bash
 # Create an empty isolated native directory, then sign in through the official client.
 cliweave account add work-codex --provider codex --isolated

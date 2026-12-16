@@ -92,12 +92,67 @@ async def native_models(account):
 
 
 def install_management(app, store, error):
+    from importlib.metadata import PackageNotFoundError, distribution
+    from pathlib import Path
+
+    from fastapi.responses import JSONResponse
+    from .codex_auth import CodexAuth
+    from .official_auth import AuthFlowError
+
+    try:
+        plugins = sorted({ep.group for ep in distribution('cliweave').entry_points if ep.group.endswith('_backends')})
+    except PackageNotFoundError:
+        plugins = []  # 未安装的源码树没有可供宿主发现的入口。
     check_lock = asyncio.Semaphore(1)
+    signin = CodexAuth()
+    app.state.codex_signin = signin
+    owner = None
+
+    def managed_profile(provider, account_id, directory):
+        expected = store.home / 'profiles' / account_id
+        return (provider == 'codex' and directory is not None and Path(directory) == expected
+                and expected.resolve() == expected and expected.is_dir())
+
+    def pending():
+        return signin.lock.locked() or any(s.phase == 'waiting' for s in signin.sessions.values())
+
+    def require_idle(ids):
+        if owner in ids and pending():
+            raise error(409, 'login_pending', 'Finish or cancel sign-in before changing this account.')
+
+    @app.post('/v0/management/accounts/{account_id}/login')
+    async def start_signin(account_id: str, request: Request):
+        nonlocal owner
+        if await body(request):
+            raise error(400, 'invalid_request_error', 'Send an empty JSON object. Credentials are not accepted.')
+        account = mutate(store.account, account_id)
+        if not managed_profile(account.provider, account.id, account.directory):
+            raise error(409, 'profile_required', 'Create a separate Codex profile. Default and external directories cannot be changed here.')
+        if any(r['account_id'] == account_id for r in store.routes()):
+            raise error(409, 'profile_in_use', 'This profile already has routes. Add a separate profile instead.')
+        if pending():
+            raise error(409, 'login_pending', 'Another sign-in is active. Finish or cancel it first.')
+        owner = account_id
+        try:
+            row = await signin.start(account=account)
+        except AuthFlowError as exc:
+            raise error(exc.status, 'login_failed', str(exc)) from exc
+        return JSONResponse({'id': row['id'], 'authorization_url': row['authorization_url']},
+                            headers={'Cache-Control': 'no-store'})
+
+    @app.get('/v0/management/accounts/{account_id}/login/{session_id}')
+    @app.delete('/v0/management/accounts/{account_id}/login/{session_id}')
+    async def signin_status(account_id: str, session_id: str, request: Request):
+        if account_id != owner or signin.lock.locked():
+            raise error(404, 'login_not_found', 'No matching sign-in session.')
+        try:
+            row = await signin.cancel(session_id) if request.method == 'DELETE' else signin.get(session_id)
+        except AuthFlowError as exc:
+            raise error(exc.status, 'login_not_found', str(exc)) from exc
+        return JSONResponse({'phase': row['phase'], 'error': row['error']}, headers={'Cache-Control': 'no-store'})
 
     @app.get("/", include_in_schema=False)
     async def console():
-        from pathlib import Path
-
         from fastapi.responses import HTMLResponse
         return HTMLResponse(Path(__file__).with_name("web").joinpath("console.html").read_text(encoding="utf-8"), headers={
             "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
@@ -136,7 +191,12 @@ def install_management(app, store, error):
 
     @app.get("/v0/management/accounts")
     async def accounts():
-        return {"data": store.accounts()}
+        data = store.accounts()
+        for row in data:
+            row['managed_codex'] = managed_profile(row['provider'], row['id'], row['directory'])
+            if row['id'] == owner:
+                row['pending_login'] = next((s.id for s in signin.sessions.values() if s.phase == 'waiting'), None)
+        return {"data": data}
 
     @app.post("/v0/management/accounts")
     async def add(request: Request):
@@ -173,6 +233,7 @@ def install_management(app, store, error):
 
     @app.delete("/v0/management/accounts/{account_id}")
     async def remove(account_id: str):
+        require_idle([account_id])
         mutate(store.remove, account_id)
         return {"removed": True, "native_credentials_deleted": False}
 
@@ -203,6 +264,8 @@ def install_management(app, store, error):
         row = await body(request)
         if set(row) != {"ids", "action"}:
             raise error(400, "invalid_request_error", "Bulk operations require ids and action")
+        if row['action'] == 'remove' and isinstance(row['ids'], list):
+            require_idle(row['ids'])
         return mutate(store.bulk, row["ids"], row["action"])
 
     @app.post("/v0/management/accounts/{account_id}/quota")
@@ -254,6 +317,7 @@ def install_management(app, store, error):
         row = await body(request)
         if set(row) - {"alias", "account_id", "model", "enabled"}:
             raise error(400, "invalid_request_error", "Model route contains unknown fields")
+        require_idle([row.get('account_id')])
         mutate(store.route, row.get("alias"), row.get("account_id"), row.get("model"), row.get("enabled", True))
         return {"configured": True}
 
@@ -270,12 +334,13 @@ def install_management(app, store, error):
     @app.get("/v0/management/capabilities")
     async def capabilities():
         return {"backends": ["claude", "codex", "agy"], "protocols": ["messages", "responses", "chat.completions"],
+                "managed_sign_in": {"codex": "official_browser"},
                 "client_tools": True, "custom_tools": "Responses supports plain-text input only; grammar requests are rejected before startup",
                 "native_sampling_controls": False, "strict_tool_generation": False,
                 "custom_grammar": False, "async_tool_results": False, "merged_readonly_question": True,
                 "multimodal": False, "previous_response_id": True, "response_history_storage": "bounded_memory_visible_only", "websocket": False,
                 "supports_websocket": False, "supports_multimodal": False, "independent_deployment": True,
-                "plugins": ["orchestra.native_backends", "cliweave.model_backends"], "plugin_api_version": "1",
+                "plugins": plugins, "plugin_api_version": "1",
                 "features": ["Bulk account management", "Native quota observations and reset times", "Local-only state reset", "Faithful SSE deltas and cache usage", "Read-only side-question isolation"],
                 "provider_quota_reset_supported": False,
                 "quota_sources": {"codex": "account/rateLimits/read", "claude": "native rate_limit_event", "agy": "native usage (default profile only)"},

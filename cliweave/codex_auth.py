@@ -124,7 +124,7 @@ class _Login:
     login_id: str = field(repr=False)
     rpc: CodexRPC = field(repr=False)
     directory: object = field(repr=False)
-    authorization_url: str | None = None
+    authorization_url: str | None = field(default=None, repr=False)
     user_code: str | None = field(default=None, repr=False)
     phase: str = "waiting"
     error: str | None = None
@@ -157,7 +157,7 @@ class CodexAuth:
                 if rpc:
                     await rpc.close()
 
-    async def start(self, *, device=False):
+    async def start(self, *, device=False, account=None):
         async with self.lock:
             if any(row.phase == "waiting" for row in self.sessions.values()):
                 raise AuthFlowError(409, "A Codex sign-in is already in progress; complete or cancel it")
@@ -168,15 +168,26 @@ class CodexAuth:
             directory = tempfile.TemporaryDirectory(prefix="cliweave-codex-login-")
             rpc = None
             try:
-                rpc = CodexRPC(prepare_codex_session("codex-official", directory.name))
+                if account is None:
+                    session = prepare_codex_session("codex-official", directory.name)
+                else:
+                    from .quotas import prepare_account_session
+                    if account.provider != "codex" or not account.directory:
+                        raise ValueError("Expected a separate Codex profile")
+                    session = prepare_account_session(account, directory.name)
+                rpc = CodexRPC(session)
                 await rpc.connect()
+                if account is not None:
+                    current = await rpc.request("account/read", {"refreshToken": False})
+                    if "account" not in current or current["account"] is not None:
+                        raise AuthFlowError(409, "Profile is not confirmed empty. Check authentication or add a new profile.")
                 kind = "chatgptDeviceCode" if device else "chatgpt"
                 result = await rpc.request("account/login/start", {"type": kind}, timeout=30)
                 url = result.get("verificationUrl" if device else "authUrl")
                 parsed = urlsplit(url) if isinstance(url, str) else None
                 login_id, code = result.get("loginId"), result.get("userCode")
                 if (result.get("type") != kind or not isinstance(login_id, str) or not login_id
-                        or parsed is None or parsed.scheme != "https"
+                        or parsed is None or parsed.scheme != "https" or "\\" in url or "@" in parsed.netloc
                         or parsed.hostname not in {"auth.openai.com", "chatgpt.com", "auth0.openai.com"}
                         or parsed.username or parsed.password or parsed.port not in {None, 443}
                         or (device and (not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9-]{4,64}", code)))):
@@ -194,7 +205,9 @@ class CodexAuth:
                 if rpc:
                     await rpc.close()
                 directory.cleanup()
-                raise AuthFlowError(409, "Codex sign-in failed to start; check client version and organization policy. Channels will not be switched automatically") from exc
+                if isinstance(exc, AuthFlowError):
+                    raise
+                raise AuthFlowError(409, "Codex sign-in failed to start; check installation, version and organization policy. No account switch was attempted.") from exc
 
     def _get(self, session_id):
         if session_id not in self.sessions:
@@ -207,12 +220,16 @@ class CodexAuth:
     async def _wait_login(self, row):
         while True:
             notice = await row.rpc.notifications.get()
+            if row.phase != "waiting":
+                return
             if notice is None:
                 raise ValueError("Authentication connection ended unexpectedly")
             if isinstance(notice, dict) and notice.get("loginId") == row.login_id:
                 if notice.get("success") is not True or notice.get("error") is not None:
                     raise ValueError("Official authentication was unsuccessful")
                 status = _public_status(await row.rpc.request("account/read", {"refreshToken": False}))
+                if row.phase != "waiting":
+                    return
                 row.authentication_status = status["authentication_status"]
                 row.phase = "authenticated" if status["status"] == "authenticated" else "failed"
                 if row.phase == "failed":
@@ -227,11 +244,12 @@ class CodexAuth:
         except asyncio.CancelledError:
             row.phase = "cancelled"
         except (OSError, ValueError):
-            row.phase, row.error = "failed", "Codex sign-in success is unconfirmed; no fallback to other authentication channels"
+            if row.phase == "waiting":
+                row.phase, row.error = "failed", "Codex sign-in success is unconfirmed; no fallback to other authentication channels"
         finally:
+            row.authorization_url = row.user_code = None
             await row.rpc.close()
             row.directory.cleanup()
-            row.authorization_url = row.user_code = None
 
     async def cancel(self, session_id):
         row = self._get(session_id)
@@ -239,9 +257,11 @@ class CodexAuth:
             row.phase = "cancelled"
             with contextlib.suppress(OSError, ValueError, asyncio.TimeoutError):
                 await row.rpc.request("account/login/cancel", {"loginId": row.login_id}, timeout=2)
-            row.task.cancel()
+            # 唤醒等待者而不是取消清理中的任务，避免遗留 app-server 子进程。
+            with contextlib.suppress(asyncio.QueueFull):
+                row.rpc.notifications.put_nowait(None)
         if row.task:
-            await row.task
+            await asyncio.shield(row.task)
         return row.public()
 
     async def close(self):

@@ -301,6 +301,16 @@ td strong { color: var(--ink); }
 .form-error { min-height: 20px; margin: 15px 0 0; color: var(--red); font-size: 12px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; border-top: 1px solid var(--line); margin-top: 12px; padding-top: 17px; }
 .compact-modal { max-width: 470px; }
+.profile-actions, .profile-label { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.profile-label { padding: 10px 0; border-block: 1px solid var(--line); color: var(--ink-soft); overflow-wrap: anywhere; }
+.profile-label strong { color: var(--ink); font-family: ui-monospace, monospace; }
+#signin-link { display: inline-flex; align-items: center; text-decoration: none; }
+#signin-modal { width: min(100% - 28px, 490px); }
+#signin-error:empty { display: none; }
+.account-card-head { flex-wrap: wrap; }
+.account-card-head .account-actions { max-width: 100%; }
+#api-example { white-space: pre-wrap; overflow-wrap: anywhere; }
+#api-alias { width: 100%; min-width: 0; }
 .confirm-warning { border: 1px solid color-mix(in srgb, var(--amber) 40%, var(--line)); border-radius: 7px; background: var(--amber-soft); margin: 12px 0 3px; padding: 10px 12px; color: var(--amber); font-size: 12px; }
 
 @media (max-width: 1050px) {

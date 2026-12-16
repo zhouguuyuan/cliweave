@@ -119,7 +119,7 @@ M1667 -210Q1648 -210 1633 -195Q1619 -180 1612 -153Q1636 -157 1651 -161Q1666 -165
         <section class="tab-panel" id="accounts" role="tabpanel" aria-labelledby="tab-accounts" hidden>
           <div class="section-intro">
             <div><p>Register, check, and schedule native accounts. Removing a registration preserves native credentials.</p></div>
-            <button class="button button-primary" type="button" id="add-account-button">Add account</button>
+            <div class="profile-actions"><button class="button button-quiet" type="button" id="add-account-button">Add account</button><button class="button button-primary" type="button" id="add-chatgpt">Add ChatGPT account</button></div>
           </div>
           <div class="filter-bar" aria-label="Account filters">
             <label class="search-field" for="account-search"><span class="sr-only">Search accounts</span><span aria-hidden="true">⌕</span><input id="account-search" type="search" placeholder="Search IDs, tags, or directories"></label>
@@ -166,10 +166,17 @@ M1667 -210Q1648 -210 1633 -195Q1619 -180 1612 -153Q1636 -157 1651 -161Q1666 -165
           <div class="section-intro"><div><p>Integration endpoints use this instance's origin; plugin boundaries remain explicit.</p></div></div>
           <div class="content-grid integration-grid">
             <article class="surface-panel integration-card"><h3>Instance endpoints</h3><p class="muted">Configure clients with this origin. Do not use the management key for inference requests.</p><dl class="endpoint-list"><div><dt>Messages</dt><dd id="messages-url">Available after connecting</dd></div><div><dt>Responses</dt><dd id="responses-url">Available after connecting</dd></div><div><dt>Chat Completions</dt><dd id="chat-url">Available after connecting</dd></div></dl></article>
-            <article class="surface-panel integration-card"><h3>Frontend CLI usage</h3><p class="muted">Configured routes supply model aliases. Sign in to accounts in the native terminal.</p><pre class="code-block">cliweave front --client claude --model &lt;alias&gt; --cwd /path/to/project
+            <article class="surface-panel integration-card"><h3>OpenAI-compatible API</h3>
+              <p class="muted">Set CLIWEAVE_KEY to the contents of this instance’s client.key file. Never use management.key here. Sending the example consumes native quota.</p>
+              <label>Base URL<input id="api-base" readonly></label>
+              <label>Model alias<select id="api-alias"></select></label>
+              <pre class="code-block" id="api-example"></pre>
+              <div class="profile-actions"><button class="button button-quiet" id="copy-api-base" type="button">Copy base URL</button><button class="button button-quiet" id="copy-api-example" type="button">Copy cURL</button></div>
+            </article>
+            <article class="surface-panel integration-card"><h3>Frontend CLI usage</h3><p class="muted">Use an enabled route alias. Add a ChatGPT profile in Accounts, or sign in through the native terminal.</p><pre class="code-block">cliweave front --client claude --model &lt;alias&gt; --cwd /path/to/project
 cliweave front --client codex --model &lt;alias&gt; --cwd /path/to/project</pre></article>
             <article class="surface-panel integration-card"><h3>Plugins and standalone deployment</h3><div id="integration-capabilities" class="capability-list"><p class="empty-state">Connect to view backend details.</p></div></article>
-            <article class="surface-panel integration-card boundary-card"><h3>Unsupported capabilities</h3><ul class="boundary-list"><li>WebSocket sessions</li><li>Multimodal input, including images, audio, and video</li><li>Provider sign-in or token import in the browser</li><li>Hidden state migration across processes</li></ul></article>
+            <article class="surface-panel integration-card boundary-card"><h3>Unsupported capabilities</h3><ul class="boundary-list"><li>WebSocket sessions</li><li>Multimodal input, including images, audio, and video</li><li>Provider password or token import</li><li>Hidden state migration across processes</li></ul></article>
           </div>
         </section>
 
@@ -185,10 +192,31 @@ cliweave front --client codex --model &lt;alias&gt; --cwd /path/to/project</pre>
     <form class="modal-card" id="account-form" method="dialog">
       <div class="modal-heading"><div><h2 id="account-modal-title">Add account</h2></div><button class="icon-button modal-close" type="button" data-close-modal="account-modal" aria-label="Close">×</button></div>
       <p class="modal-description" id="account-modal-description">Register a reference to a native directory without reading or copying its tokens.</p>
-      <div class="modal-fields"><label for="account-id">Account ID<input id="account-id" name="id" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,95}" placeholder="e.g. work-codex"></label><label for="account-provider">Client<select id="account-provider" name="provider"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="agy">agy</option></select></label><label class="full-field" for="account-directory">Existing native configuration directory<input id="account-directory" name="directory" placeholder="Leave blank for an isolated or default directory"><small>Use an absolute path, or leave blank and select the option below to create an isolated directory.</small></label><label class="check-field full-field"><input id="account-isolated" name="isolated" type="checkbox"><span>Create an isolated native directory</span></label><label class="full-field" for="account-label">Display name (optional)<input id="account-label" name="label" placeholder="e.g. Work account"></label><label class="full-field" for="account-tags">Tags (optional)<input id="account-tags" name="tags" placeholder="e.g. work, long-context"></label><div class="edit-only-fields full-field" id="edit-only-fields" hidden><div class="inline-fields"><label for="account-priority">Priority<span class="field-hint">-100 to 100</span><input id="account-priority" name="priority" type="number" min="-100" max="100" step="1"></label><label for="account-weight">Weight<span class="field-hint">1 to 100</span><input id="account-weight" name="weight" type="number" min="1" max="100" step="1"></label></div><label class="check-field"><input id="account-enabled" name="enabled" type="checkbox"><span>Eligible for new turns</span></label></div></div>
+      <div class="modal-fields"><label for="account-id">Account ID<input id="account-id" name="id" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,95}" placeholder="e.g. work-codex"></label><label for="account-provider">Client<select id="account-provider" name="provider"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="agy">agy</option></select></label><label class="full-field" for="account-directory">Existing native configuration directory<input id="account-directory" name="directory" placeholder="Leave blank for an isolated or default directory"><small>Uncheck the option below to use an existing absolute path or leave blank for the native default.</small></label><label class="check-field full-field"><input id="account-isolated" name="isolated" type="checkbox"><span>Create an isolated native directory</span></label><label class="full-field" for="account-label">Display name (optional)<input id="account-label" name="label" placeholder="e.g. Work account"></label><label class="full-field" for="account-tags">Tags (optional)<input id="account-tags" name="tags" placeholder="e.g. work, long-context"></label><div class="edit-only-fields full-field" id="edit-only-fields" hidden><div class="inline-fields"><label for="account-priority">Priority<span class="field-hint">-100 to 100</span><input id="account-priority" name="priority" type="number" min="-100" max="100" step="1"></label><label for="account-weight">Weight<span class="field-hint">1 to 100</span><input id="account-weight" name="weight" type="number" min="1" max="100" step="1"></label></div><label class="check-field"><input id="account-enabled" name="enabled" type="checkbox"><span>Eligible for new turns</span></label></div></div>
       <p class="form-error" id="account-form-error" role="alert"></p>
       <div class="modal-actions"><button class="button button-quiet" type="button" data-close-modal="account-modal">Cancel</button><button class="button button-primary" type="submit" id="account-submit">Register account</button></div>
     </form>
+  </dialog>
+
+  <dialog class="modal" id="signin-modal" aria-labelledby="signin-title">
+    <div class="modal-card">
+      <div class="modal-heading"><h2 id="signin-title">Connect ChatGPT</h2><button class="icon-button modal-close" type="button" data-close-modal="signin-modal" aria-label="Close">×</button></div>
+      <p class="modal-description">This account uses its own Codex profile. Your default sign-in stays unchanged. Check which ChatGPT account is selected before approving on OpenAI’s site.</p>
+      <form id="signin-form">
+        <label>Account ID<input id="signin-id" required maxlength="96" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,95}" placeholder="e.g. gpt-work" autocomplete="off"></label>
+        <div class="modal-actions"><button class="button button-primary" id="signin-start">Create profile &amp; sign in</button></div>
+      </form>
+      <div id="signin-progress" hidden>
+        <div class="profile-label"><span>Codex</span><strong id="signin-account"></strong></div>
+        <p class="modal-description" id="signin-state" role="status"></p>
+        <div class="profile-actions">
+          <a class="button button-primary" id="signin-link" target="_blank" rel="noreferrer noopener" hidden>Open OpenAI sign-in ↗</a>
+          <button class="button button-quiet" type="button" id="signin-cancel" hidden>Cancel sign-in</button>
+          <button class="button button-primary" type="button" id="signin-route" hidden>Choose model &amp; route</button>
+        </div>
+      </div>
+      <p class="form-error" role="alert" id="signin-error"></p>
+    </div>
   </dialog>
 
   <dialog class="modal" id="route-modal" aria-labelledby="route-modal-title">

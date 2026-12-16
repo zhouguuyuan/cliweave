@@ -83,7 +83,10 @@ async function run(task, button) {
   try {
     await task();
   } catch (error) {
-    statusMessage(error instanceof Error ? error.message : 'Operation failed.', true);
+    const message = error instanceof Error ? error.message : 'Operation failed.';
+    const field = button?.closest('dialog[open]')?.querySelector('.form-error');
+    if (field) field.textContent = message;
+    else statusMessage(message, true);
   } finally {
     setBusy(button, false);
   }
@@ -255,7 +258,8 @@ function renderAccountCard(account) {
     createActionButton('Check authentication', 'check-account', account.id),
     createActionButton('Edit', 'edit-account', account.id),
     createActionButton('Clear state', 'reset-state', account.id),
-    createActionButton('Native sign-in command', 'login-account', account.id),
+    createActionButton(account.pending_login ? 'View sign-in' : canSignIn(account) ? 'Sign in with ChatGPT' : 'Native sign-in command', 'login-account', account.id),
+    createActionButton('Add route', 'profile-route', account.id),
   );
   head.append(actions);
   card.append(head);
@@ -690,6 +694,21 @@ function renderIntegration() {
   setText('#messages-url', `${origin}/v1/messages`);
   setText('#responses-url', `${origin}/v1/responses`);
   setText('#chat-url', `${origin}/v1/chat/completions`);
+  $('#api-base').value = `${origin}/v1`;
+  const select = $('#api-alias');
+  const previous = select.value;
+  const enabled = new Set(state.accounts.filter(a => a.enabled).map(a => a.id));
+  const aliases = new Set(state.routes.filter(r => r.enabled && enabled.has(r.account_id)).map(r => r.alias));
+  select.replaceChildren(...Array.from(aliases, alias => new Option(alias, alias)));
+  if (aliases.has(previous)) select.value = previous;
+  renderExample();
+}
+
+function renderExample() {
+  const model = $('#api-alias').value;
+  $('#copy-api-example').disabled = !model;
+  const payload = JSON.stringify({model, input: 'Reply only OK'});
+  setText('#api-example', model ? `curl -sS '${$('#api-base').value}/responses' \\\n  -H "Authorization: Bearer $CLIWEAVE_KEY" \\\n  -H 'Content-Type: application/json' \\\n  -d '${payload}'` : 'Connect and add an enabled model route first.');
 }
 
 function renderAll() {
@@ -741,6 +760,8 @@ async function loadData() {
 }
 
 function clearLocalState() {
+  clearSignIn();
+  closeModal('signin-modal');
   state.connectionGeneration += 1;
   state.key = '';
   state.connected = false;
@@ -773,6 +794,119 @@ function closeModal(id) {
   else modal.removeAttribute('open');
 }
 
+function canSignIn(account) {
+  return account.managed_codex && account.authentication !== 'authenticated' && !state.routes.some(r => r.account_id === account.id);
+}
+
+let signIn = null;
+
+function clearSignIn() {
+  clearTimeout(signIn?.timer);
+  signIn = null;
+  $('#signin-link').removeAttribute('href');
+  $('#signin-link').hidden = $('#signin-cancel').hidden = $('#signin-route').hidden = true;
+  setText('#signin-error', '');
+  setText('#signin-state', '');
+}
+
+function showSignIn(account) {
+  clearSignIn();
+  $('#signin-form').hidden = Boolean(account);
+  $('#signin-progress').hidden = !account;
+  $('#signin-id').value = '';
+  openModal('signin-modal');
+  if (account) void beginSignIn(account.id, false, account.pending_login);
+  else $('#signin-id').focus();
+}
+
+async function beginSignIn(id, create, pending) {
+  const flow = {id, path: `/accounts/${encodeURIComponent(id)}/login`};
+  signIn = flow;
+  $('#signin-start').disabled = true;
+  setText('#signin-error', '');
+  try {
+    if (create) {
+      await api('/accounts', 'POST', {id, provider: 'codex', isolated: true});
+      await loadData();
+      if (signIn !== flow) return;
+    }
+    $('#signin-form').hidden = true;
+    $('#signin-progress').hidden = false;
+    setText('#signin-account', id);
+    setText('#signin-state', 'Waiting for the official Codex client…');
+    if (pending) {
+      flow.path += `/${pending}`;
+    } else {
+      const started = await api(flow.path, 'POST', {});
+      flow.path += `/${started.id}`;
+      if (signIn !== flow) {
+        await api(flow.path, 'DELETE');
+        return;
+      }
+      $('#signin-link').href = started.authorization_url;
+      $('#signin-link').hidden = false;
+    }
+    $('#signin-cancel').hidden = false;
+    setText('#signin-state', pending ? 'Finish in the open OpenAI tab, or cancel to start again.' : 'Open the official page on this computer. Return here after approval. The session expires in five minutes.');
+    await pollSignIn(flow);
+  } catch (err) {
+    if (signIn !== flow) return;
+    setText('#signin-state', 'Sign-in not completed. The profile was not removed.');
+    setText('#signin-error', err.message);
+  } finally {
+    $('#signin-start').disabled = false;
+  }
+}
+
+async function pollSignIn(flow) {
+  try {
+    const result = await api(flow.path);
+    if (signIn !== flow || flow.cancelling) return;
+    if (result.phase === 'waiting') {
+      flow.timer = setTimeout(() => pollSignIn(flow), 1800);
+      return;
+    }
+    $('#signin-link').removeAttribute('href');
+    $('#signin-link').hidden = $('#signin-cancel').hidden = true;
+    if (result.phase !== 'authenticated') {
+      setText('#signin-state', result.error || `Sign-in ${result.phase}.`);
+      await loadData();
+      return;
+    }
+    setText('#signin-state', 'Approval received. Checking this profile…');
+    const base = `/accounts/${encodeURIComponent(flow.id)}`;
+    const checked = await api(`${base}/check`, 'POST');
+    if (checked.status !== 'authenticated') throw new Error('Codex did not confirm this profile. Check authentication again.');
+    await api(`${base}/quota`, 'POST');
+    await loadData();
+    if (signIn !== flow) return;
+    const account = state.accounts.find(a => a.id === flow.id);
+    setText('#signin-state', `Authenticated. ${quotaSummary(account?.quota)[0]}. Choose a model to make it available over the API.`);
+    $('#signin-route').hidden = !account?.enabled;
+  } catch (err) {
+    if (signIn === flow) {
+      setText('#signin-state', 'Could not confirm the latest status. Refresh Accounts and check authentication.');
+      setText('#signin-error', err.message);
+    }
+  }
+}
+
+async function cancelSignIn() {
+  const flow = signIn;
+  if (!flow) return;
+  flow.cancelling = true;
+  clearTimeout(flow.timer);
+  try {
+    const result = await api(flow.path, 'DELETE');
+    if (signIn !== flow) return;
+    closeModal('signin-modal');
+    await loadData();
+    statusMessage(`Sign-in ${result.phase}. The profile is still registered.`);
+  } catch (err) {
+    if (signIn === flow) setText('#signin-error', err.message);
+  }
+}
+
 function fillAccountForm(account) {
   const form = $('#account-form');
   state.editingAccountId = account ? account.id : null;
@@ -783,12 +917,12 @@ function fillAccountForm(account) {
   $('#edit-only-fields').hidden = !account;
   $('#account-id').disabled = Boolean(account);
   $('#account-provider').disabled = Boolean(account);
-  $('#account-directory').disabled = Boolean(account);
+  $('#account-directory').disabled = true;
   $('#account-isolated').disabled = Boolean(account);
   $('#account-id').value = account ? account.id : '';
   $('#account-provider').value = account ? account.provider : 'claude';
   $('#account-directory').value = account && hasValue(account.directory) ? account.directory : '';
-  $('#account-isolated').checked = false;
+  $('#account-isolated').checked = !account;
   $('#account-label').value = account && hasValue(account.label) ? account.label : '';
   $('#account-tags').value = account && Array.isArray(account.tags) ? account.tags.join(', ') : '';
   $('#account-priority').value = account && isNumber(account.priority) ? account.priority : '';
@@ -856,20 +990,26 @@ async function submitAccountForm(event) {
   if (!state.connected) error.textContent = 'Operation failed. Check the management key and service status.';
 }
 
-function openRouteForm() {
+function openRouteForm(id = '') {
+  if (id && !state.accounts.some(a => a.id === id && a.enabled)) {
+    statusMessage('Enable the selected account before adding a route.', true);
+    return;
+  }
   $('#route-form').reset();
   $('#route-form-error').textContent = '';
   $('#native-models').replaceChildren();
-  syncRouteAccountOptions('');
+  syncRouteAccountOptions(id);
   $('#route-enabled').checked = true;
   openModal('route-modal');
   $('#route-alias').focus();
+  if (id) $('#discover-models').click();
 }
 
 async function discoverModels(button) {
   const accountId = $('#route-account').value;
   if (!accountId) throw new Error('Register and select an account first.');
   const payload = await api(`/accounts/${encodeURIComponent(accountId)}/models`);
+  if ($('#route-account').value !== accountId || !$('#route-modal').open) return;
   const models = Array.isArray(payload.data) ? payload.data : [];
   const list = $('#native-models');
   list.replaceChildren();
@@ -880,8 +1020,19 @@ async function discoverModels(button) {
     list.append(option);
   });
   const defaultModel = models.find(model => model && model.default === true) || models[0];
-  if (defaultModel && hasValue(defaultModel.id)) $('#route-model').value = defaultModel.id;
+  if (defaultModel && hasValue(defaultModel.id)) {
+    $('#route-model').value = defaultModel.id;
+    suggestAlias();
+  } else $('#route-form-error').textContent = 'No models returned. Check sign-in and the native CLI.';
   statusMessage(models.length ? `Read ${models.length} native model catalog entries. This does not verify quota or successful generation.` : 'The native catalog returned no models.');
+}
+
+function suggestAlias() {
+  const alias = $('#route-alias');
+  if (alias.value && alias.value !== alias.dataset.suggestion) return;
+  const model = $('#route-model').value.trim();
+  alias.value = model ? `${$('#route-account').value}/${model}` : '';
+  alias.dataset.suggestion = alias.value;
 }
 
 async function submitRouteForm(event) {
@@ -894,10 +1045,17 @@ async function submitRouteForm(event) {
     model: $('#route-model').value.trim(),
     enabled: $('#route-enabled').checked,
   };
+  if (state.routes.some(r => r.alias === body.alias && r.account_id !== body.account_id) &&
+      !window.confirm('This alias is shared. New requests may go to different accounts. Use a unique alias for account-specific routing. Share it?')) return;
   await run(async () => {
     await api('/routes', 'POST', body);
     closeModal('route-modal');
     await loadData();
+    if (body.enabled) {
+      $('#api-alias').value = body.alias;
+      renderExample();
+      switchTab('integrate');
+    }
     statusMessage('Model route saved.');
   }, event.submitter);
 }
@@ -999,7 +1157,11 @@ function accountAction(action, id) {
     await loadData();
   }, accountButton(action, id));
   if (action === 'edit-account') fillAccountForm(account);
-  if (action === 'login-account') statusMessage(`Run cliweave account login ${id} in a terminal. Provider sign-in is not performed in the browser.`);
+  if (action === 'profile-route') openRouteForm(id);
+  if (action === 'login-account') {
+    if (canSignIn(account) || account.pending_login) showSignIn(account);
+    else statusMessage(`Run cliweave account login ${id} in a terminal. To add a different ChatGPT account, use Add ChatGPT account.`);
+  }
   if (action === 'reset-state') openConfirm({ title: 'Clear local state', message: `Clear local errors, cooldowns, and route rotation counters for account ${id}?`, warning: 'Provider quotas are not reset and disabled accounts remain disabled.', action: async () => {
     await api('/accounts/bulk', 'POST', { ids: [id], action: 'reset_state' });
     await loadData();
@@ -1095,9 +1257,43 @@ function bindEvents() {
   $$('[data-tab-jump]').forEach(button => button.addEventListener('click', () => switchTab(button.dataset.tabJump)));
   $('#add-account-button').addEventListener('click', () => fillAccountForm(null));
   $('#account-form').addEventListener('submit', submitAccountForm);
-  $('#add-route-button').addEventListener('click', openRouteForm);
+  $('#account-isolated').addEventListener('change', event => {
+    $('#account-directory').disabled = event.target.checked;
+  });
+  $('#add-chatgpt').addEventListener('click', () => showSignIn(null));
+  $('#signin-form').addEventListener('submit', event => {
+    event.preventDefault();
+    void beginSignIn($('#signin-id').value.trim(), true);
+  });
+  $('#signin-modal').addEventListener('close', () => {
+    const pending = !$('#signin-cancel').hidden;
+    clearSignIn();
+    if (state.connected && pending) void run(loadData);
+  });
+  $('#signin-cancel').addEventListener('click', event => run(cancelSignIn, event.currentTarget));
+  $('#signin-route').addEventListener('click', () => {
+    const id = signIn.id;
+    closeModal('signin-modal');
+    openRouteForm(id);
+  });
+  $('#api-alias').addEventListener('change', renderExample);
+  for (const [selector, source] of [['#copy-api-base', '#api-base'], ['#copy-api-example', '#api-example']]) {
+    $(selector).addEventListener('click', event => run(async () => {
+      await navigator.clipboard.writeText($(source).value || $(source).textContent);
+      statusMessage('Copied. No credentials included.');
+    }, event.currentTarget));
+  }
+  $('#add-route-button').addEventListener('click', () => openRouteForm());
+  $('#route-account').addEventListener('change', () => {
+    $('#native-models').replaceChildren();
+    $('#route-model').value = $('#route-alias').value = $('#route-form-error').textContent = '';
+  });
+  $('#route-model').addEventListener('input', suggestAlias);
   $('#route-form').addEventListener('submit', submitRouteForm);
-  $('#discover-models').addEventListener('click', event => run(() => discoverModels(event.currentTarget), event.currentTarget));
+  $('#discover-models').addEventListener('click', event => run(async () => {
+    $('#route-form-error').textContent = '';
+    try { await discoverModels(); } catch (err) { $('#route-form-error').textContent = err.message; }
+  }, event.currentTarget));
   $('#confirm-form').addEventListener('submit', submitConfirm);
   $$('[data-close-modal]').forEach(button => button.addEventListener('click', () => closeModal(button.dataset.closeModal)));
   $('#select-visible').addEventListener('click', () => {

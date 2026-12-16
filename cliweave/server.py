@@ -161,6 +161,8 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
         try:
             yield
         finally:
+            if store is not None:
+                await app.state.codex_signin.close()
             await asyncio.gather(*(remove(k, s) for k, (s, _) in list(sessions.items())))
 
     app = FastAPI(title="CliWeave", lifespan=lifespan)
