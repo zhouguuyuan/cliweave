@@ -1,4 +1,4 @@
-"""Codex 原生连接绑定；不读取认证文件，不修改权限、规则或共享配置。"""
+"""Native Codex connection binding; preserves authentication files, permissions, rules, and shared configuration."""
 from __future__ import annotations
 
 import json
@@ -26,22 +26,22 @@ class CodexSession:
 
 def prepare_codex_session(channel: str, cwd: str, model: str | None = None) -> CodexSession:
     if channel == "codex-gateway":
-        raise ValueError("codex-gateway 是 Orchestra API 绑定，CliWeave 只支持原生 Codex 渠道")
+        raise ValueError("codex-gateway is an Orchestra API binding; CliWeave supports only native Codex channels")
     if channel not in {"codex-official", "codex-native"}:
-        raise ValueError("未知 Codex 渠道")
+        raise ValueError("Unknown Codex channel")
     workspace = Path(cwd).expanduser().resolve()
     if not workspace.is_dir():
-        raise ValueError("--cwd 必须是存在的项目目录")
+        raise ValueError("--cwd must point to an existing project directory")
     executable = shutil.which("codex")
     if executable is None:
-        raise ValueError("未找到官方 Codex CLI；请先安装并确保 codex 在 PATH 中")
+        raise ValueError("Official Codex CLI not found; install it and ensure codex is on PATH")
     if model is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", model):
-        raise ValueError("Codex 模型须为安全标识，不接受空白或命令参数")
+        raise ValueError("Codex model must be a safe identifier without whitespace or command arguments")
     environment = dict(os.environ)
     overrides = ()
     if channel == "codex-official":
-        # 顶层覆盖保留原生权限与 managed requirements；不使用 ignore-user-config/rules。
-        # Codex 原生 ChatGPT 登录由客户端自己读取/刷新，绝不转换为通用 API。
+        # Top-level overrides preserve native permissions and managed requirements; do not use ignore-user-config/rules.
+        # The client reads and refreshes native Codex ChatGPT sign-in; never convert it to a generic API.
         for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL"):
             environment.pop(key, None)
         binding = {
@@ -49,7 +49,7 @@ def prepare_codex_session(channel: str, cwd: str, model: str | None = None) -> C
             "openai_base_url": "https://chatgpt.com/backend-api/codex",
             "chatgpt_base_url": "https://chatgpt.com/backend-api/",
             "forced_login_method": "chatgpt",
-            # openai 是新版客户端保留的内置 provider，不能创建同名自定义表。
+            # openai is a reserved built-in provider in newer clients; do not create a custom table with the same name.
         }
         overrides = tuple(f"{key}={json.dumps(value)}" for key, value in binding.items())
     return CodexSession(channel, str(workspace), model, executable, environment, overrides)
@@ -59,10 +59,10 @@ def codex_arguments(session: CodexSession, *, login: bool = False, print_mode: b
                     prompt: str | None = None, resume: str | None = None) -> list[str]:
     if login:
         if session.channel != "codex-official":
-            raise ValueError("原生配置连接请使用其自己的登录入口；不会替换认证方式")
+            raise ValueError("Use the sign-in entry point of the native configured connection; authentication methods will not be replaced")
         return ["login", "--device-auth"]
     if resume is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", resume):
-        raise ValueError("--resume 须为明确的原生会话 ID")
+        raise ValueError("--resume requires an explicit native session ID")
     args = ["exec"] if print_mode else []
     if resume:
         args += ["resume", resume]

@@ -1,4 +1,4 @@
-"""桥核心历史续接、图像转换和丢失会话边界；不请求真实模型。"""
+"""Bridge history continuation, image conversion, and lost-session boundaries without real model requests."""
 import asyncio
 import json
 import sys
@@ -71,15 +71,15 @@ def test_mixed_user_message_is_preserved_in_tool_continuation():
         session = ClaudeBridgeSession(SimpleNamespace(model="claude-opus-5-5"))
         session.continuation({"messages": [
             {"role": "assistant", "content": [{"type": "tool_use", "id": "call"}]},
-            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call", "content": "结果"},
-                                           {"type": "text", "text": "同条消息里的新提醒"}]},
-            {"role": "user", "content": "后续补充"}]})
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call", "content": "Result"},
+                                           {"type": "text", "text": "New reminder in the same message"}]},
+            {"role": "user", "content": "Follow-up context"}]})
         future = asyncio.get_running_loop().create_future()
         session._waiters["call"] = future
-        await session.send({"id": "call", "content": [{"type": "text", "text": "结果"}]})
+        await session.send({"id": "call", "content": [{"type": "text", "text": "Result"}]})
         result = await future
         text = json.dumps(result, ensure_ascii=False)
-        assert "同条消息里的新提醒" in text and "后续补充" in text
+        assert "New reminder in the same message" in text and "Follow-up context" in text
         assert "tool_result" not in result["content"][1]["text"]
         assert not session._continuation
         await session.close()
@@ -106,7 +106,7 @@ def test_schema_external_ref_never_fetches_or_hands_out_tool(monkeypatch):
     async def run():
         session = ClaudeBridgeSession(SimpleNamespace(model="claude-opus-5-5"))
         session._names = {"t0": {"name": "Read", "input_schema": {"$ref": "https://example.invalid/schema"}}}
-        monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: pytest.fail("schema 不得访问网络"))
+        monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: pytest.fail("Schema must not access the network"))
         reader = asyncio.StreamReader()
         reader.feed_data(json.dumps({"id": 1, "method": "tools/call", "params": {"name": "t0", "arguments": {}}}).encode() + b"\n")
         reader.feed_eof()

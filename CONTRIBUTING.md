@@ -39,6 +39,7 @@ Preserve native approvals and organization policies. A missing native completion
 - Explain the user-visible outcome and link a reproduction or issue when one exists.
 - Include the exact checks you ran and their results; distinguish synthetic coverage from live verification.
 - Add a regression fixture for changed behavior and keep private runtime data out of Git.
-- Update the [English overview](README.md) and [Chinese reference](README.zh-CN.md) when their user-facing instructions change.
+- Write documentation, help, errors, comments, and prompts in English. Maintain the overview in [README.md](README.md) and detailed account/protocol instructions in the [operations guide](docs/usage.md). Former language-specific paths are compatibility pointers, not separate translations.
+- Preserve non-English payloads when they test Unicode behavior. Run `python -m pytest -q tests/test_english_surface.py` when changing user-facing runtime text.
 
 Contributions use the repository's [MIT license](LICENSE). Preserve existing copyright and [source notices](NOTICE).

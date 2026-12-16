@@ -1,168 +1,207 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en-US">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <meta name="description" content="CliWeave 本机管理控制台">
-  <title>CliWeave · 本机控制台</title>
+  <meta name="description" content="CliWeave local management console">
+  <title>CliWeave · Local console</title>
   <link rel="stylesheet" href="/assets/console.css">
   <script src="/assets/console.js" defer></script>
 </head>
 <body>
   <div class="app-shell">
-    <aside class="sidebar" aria-label="主导航">
-      <a class="wordmark" href="#overview" aria-label="CliWeave 概览">
-        <span class="wordmark-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span>CliWeave</span>
+    <header class="console-nav" aria-label="Main navigation">
+      <a class="wordmark" href="#overview" aria-label="CliWeave overview">
+        <span class="wordmark-mark"><svg viewBox="0 0 48 48" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round"><path d="M4 12H12C25 12 21 36 35 36H44M4 36H12Q18 36 21 29M27 19Q30 12 36 12H44"/><path opacity=".58" d="M4 24H11M37 24H44"/></g></svg></span>
+        <span><svg class="type-art" viewBox="-6 -382 1772 393" aria-hidden="true"><path fill="currentColor" d="M211 -46Q198 -32 187 -22Q176 -13 163 -7Q151 -1 137 1Q123 4 106 4Q84 4 66 -4Q47 -12 34 -26Q22 -40 14 -60Q8 -80 8 -106Q8 -138 18 -166Q28 -194 47 -216Q66 -238 91 -250Q116 -263 147 -263Q173 -263 192 -254Q210 -245 225 -226L200 -197Q197 -194 194 -192Q190 -190 186 -190Q181 -190 178 -192Q174 -194 170 -197Q166 -199 160 -201Q155 -204 146 -204Q134 -204 123 -197Q112 -190 104 -178Q95 -165 90 -147Q85 -129 85 -106Q85 -92 88 -83Q91 -73 96 -67Q102 -60 108 -57Q116 -54 124 -54Q136 -54 143 -57Q150 -61 156 -65Q161 -69 166 -72Q171 -76 178 -76Q181 -76 185 -74Q188 -72 191 -69L211 -46Z
+M218 0 264 -374H340L294 0Z
+M439 -259 408 0H332L363 -259ZM454 -330Q454 -321 450 -313Q446 -305 439 -299Q433 -292 424 -289Q416 -285 407 -285Q398 -285 390 -289Q382 -292 376 -299Q370 -305 366 -313Q363 -321 363 -330Q363 -340 366 -348Q370 -356 377 -362Q383 -368 391 -372Q399 -376 408 -376Q417 -376 425 -372Q433 -369 440 -362Q446 -356 450 -348Q454 -340 454 -330Z
+M826 -259 720 0H660Q656 0 653 -3Q650 -6 648 -13L630 -142Q629 -148 628 -153Q628 -158 627 -164Q625 -158 623 -153Q621 -148 618 -142L569 -13Q564 0 552 0H494L452 -259H512Q519 -259 524 -255Q529 -252 530 -246L538 -130Q539 -104 540 -80Q544 -92 549 -104Q554 -117 560 -130L603 -246Q605 -252 611 -256Q617 -260 624 -260H657Q665 -260 670 -256Q675 -252 676 -246L690 -130Q692 -117 694 -104Q696 -92 697 -80Q700 -92 704 -104Q708 -116 712 -130L749 -246Q751 -252 757 -255Q762 -259 769 -259Z
+M945 -210Q926 -210 911 -195Q896 -180 890 -153Q914 -157 928 -161Q944 -165 952 -170Q960 -175 963 -180Q966 -186 966 -192Q966 -199 961 -205Q956 -210 945 -210ZM1030 -48Q1016 -34 1003 -25Q990 -15 976 -8Q962 -2 947 1Q931 4 913 4Q890 4 870 -4Q851 -12 837 -26Q824 -40 816 -61Q808 -81 808 -106Q808 -126 813 -146Q818 -166 826 -183Q835 -201 847 -215Q860 -230 875 -240Q891 -251 910 -257Q928 -263 949 -263Q970 -263 986 -257Q1002 -251 1013 -241Q1024 -232 1030 -220Q1036 -208 1036 -196Q1036 -178 1029 -163Q1022 -148 1004 -137Q987 -126 958 -118Q928 -110 884 -105Q884 -78 895 -66Q906 -54 928 -54Q938 -54 946 -56Q954 -58 959 -60Q965 -63 969 -66Q974 -69 978 -72Q982 -74 986 -76Q991 -78 997 -78Q1000 -78 1004 -76Q1008 -74 1010 -71Z
+M1202 -210Q1183 -210 1167 -202Q1152 -193 1140 -178Q1129 -164 1123 -144Q1117 -125 1117 -103Q1117 -90 1119 -82Q1121 -73 1124 -68Q1128 -62 1132 -60Q1137 -57 1142 -57Q1151 -57 1159 -64Q1167 -70 1174 -81Q1181 -92 1187 -107Q1193 -122 1198 -138L1207 -210ZM1190 -43Q1174 -21 1155 -9Q1135 4 1112 4Q1098 4 1084 -2Q1072 -7 1062 -19Q1052 -30 1046 -48Q1040 -65 1040 -89Q1040 -124 1052 -156Q1065 -188 1088 -212Q1112 -235 1143 -249Q1175 -263 1213 -263Q1232 -263 1250 -261Q1270 -258 1288 -252L1256 0H1215Q1208 0 1203 -2Q1198 -4 1195 -7Q1192 -10 1191 -15Q1190 -19 1190 -24Z
+M1552 -259 1426 0H1360L1297 -259H1361Q1369 -259 1374 -255Q1378 -252 1380 -246L1397 -130Q1399 -115 1400 -101Q1402 -86 1403 -72Q1408 -86 1413 -100Q1418 -114 1424 -130L1470 -246Q1472 -252 1478 -255Q1484 -259 1490 -259Z
+M1667 -210Q1648 -210 1633 -195Q1619 -180 1612 -153Q1636 -157 1651 -161Q1666 -165 1674 -170Q1682 -175 1685 -180Q1688 -186 1688 -192Q1688 -199 1683 -205Q1678 -210 1667 -210ZM1752 -48Q1739 -34 1726 -25Q1712 -15 1699 -8Q1685 -2 1669 1Q1654 4 1635 4Q1612 4 1593 -4Q1574 -12 1560 -26Q1546 -40 1538 -61Q1530 -81 1530 -106Q1530 -126 1535 -146Q1540 -166 1548 -183Q1557 -201 1570 -215Q1582 -230 1598 -240Q1613 -251 1632 -257Q1650 -263 1672 -263Q1692 -263 1708 -257Q1724 -251 1736 -241Q1746 -232 1752 -220Q1758 -208 1758 -196Q1758 -178 1751 -163Q1744 -148 1727 -137Q1709 -126 1680 -118Q1650 -110 1606 -105Q1606 -78 1618 -66Q1629 -54 1650 -54Q1661 -54 1668 -56Q1676 -58 1681 -60Q1687 -63 1692 -66Q1696 -69 1700 -72Q1704 -74 1709 -76Q1713 -78 1719 -78Q1723 -78 1726 -76Q1730 -74 1732 -71Z"/></svg></span>
       </a>
-      <nav class="side-nav" aria-label="管理区域">
-        <button id="tab-overview" class="nav-item is-active" type="button" role="tab" aria-selected="true" aria-controls="overview" data-tab="overview"><span class="nav-icon" aria-hidden="true">⌂</span><span>概览</span></button>
-        <button id="tab-accounts" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="accounts" data-tab="accounts"><span class="nav-icon" aria-hidden="true">◎</span><span>账号管理</span></button>
-        <button id="tab-routes" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="routes" data-tab="routes"><span class="nav-icon" aria-hidden="true">↗</span><span>模型路由</span></button>
-        <button id="tab-usage" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="usage" data-tab="usage"><span class="nav-icon" aria-hidden="true">▤</span><span>调用统计</span></button>
-        <button id="tab-integrate" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="integrate" data-tab="integrate"><span class="nav-icon" aria-hidden="true">⌘</span><span>接入与插件</span></button>
+      <nav class="side-nav" aria-label="Management areas">
+        <button id="tab-overview" aria-label="Overview" title="Overview" class="nav-item is-active" type="button" role="tab" aria-selected="true" aria-controls="overview" data-tab="overview"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg></span><span>Overview</span></button>
+        <button id="tab-accounts" aria-label="Accounts" title="Accounts" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="accounts" data-tab="accounts"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3a4 4 0 1 0 .01 0M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2"/></svg></span><span>Accounts</span></button>
+        <button id="tab-routes" aria-label="Model routes" title="Model routes" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="routes" data-tab="routes"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 4v11q0 4 4 4h12m-4-4 4 4-4 4M4 10q0-4 5-4h11m-4-4 4 4-4 4"/></svg></span><span>Model routes</span></button>
+        <button id="tab-usage" aria-label="Usage" title="Usage" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="usage" data-tab="usage"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 20V9m8 11V3m8 17v-7"/></svg></span><span>Usage</span></button>
+        <button id="tab-integrate" aria-label="Integration & plugins" title="Integration & plugins" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="integrate" data-tab="integrate"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 8 3 12l5 4m8-8 5 4-5 4m-3-11-2 14"/></svg></span><span>Integration & plugins</span></button>
       </nav>
-      <div class="sidebar-footer">
-        <p>本机控制面</p>
-        <span class="connection-dot" id="sidebar-connection-dot" aria-hidden="true"></span>
-        <span id="sidebar-connection-label">未连接</span>
-      </div>
-    </aside>
+      <div class="topbar-actions">
+          <span class="connection-state" id="connection-state"><span class="connection-dot" aria-hidden="true"></span><span id="connection-label">Disconnected</span></span>
+            <button class="button button-quiet" type="button" id="disconnect">Disconnect</button>
+          <button class="icon-button" type="button" id="theme-toggle" aria-label="Toggle theme" title="Toggle theme">☼</button>
+        </div>
+    </header>
 
     <div class="main-shell">
       <header class="topbar">
-        <div class="mobile-brand"><span class="wordmark-mark" aria-hidden="true"><i></i><i></i><i></i></span><strong>CliWeave</strong></div>
-        <div class="topbar-context"><span class="eyebrow">本机控制台</span><span id="instance-origin">当前 origin</span></div>
-        <div class="topbar-actions">
-          <span class="connection-state" id="connection-state"><span class="connection-dot" aria-hidden="true"></span><span id="connection-label">未连接</span></span>
-          <button class="icon-button" type="button" id="theme-toggle" aria-label="切换主题" title="切换主题">☼</button>
-        </div>
+        <div class="topbar-context"><span class="eyebrow">Local console</span><span id="instance-origin">Current origin</span></div>
+
       </header>
 
       <main class="content" id="main-content">
         <div class="status-region" id="status" role="status" aria-live="polite"></div>
         <section class="access-strip" aria-labelledby="access-title">
           <div class="access-copy">
-                        <h1 id="access-title">管理本机账号与路由</h1>
-            <p>CliWeave 只登记原生客户端目录，不搬运供应商凭据。</p>
+            <h1 id="access-title">Connect to CliWeave</h1>
+            <p>Enter the key from the management file listed at startup. It stays in this tab.</p>
           </div>
+          <svg class="weave" viewBox="0 0 550 285" fill="none" stroke="currentColor" opacity=".45" aria-hidden="true">
+            <path d="M0 40H81C240 40 260 195 456 195H550"/>
+            <path d="M0 47H81C240 47 260 202 456 202H550"/>
+            <path d="M0 54H81C240 54 260 209 456 209H550"/>
+            <path d="M0 61H81C240 61 260 216 456 216H550"/>
+            <path d="M0 68H81C240 68 260 223 456 223H550"/>
+            <path d="M0 131H81C240 131 260 39 456 39H550"/>
+            <path d="M0 138H81C240 138 260 46 456 46H550"/>
+            <path d="M0 145H81C240 145 260 53 456 53H550"/>
+            <path d="M0 152H81C240 152 260 60 456 60H550"/>
+            <path d="M0 159H81C240 159 260 67 456 67H550"/>
+            <path d="M0 210H81C240 210 260 128 456 128H550"/>
+            <path d="M0 217H81C240 217 260 135 456 135H550"/>
+            <path d="M0 224H81C240 224 260 142 456 142H550"/>
+            <path d="M0 231H81C240 231 260 149 456 149H550"/>
+            <path d="M0 238H81C240 238 260 156 456 156H550"/>
+          </svg>
           <form class="access-form" id="access-form" method="post" action="/">
-            <label for="management-key">管理密钥
-              <input id="management-key" type="password" autocomplete="off" placeholder="仅在本页内存使用" required>
+            <label for="management-key">Management key
+              <input id="management-key" type="password" autocomplete="off" placeholder="Paste management key" required>
             </label>
-            <button class="button button-primary" type="submit">连接控制面</button>
-            <button class="button button-quiet" type="button" id="disconnect">断开</button>
+            <button class="button button-primary" type="submit">Connect</button>
           </form>
         </section>
 
         <div class="page-toolbar">
           <div>
-            <h2 id="page-title">概览</h2>
-            <p class="page-description" id="page-description">查看实例状态、账号可用性与已报告用量。</p>
+            <h2 id="page-title">Overview</h2>
+            <p class="page-description" id="page-description">View instance status, account availability, and reported usage.</p>
           </div>
           <div class="page-actions">
-            <span class="last-updated" id="last-updated">尚未读取</span>
-            <button class="button button-secondary" type="button" id="global-refresh">刷新列表</button>
+            <span class="last-updated" id="last-updated">Not loaded</span>
+            <button class="button button-secondary" type="button" id="global-refresh">Refresh lists</button>
           </div>
         </div>
 
         <section class="tab-panel" id="overview" role="tabpanel" aria-labelledby="tab-overview">
-          <div class="overview-grid" id="overview-grid">
-            <div class="empty-state empty-state-card"><span class="empty-mark" aria-hidden="true">—</span><strong>连接后查看实例概览</strong><p>这里仅显示服务端真实返回的数据。</p></div>
+          <ol class="connect-guide">
+            <li><strong>Find your key</strong>Open the management.key file listed by cliweave serve.</li>
+            <li><strong>Register an account</strong>Point CliWeave to an existing CLI profile or create an isolated one.</li>
+            <li><strong>Choose a route</strong>Map a frontend alias to a native account and model.</li>
+          </ol>
+          <div class="overview-grid" id="overview-grid"></div>
+          <div class="content-grid traffic">
+            <article class="surface-panel">
+              <div class="panel-heading"><h3>Turn flow</h3><button class="text-button" type="button" data-tab-jump="usage">View usage →</button></div>
+              <div id="turns-chart"></div>
+            </article>
+            <article class="surface-panel">
+              <div class="panel-heading"><h3>Usage reporting</h3><span class="summary-meta">All recorded turns</span></div>
+              <div id="coverage"></div>
+            </article>
           </div>
           <div class="content-grid overview-lower">
             <article class="surface-panel" aria-labelledby="overview-accounts-title">
-              <div class="panel-heading"><div><h3 id="overview-accounts-title">账号状态</h3></div><button class="text-button" type="button" data-tab-jump="accounts">管理账号</button></div>
-              <div id="overview-account-summary" class="summary-list"><p class="empty-state">连接后显示账号状态。</p></div>
+              <div class="panel-heading"><div><h3 id="overview-accounts-title">Account status</h3></div><button class="text-button" type="button" data-tab-jump="accounts">Manage accounts</button></div>
+              <div id="overview-account-summary" class="summary-list"><p class="empty-state">Connect to view account status.</p></div>
             </article>
             <article class="surface-panel" aria-labelledby="overview-notice-title">
-              <div class="panel-heading"><div><h3 id="overview-notice-title">能力边界</h3></div></div>
-              <div id="capabilities-summary" class="capability-list"><p class="empty-state">连接后读取基本协议与后端描述。</p></div>
+              <div class="panel-heading"><div><h3 id="overview-notice-title">Capabilities and limits</h3></div></div>
+              <div id="capabilities-summary" class="capability-list"><p class="empty-state">Connect to read protocol and backend details.</p></div>
             </article>
           </div>
         </section>
 
         <section class="tab-panel" id="accounts" role="tabpanel" aria-labelledby="tab-accounts" hidden>
           <div class="section-intro">
-            <div><p>登记、检查和调度原生账号。删除登记不会删除原生凭据。</p></div>
-            <button class="button button-primary" type="button" id="add-account-button">新增账号</button>
+            <div><p>Register, check, and schedule native accounts. Removing a registration preserves native credentials.</p></div>
+            <button class="button button-primary" type="button" id="add-account-button">Add account</button>
           </div>
-          <div class="filter-bar" aria-label="账号筛选">
-            <label class="search-field" for="account-search"><span class="sr-only">搜索账号</span><span aria-hidden="true">⌕</span><input id="account-search" type="search" placeholder="搜索 ID、标签或目录"></label>
-            <label><span class="sr-only">供应商</span><select id="account-provider-filter"><option value="all">全部供应商</option><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="agy">agy</option></select></label>
-            <label><span class="sr-only">账号状态</span><select id="account-status-filter"><option value="all">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option><option value="error">有错误</option><option value="unknown">状态未知</option></select></label>
-            <button class="button button-quiet" type="button" id="clear-account-filters">清除筛选</button>
-            <button class="button button-quiet" type="button" id="select-visible">选择当前结果</button>
-            <button class="button button-quiet" type="button" id="clear-selection">清除选择</button>
+          <div class="filter-bar" aria-label="Account filters">
+            <label class="search-field" for="account-search"><span class="sr-only">Search accounts</span><span aria-hidden="true">⌕</span><input id="account-search" type="search" placeholder="Search IDs, tags, or directories"></label>
+            <label><span class="sr-only">Provider</span><select id="account-provider-filter"><option value="all">All providers</option><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="agy">agy</option></select></label>
+            <label><span class="sr-only">Account status</span><select id="account-status-filter"><option value="all">All statuses</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option><option value="error">Error</option><option value="unknown">Unknown status</option></select></label>
+            <button class="button button-quiet" type="button" id="clear-account-filters">Clear filters</button>
+            <button class="button button-quiet" type="button" id="select-visible">Select visible</button>
+            <button class="button button-quiet" type="button" id="clear-selection">Clear selection</button>
           </div>
           <div class="bulk-bar" id="bulk-bar" hidden>
-            <span><strong id="selected-account-count">0</strong> 个账号已选择</span>
+            <span><strong id="selected-account-count">0</strong> accounts selected</span>
             <div class="bulk-actions">
-              <button class="button button-quiet" type="button" data-bulk-action="enable">启用</button>
-              <button class="button button-quiet" type="button" data-bulk-action="disable">停用</button>
-              <button class="button button-quiet" type="button" data-bulk-action="reset_state">清除本地状态</button>
-              <button class="button button-quiet" type="button" data-bulk-action="reset_usage">清空本地统计</button>
-              <button class="button button-primary" type="button" data-bulk-action="refresh_quota">刷新额度</button>
-              <button class="button button-danger" type="button" data-bulk-action="remove">移除登记</button>
+              <button class="button button-quiet" type="button" data-bulk-action="enable">Enable</button>
+              <button class="button button-quiet" type="button" data-bulk-action="disable">Disable</button>
+              <button class="button button-quiet" type="button" data-bulk-action="reset_state">Clear local state</button>
+              <button class="button button-quiet" type="button" data-bulk-action="reset_usage">Clear local usage</button>
+              <button class="button button-primary" type="button" data-bulk-action="refresh_quota">Refresh quota</button>
+              <button class="button button-danger" type="button" data-bulk-action="remove">Remove registration</button>
             </div>
           </div>
-          <div id="account-list" class="account-list"><div class="empty-state"><span class="empty-mark" aria-hidden="true">◎</span><strong>连接后查看已登记账号</strong><p>不会在没有服务端返回时显示占位账号或额度。</p></div></div>
-          <div class="account-footnote"><span class="info-mark" aria-hidden="true">i</span><span>“清除本地状态”不会重置供应商额度；“清空本地统计”只清除 CliWeave 本地聚合数据。</span></div>
+          <div id="account-list" class="account-list"><div class="empty-state"><span class="empty-mark" aria-hidden="true">◎</span><strong>Connect to view registered accounts</strong><p>Accounts and quotas are shown only when returned by the server.</p></div></div>
+          <div class="account-footnote"><span class="info-mark" aria-hidden="true">i</span><span>“Clear local state” does not reset provider quotas; “Clear local usage” removes only CliWeave's local aggregates.</span></div>
         </section>
 
         <section class="tab-panel" id="routes" role="tabpanel" aria-labelledby="tab-routes" hidden>
-          <div class="section-intro"><div><h2>模型路由</h2><p>用稳定别名连接真实账号与原生模型目录，不在错误后静默换账号重放。</p></div><button class="button button-primary" type="button" id="add-route-button">新增路由</button></div>
-          <div id="route-list" class="route-list"><div class="empty-state"><span class="empty-mark" aria-hidden="true">↗</span><strong>连接后查看模型路由</strong><p>路由使用的账号和模型均来自服务端返回。</p></div></div>
+          <div class="section-intro"><div><h2>Model routes</h2><p>Connect stable aliases to registered accounts and native models, without silently replaying failed requests on another account.</p></div><button class="button button-primary" type="button" id="add-route-button">Add route</button></div>
+          <div id="route-list" class="route-list"><div class="empty-state"><span class="empty-mark" aria-hidden="true">↗</span><strong>Connect to view model routes</strong><p>Route accounts and models come from the server.</p></div></div>
         </section>
 
         <section class="tab-panel" id="usage" role="tabpanel" aria-labelledby="tab-usage" hidden>
-          <div class="section-intro"><div><p>仅显示服务端聚合的账号、别名、结果和已报告 token；未知用量不会被当作零。</p></div></div>
-          <div class="filter-bar usage-filter-bar" aria-label="统计筛选"><label class="search-field" for="usage-search"><span class="sr-only">搜索统计</span><span aria-hidden="true">⌕</span><input id="usage-search" type="search" placeholder="搜索账号或别名"></label><label><span class="sr-only">结果</span><select id="usage-outcome-filter"><option value="all">全部结果</option></select></label></div>
-          <div id="usage-list" class="table-panel"><div class="empty-state"><span class="empty-mark" aria-hidden="true">▤</span><strong>连接后查看调用统计</strong><p>未报告 token 的回合会保留在“未知用量”计数中。</p></div></div>
+          <div class="section-intro"><div><p>View server-side aggregates by account, alias, outcome, and reported tokens. Unknown usage is never treated as zero.</p></div></div>
+          <div class="filter-bar usage-filter-bar" aria-label="Usage filters"><label class="search-field" for="usage-search"><span class="sr-only">Search usage</span><span aria-hidden="true">⌕</span><input id="usage-search" type="search" placeholder="Search accounts or aliases"></label><label><span class="sr-only">Outcome</span><select id="usage-outcome-filter"><option value="all">All outcomes</option></select></label></div>
+          <button type="button" id="clear-endpoint" class="button button-secondary" hidden></button>
+          <article class="surface-panel usage-chart">
+            <div class="panel-heading"><h3>Recorded turns</h3>
+              <select id="group-usage" aria-label="Group recorded turns by"><option value="alias">By model alias</option><option value="account_id">By account</option></select>
+            </div>
+            <div id="filtered-chart"></div>
+          </article>
+          <div id="usage-list" class="table-panel"><div class="empty-state"><span class="empty-mark" aria-hidden="true">▤</span><strong>Connect to view usage</strong><p>Turns without reported tokens remain in the unknown-usage count.</p></div></div>
         </section>
 
         <section class="tab-panel" id="integrate" role="tabpanel" aria-labelledby="tab-integrate" hidden>
-          <div class="section-intro"><div><p>只展示当前实例 origin 的同源接入方式与插件边界。</p></div></div>
+          <div class="section-intro"><div><p>Integration endpoints use this instance's origin; plugin boundaries remain explicit.</p></div></div>
           <div class="content-grid integration-grid">
-            <article class="surface-panel integration-card"><h3>当前实例地址</h3><p class="muted">把当前 origin 配置给客户端，不要把管理密钥用于推理请求。</p><dl class="endpoint-list"><div><dt>Messages</dt><dd id="messages-url">连接后生成</dd></div><div><dt>Responses</dt><dd id="responses-url">连接后生成</dd></div><div><dt>Chat Completions</dt><dd id="chat-url">连接后生成</dd></div></dl></article>
-            <article class="surface-panel integration-card"><h3>前端 CLI 用法</h3><p class="muted">模型别名由已配置路由提供；账号登录仍在原生终端完成。</p><pre class="code-block">cliweave front --client claude --model &lt;alias&gt; --cwd /path/to/project
+            <article class="surface-panel integration-card"><h3>Instance endpoints</h3><p class="muted">Configure clients with this origin. Do not use the management key for inference requests.</p><dl class="endpoint-list"><div><dt>Messages</dt><dd id="messages-url">Available after connecting</dd></div><div><dt>Responses</dt><dd id="responses-url">Available after connecting</dd></div><div><dt>Chat Completions</dt><dd id="chat-url">Available after connecting</dd></div></dl></article>
+            <article class="surface-panel integration-card"><h3>Frontend CLI usage</h3><p class="muted">Configured routes supply model aliases. Sign in to accounts in the native terminal.</p><pre class="code-block">cliweave front --client claude --model &lt;alias&gt; --cwd /path/to/project
 cliweave front --client codex --model &lt;alias&gt; --cwd /path/to/project</pre></article>
-            <article class="surface-panel integration-card"><h3>插件与独立部署</h3><div id="integration-capabilities" class="capability-list"><p class="empty-state">连接后显示后端描述。</p></div></article>
-            <article class="surface-panel integration-card boundary-card"><h3>明确不可用</h3><ul class="boundary-list"><li>WebSocket 会话</li><li>图片、音频、视频等多模态输入</li><li>浏览器内供应商登录或 token 导入</li><li>跨进程隐藏状态迁移</li></ul></article>
+            <article class="surface-panel integration-card"><h3>Plugins and standalone deployment</h3><div id="integration-capabilities" class="capability-list"><p class="empty-state">Connect to view backend details.</p></div></article>
+            <article class="surface-panel integration-card boundary-card"><h3>Unsupported capabilities</h3><ul class="boundary-list"><li>WebSocket sessions</li><li>Multimodal input, including images, audio, and video</li><li>Provider sign-in or token import in the browser</li><li>Hidden state migration across processes</li></ul></article>
           </div>
         </section>
 
-        <footer class="app-footer"><span>仅限本机 loopback。官方 CLI 的登录、策略与使用政策仍然适用。</span><span>CliWeave 不是供应商官方产品或背书。</span></footer>
+        <footer class="app-footer"><span>Local loopback only. Official CLI authentication, policies, and terms still apply.</span><span>CliWeave is independently maintained, without provider endorsement.</span></footer>
       </main>
     </div>
   </div>
 
   <dialog class="modal" id="account-modal" aria-labelledby="account-modal-title">
     <form class="modal-card" id="account-form" method="dialog">
-      <div class="modal-heading"><div><h2 id="account-modal-title">新增账号</h2></div><button class="icon-button modal-close" type="button" data-close-modal="account-modal" aria-label="关闭">×</button></div>
-      <p class="modal-description" id="account-modal-description">只登记原生目录引用，不读取或复制其中的 token。</p>
-      <div class="modal-fields"><label for="account-id">账号 ID<input id="account-id" name="id" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,95}" placeholder="例如 work-codex"></label><label for="account-provider">客户端<select id="account-provider" name="provider"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="agy">agy</option></select></label><label class="full-field" for="account-directory">已有原生配置目录<input id="account-directory" name="directory" placeholder="留空则使用隔离目录或默认目录"><small>绝对路径；留空时勾选下方选项可创建独立目录。</small></label><label class="check-field full-field"><input id="account-isolated" name="isolated" type="checkbox"><span>创建独立原生目录</span></label><label class="full-field" for="account-label">显示名称（可选）<input id="account-label" name="label" placeholder="例如 工作账号"></label><label class="full-field" for="account-tags">标签（可选）<input id="account-tags" name="tags" placeholder="例如 工作, 长上下文"></label><div class="edit-only-fields full-field" id="edit-only-fields" hidden><div class="inline-fields"><label for="account-priority">优先级<span class="field-hint">-100 至 100</span><input id="account-priority" name="priority" type="number" min="-100" max="100" step="1"></label><label for="account-weight">权重<span class="field-hint">1 至 100</span><input id="account-weight" name="weight" type="number" min="1" max="100" step="1"></label></div><label class="check-field"><input id="account-enabled" name="enabled" type="checkbox"><span>允许新回合选用</span></label></div></div>
+      <div class="modal-heading"><div><h2 id="account-modal-title">Add account</h2></div><button class="icon-button modal-close" type="button" data-close-modal="account-modal" aria-label="Close">×</button></div>
+      <p class="modal-description" id="account-modal-description">Register a reference to a native directory without reading or copying its tokens.</p>
+      <div class="modal-fields"><label for="account-id">Account ID<input id="account-id" name="id" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,95}" placeholder="e.g. work-codex"></label><label for="account-provider">Client<select id="account-provider" name="provider"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="agy">agy</option></select></label><label class="full-field" for="account-directory">Existing native configuration directory<input id="account-directory" name="directory" placeholder="Leave blank for an isolated or default directory"><small>Use an absolute path, or leave blank and select the option below to create an isolated directory.</small></label><label class="check-field full-field"><input id="account-isolated" name="isolated" type="checkbox"><span>Create an isolated native directory</span></label><label class="full-field" for="account-label">Display name (optional)<input id="account-label" name="label" placeholder="e.g. Work account"></label><label class="full-field" for="account-tags">Tags (optional)<input id="account-tags" name="tags" placeholder="e.g. work, long-context"></label><div class="edit-only-fields full-field" id="edit-only-fields" hidden><div class="inline-fields"><label for="account-priority">Priority<span class="field-hint">-100 to 100</span><input id="account-priority" name="priority" type="number" min="-100" max="100" step="1"></label><label for="account-weight">Weight<span class="field-hint">1 to 100</span><input id="account-weight" name="weight" type="number" min="1" max="100" step="1"></label></div><label class="check-field"><input id="account-enabled" name="enabled" type="checkbox"><span>Eligible for new turns</span></label></div></div>
       <p class="form-error" id="account-form-error" role="alert"></p>
-      <div class="modal-actions"><button class="button button-quiet" type="button" data-close-modal="account-modal">取消</button><button class="button button-primary" type="submit" id="account-submit">登记账号</button></div>
+      <div class="modal-actions"><button class="button button-quiet" type="button" data-close-modal="account-modal">Cancel</button><button class="button button-primary" type="submit" id="account-submit">Register account</button></div>
     </form>
   </dialog>
 
   <dialog class="modal" id="route-modal" aria-labelledby="route-modal-title">
     <form class="modal-card" id="route-form" method="dialog">
-      <div class="modal-heading"><div><h2 id="route-modal-title">新增路由</h2></div><button class="icon-button modal-close" type="button" data-close-modal="route-modal" aria-label="关闭">×</button></div>
-      <p class="modal-description">先读取所选账号的原生模型目录，再保存别名。</p>
-      <div class="modal-fields"><label for="route-alias">前端别名<input id="route-alias" name="alias" required placeholder="例如 coding"></label><label for="route-account">原生账号<select id="route-account" name="account_id" required><option value="">先连接并选择账号</option></select></label><div class="model-picker full-field"><label for="route-model">原生模型<input id="route-model" name="model" list="native-models" required placeholder="从模型目录选择或输入"></label><button class="button button-quiet" type="button" id="discover-models">读取模型目录</button><datalist id="native-models"></datalist></div><label class="check-field full-field"><input id="route-enabled" name="enabled" type="checkbox" checked><span>启用这条路由</span></label></div>
-      <p class="form-error" id="route-form-error" role="alert"></p><div class="modal-actions"><button class="button button-quiet" type="button" data-close-modal="route-modal">取消</button><button class="button button-primary" type="submit">保存路由</button></div>
+      <div class="modal-heading"><div><h2 id="route-modal-title">Add route</h2></div><button class="icon-button modal-close" type="button" data-close-modal="route-modal" aria-label="Close">×</button></div>
+      <p class="modal-description">Read the selected account's native model catalog before saving an alias.</p>
+      <div class="modal-fields"><label for="route-alias">Frontend alias<input id="route-alias" name="alias" required placeholder="e.g. coding"></label><label for="route-account">Native account<select id="route-account" name="account_id" required><option value="">Connect and select an account first</option></select></label><div class="model-picker full-field"><label for="route-model">Native model<input id="route-model" name="model" list="native-models" required placeholder="Select from the catalog or enter a model"></label><button class="button button-quiet" type="button" id="discover-models">Read model catalog</button><datalist id="native-models"></datalist></div><label class="check-field full-field"><input id="route-enabled" name="enabled" type="checkbox" checked><span>Enable this route</span></label></div>
+      <p class="form-error" id="route-form-error" role="alert"></p><div class="modal-actions"><button class="button button-quiet" type="button" data-close-modal="route-modal">Cancel</button><button class="button button-primary" type="submit">Save route</button></div>
     </form>
   </dialog>
 
   <dialog class="modal" id="confirm-modal" aria-labelledby="confirm-modal-title">
     <form class="modal-card compact-modal" id="confirm-form" method="dialog">
-      <div class="modal-heading"><div><h2 id="confirm-modal-title">确认操作</h2></div><button class="icon-button modal-close" type="button" data-close-modal="confirm-modal" aria-label="关闭">×</button></div>
+      <div class="modal-heading"><div><h2 id="confirm-modal-title">Confirm action</h2></div><button class="icon-button modal-close" type="button" data-close-modal="confirm-modal" aria-label="Close">×</button></div>
       <p class="modal-description" id="confirm-message"></p>
       <div class="confirm-warning" id="confirm-warning" hidden></div>
-      <div class="modal-actions"><button class="button button-quiet" type="button" data-close-modal="confirm-modal">取消</button><button class="button button-primary" type="submit" id="confirm-submit">确认</button></div>
+      <div class="modal-actions"><button class="button button-quiet" type="button" data-close-modal="confirm-modal">Cancel</button><button class="button button-primary" type="submit" id="confirm-submit">Confirm</button></div>
     </form>
   </dialog>
 </body>

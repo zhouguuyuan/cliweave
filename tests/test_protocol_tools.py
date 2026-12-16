@@ -1,4 +1,4 @@
-"""Responses 工具命名空间和不支持参数必须明确处理。"""
+"""Handle Responses tool namespaces and unsupported parameters explicitly."""
 import pytest
 
 from cliweave.protocols import ProtocolError, normalize, response_item

@@ -1,4 +1,4 @@
-"""独立 Messages 服务的协议/生命周期测试；不调用真实上游。"""
+"""Standalone Messages protocol/lifecycle tests without real upstream calls."""
 import asyncio
 from types import SimpleNamespace
 from typing import ClassVar
@@ -24,11 +24,11 @@ class FakeSession:
     async def start(self, body):
         self.tools, self.choice = body.get("tools", []), body.get("tool_choice", {"type": "auto"})
         if self.mode in {"quota", "auth"}:
-            return {"type": "error", "safe_fallback": self.mode == "quota", "error": {"code": self.mode, "message": "合成拒绝"}}
+            return {"type": "error", "safe_fallback": self.mode == "quota", "error": {"code": self.mode, "message": "Synthetic denial"}}
         if self.mode == "tool":
             await self.queue.put({"type": "tool", "id": "toolu_cw_synthetic", "name": "Read", "input": {"path": "file"}})
         else:
-            for text in ("第一个", "第二个"):
+            for text in ("First", "Second"):
                 await self.queue.put({"type": "text", "text": text})
             await self.queue.put({"type": "error", "error": {"code": "broken"}} if self.mode == "partial" else self.done())
         return {"type": "ready"}
@@ -45,7 +45,7 @@ class FakeSession:
 
     async def send(self, command):
         self.sent.append(command)
-        await self.queue.put({"type": "text", "text": "结果已接收"})
+        await self.queue.put({"type": "text", "text": "Results received"})
         await self.queue.put(self.done())
 
     async def event(self, deadline):
@@ -71,7 +71,7 @@ def fake(monkeypatch):
 
 def body(stream=False):
     return {"model": "official-alias", "max_tokens": 64, "stream": stream,
-            "messages": [{"role": "user", "content": "测试"}]}
+            "messages": [{"role": "user", "content": "Test"}]}
 
 
 def client(app, headers=None):
@@ -84,7 +84,7 @@ def test_plain_and_streaming_text():
         async with client(app) as c:
             plain = await c.post("/v1/messages", json=body())
             assert plain.status_code == 200
-            assert plain.json()["content"] == [{"type": "text", "text": "第一个第二个"}]
+            assert plain.json()["content"] == [{"type": "text", "text": "FirstSecond"}]
             assert plain.json()["usage"] == {"input_tokens": 7, "output_tokens": 3}
             assert plain.headers["x-cliweave-model"] == "synthetic-served"
             stream = await c.post("/v1/messages", json=body(True))
@@ -133,7 +133,7 @@ def test_schema_memo_is_per_app_and_never_caches_errors(monkeypatch):
 def continued(request, payload):
     return {**request, "messages": request["messages"] + [
         {"role": "assistant", "content": payload["content"]},
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_cw_synthetic", "content": "来自前端"}]}]}
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_cw_synthetic", "content": "From frontend"}]}]}
 
 
 def test_tool_continues_same_session_and_scope():
@@ -151,7 +151,7 @@ def test_tool_continues_same_session_and_scope():
             assert denied.status_code == 409 and not session.sent
             last = await c.post("/v1/messages", json=follow)
             assert last.status_code == 200 and last.json()["stop_reason"] == "end_turn"
-            assert len(FakeSession.instances) == 1 and session.sent[0]["content"][0]["text"] == "来自前端"
+            assert len(FakeSession.instances) == 1 and session.sent[0]["content"][0]["text"] == "From frontend"
             assert session.closed
     asyncio.run(run())
 
@@ -175,7 +175,7 @@ def test_partial_stream_fails_without_success_or_replay():
         app = server.create_app()
         async with client(app) as c:
             response = await c.post("/v1/messages", json=body(True))
-            assert "第一个" in response.text and "event: error" in response.text
+            assert "First" in response.text and "event: error" in response.text
             assert "event: message_stop" not in response.text
             assert len(FakeSession.instances) == 1 and not app.state.sessions
     asyncio.run(run())

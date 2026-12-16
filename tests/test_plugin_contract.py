@@ -1,4 +1,4 @@
-"""插件不依赖 HTTP 宿主；账号所有权和旧 Orchestra 构造保持明确。"""
+"""Plugins require no HTTP host; account ownership and legacy Orchestra construction stay explicit."""
 import asyncio
 import subprocess
 import sys

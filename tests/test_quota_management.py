@@ -1,4 +1,4 @@
-"""额度必须来自原生证据；本地重置不能覆盖供应商限制或删除凭据。"""
+"""Quota requires native evidence; local reset must neither override provider restrictions nor delete credentials."""
 import asyncio
 import json
 import time
@@ -57,7 +57,7 @@ def test_state_reset_never_overrides_provider_limits_or_enable(tmp_path):
     store.enable("a", True)
     with pytest.raises(ValueError):
         store.select("model")
-    # 查询失败不能把原生拒绝改成允许，null 也不是恢复证明。
+    # A failed query cannot turn native denial into permission; null does not prove recovery.
     store.save_quota("a", {"status": "error", "error": "probe_failed", "checked_at": time.time(), "windows": []})
     assert store.accounts()[0]["quota"]["refresh_error"] == "probe_failed"
     with pytest.raises(ValueError):
@@ -73,7 +73,7 @@ def test_preferences_weighted_routing_and_atomic_bulk(tmp_path):
         directory.mkdir()
         store.add_account(name, "codex", str(directory))
         store.route("alias", name, "native")
-    store.configure_account("two", {"weight": 2, "tags": ["work"], "label": "工作账号"})
+    store.configure_account("two", {"weight": 2, "tags": ["work"], "label": "Work account"})
     ids = [store.select("alias").account.id for _ in range(6)]
     assert ids.count("two") == 4 and ids.count("one") == 2
     store.configure_account("one", {"priority": 10, "label": ""})
@@ -124,5 +124,5 @@ def test_agy_native_policy_denial_is_not_bypassed(tmp_path, monkeypatch):
             await query_quota(Account("a", "agy", None))
         assert exc.value.code == "native_eligibility_denied"
         unsupported = await query_quota(Account("b", "agy", str(tmp_path)))
-        assert unsupported["status"] == "unsupported"  # 不借用默认账号查询
+        assert unsupported["status"] == "unsupported"  # Do not query through the default account
     asyncio.run(run())

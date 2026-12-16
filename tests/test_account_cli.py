@@ -1,4 +1,4 @@
-"""从用户命令入口验证账号生命周期与临时前端绑定。"""
+"""Verify account lifecycle and temporary frontend bindings through user-facing commands."""
 import json
 from pathlib import Path
 
@@ -78,5 +78,5 @@ def test_frontend_uses_native_permissions_without_leaking_key_in_argv(tmp_path, 
 
 def test_frontend_rejects_remote_origin_before_launch(tmp_path, monkeypatch):
     store = Store(tmp_path)
-    monkeypatch.setattr("cliweave.account_cli.os.execvpe", lambda *a: pytest.fail("不能启动"))
+    monkeypatch.setattr("cliweave.account_cli.os.execvpe", lambda *a: pytest.fail("Must not start"))
     assert cli.main(["front", "--client", "codex", "--home", str(store.home), "--model", "coding", "--url", "https://example.com"]) == 2

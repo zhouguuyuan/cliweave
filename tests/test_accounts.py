@@ -1,4 +1,4 @@
-"""账号登记不接触原生凭据，路由选择在请求开始前完成。"""
+"""Account registration never touches native credentials; route selection completes before requests start."""
 import os
 import stat
 
@@ -12,7 +12,7 @@ def test_profiles_and_keys_are_private_and_persistent(tmp_path):
     native = tmp_path / "native"
     native.mkdir()
     secret = native / "credentials"
-    secret.write_text("不得读取或改写")
+    secret.write_text("Do not read or modify")
     store.add_account("one", "codex", str(native))
     assert store.account("one").environment == {"CODEX_HOME": str(native)}
     assert store.key("client") != store.key("management")
@@ -20,7 +20,7 @@ def test_profiles_and_keys_are_private_and_persistent(tmp_path):
     reopened = Store(store.home)
     assert reopened.account("one").provider == "codex"
     reopened.remove("one")
-    assert secret.read_text() == "不得读取或改写"
+    assert secret.read_text() == "Do not read or modify"
     assert reopened.accounts() == []
 
 
@@ -36,7 +36,7 @@ def test_pool_selection_disable_and_usage(tmp_path):
     target = store.select("brain")
     store.enable("one", False)
     assert store.select("brain").account.id == "two"
-    # 已选中的目标不因启停而改变，调用方仍可完成原活动会话。
+    # Enable/disable does not change an already-selected target; callers can finish the active session.
     assert target.account.id == "one"
     store.record(target, "success", {"input_tokens": 9, "output_tokens": 2})
     assert store.statistics()[0]["input_tokens"] == 9

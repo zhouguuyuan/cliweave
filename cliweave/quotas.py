@@ -1,4 +1,4 @@
-"""只读原生额度适配；不读取凭据、不兑换重置额度、不调用供应商私有 HTTP。"""
+"""Read-only native quota adaptation without reading credentials, redeeming quota resets, or calling private provider HTTP endpoints."""
 from __future__ import annotations
 
 import asyncio
@@ -102,7 +102,7 @@ def agy_quota(value):
 
 
 def decode_usage(raw):
-    # 原生 CLI 可能先输出状态行，随后才输出 JSON；只接受 usage 命令封装，绝不解析模型余额文本。
+    # Native CLIs may print status lines before JSON; accept only usage command envelopes, never parse model balance text.
     text = raw.decode("utf-8")
     decoder = json.JSONDecoder()
     for index, char in enumerate(text):
@@ -113,13 +113,13 @@ def decode_usage(raw):
                 continue
             if isinstance(value, dict) and value.get("command", {}).get("name") == "usage":
                 return value
-    raise ValueError("没有原生 usage 命令结果")
+    raise ValueError("No native usage command result")
 
 
 async def query_quota(account):
     if account.provider == "claude":
         return snapshot("claude:native_events", status="unsupported", error="readonly_quota_command_unavailable",
-                        message="原生 CLI 未提供已验证的只读额度命令；生成回合中的原生 rate_limit_event 将更新观测值。")
+                        message="Native CLI provides no verified read-only quota command; native rate_limit_event during generation will update observations.")
     with tempfile.TemporaryDirectory(prefix="cliweave-quota-") as cwd:
         if account.provider == "codex":
             from .codex_auth import CodexRPC
@@ -131,10 +131,10 @@ async def query_quota(account):
                 await rpc.close()
         if account.directory:
             return snapshot("agy:usage", status="unsupported", error="isolated_quota_command_unavailable",
-                            message="该版本 agy usage 未声明独立 app-data-dir 参数；不会借用默认账号的额度。")
+                            message="This agy usage version does not declare a separate app-data-dir argument; default account quota will not be borrowed.")
         executable = shutil.which("agy")
         if not executable:
-            raise ValueError("未安装 agy")
+            raise ValueError("agy is not installed")
         process = await asyncio.create_subprocess_exec(executable, "usage", "--json", cwd=cwd,
             env=dict(os.environ), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
         async def errors():
@@ -150,7 +150,7 @@ async def query_quota(account):
                 while chunk := await process.stdout.read(65536):
                     raw.extend(chunk)
                     if len(raw) > 1024 * 1024:
-                        raise ValueError("原生额度输出过大")
+                        raise ValueError("Native quota output is too large")
                 await process.wait()
                 if process.returncode:
                     diagnostic = await stderr

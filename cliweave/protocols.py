@@ -1,4 +1,4 @@
-"""Responses/Chat 与 Messages 的显式文本、客户端工具适配；不伪造隐藏状态。"""
+"""Explicit text and client-tool adaptation between Responses/Chat and Messages; never fabricate hidden state."""
 from __future__ import annotations
 
 import codecs
@@ -20,11 +20,11 @@ def text_content(content):
     if isinstance(content, str):
         return content
     if not isinstance(content, list):
-        raise ProtocolError("内容须为文本或文本块")
+        raise ProtocolError("Content must be text or text blocks")
     blocks = []
     for block in content:
         if not isinstance(block, dict) or block.get("type") not in {"text", "input_text", "output_text"} or not isinstance(block.get("text"), str):
-            raise ProtocolError("暂只支持文本和客户端工具，不支持图片或其他内容块")
+            raise ProtocolError("Only text and client tools are supported; images and other content blocks are unsupported")
         blocks.append({"type": "text", "text": block["text"]})
     return blocks
 
@@ -33,24 +33,24 @@ def parse_arguments(value):
     try:
         result = json.loads(value) if isinstance(value, str) else value
     except ValueError as exc:
-        raise ProtocolError("工具 arguments 不是有效 JSON") from exc
+        raise ProtocolError("Tool arguments are not valid JSON") from exc
     if not isinstance(result, dict):
-        raise ProtocolError("工具 arguments 须为 JSON 对象")
+        raise ProtocolError("Tool arguments must be a JSON object")
     return result
 
 
 def user_identity(body):
     metadata = body.get("metadata", {})
     if not isinstance(metadata, dict):
-        raise ProtocolError("metadata 须为对象")
+        raise ProtocolError("metadata must be an object")
     user = body.get("user") or metadata.get("user_id")
     if user is not None and not isinstance(user, str):
-        raise ProtocolError("会话 user/user_id 须为字符串")
+        raise ProtocolError("Session user/user_id must be a string")
     return user
 
 
 def coalesce_messages(messages):
-    """组装连续 assistant 回合；纯工具结果可合并，但不吞掉新用户问题边界。"""
+    """Assemble consecutive assistant turns; pure tool results may merge, but new user question boundaries must remain distinct."""
     def blocks(content):
         return ([{"type": "text", "text": content}] if content else []) if isinstance(content, str) else list(content)
 
@@ -75,23 +75,23 @@ def coalesce_messages(messages):
 
 def normalize(body, protocol):
     if not isinstance(body, dict):
-        raise ProtocolError("请求须为 JSON 对象")
+        raise ProtocolError("Request must be a JSON object")
     if error := request_option_error(body):
         raise ProtocolError(error)
     if body.get("previous_response_id") or body.get("conversation"):
-        raise ProtocolError("不支持 previous_response_id 或服务端 conversation；请传完整有序历史")
+        raise ProtocolError("previous_response_id and server-side conversation are unsupported; provide the complete ordered history")
     if body.get("background"):
-        raise ProtocolError("不支持后台 Responses")
+        raise ProtocolError("Background Responses are unsupported")
     if type(body.get("store", False)) is not bool:
-        raise ProtocolError("store 须为布尔值")
+        raise ProtocolError("store must be a boolean")
     stream_options = body.get("stream_options", {})
     if not isinstance(stream_options, dict) or type(stream_options.get("include_usage", False)) is not bool:
-        raise ProtocolError("stream_options.include_usage 须为布尔值")
+        raise ProtocolError("stream_options.include_usage must be a boolean")
     if (body.get("response_format", {}).get("type", "text") != "text"
             or body.get("text", {}).get("format", {}).get("type", "text") != "text"):
-        raise ProtocolError("暂不支持强制结构化输出格式")
+        raise ProtocolError("Enforced structured output formats are unsupported")
     if body.get("n", 1) != 1 or body.get("audio") or body.get("modalities", ["text"]) != ["text"]:
-        raise ProtocolError("仅支持单条文本响应")
+        raise ProtocolError("Only a single text response is supported")
     result = {"model": body.get("model"), "max_tokens": body.get("max_output_tokens", body.get("max_completion_tokens", body.get("max_tokens", 4096))),
               "stream": body.get("stream", False), "messages": [], "tools": []}
     mapping = {}
@@ -100,22 +100,22 @@ def normalize(body, protocol):
         if isinstance(tool, dict) and tool.get("type") == "namespace" and protocol == "responses":
             namespace = tool.get("name")
             if not isinstance(namespace, str) or not namespace or not isinstance(tool.get("tools"), list):
-                raise ProtocolError("namespace 工具定义无效")
+                raise ProtocolError("Invalid namespace tool definition")
             for nested in tool["tools"]:
                 if not isinstance(nested, dict):
-                    raise ProtocolError("namespace 工具定义无效")
+                    raise ProtocolError("Invalid namespace tool definition")
                 expanded.append({**nested, "_namespace": namespace})
         else:
             expanded.append(tool)
     for tool in expanded:
         if not isinstance(tool, dict):
-            raise ProtocolError("工具定义无效")
+            raise ProtocolError("Invalid tool definition")
         kind = tool.get("type", "function")
         spec = tool.get("function", {}) if protocol == "chat" else tool
         if kind not in {"function", "custom"} or not isinstance(spec, dict) or not isinstance(spec.get("name"), str):
-            raise ProtocolError("只支持 function/custom 客户端工具；namespace/服务端工具需显式适配")
+            raise ProtocolError("Only function/custom client tools are supported; namespace/server tools require explicit adaptation")
         if spec.get("strict") is not None and (type(spec["strict"]) is not bool or spec["strict"]):
-            raise ProtocolError("暂不支持原生 strict 工具生成保证；不能降级成事后校验")
+            raise ProtocolError("Native strict tool generation guarantees are unsupported; post-hoc validation is not a substitute")
         namespace = tool.get("_namespace")
         name = namespace + "/" + spec["name"] if namespace else spec["name"]
         mapping[name] = {"type": kind, "namespace": namespace, "name": spec["name"]} if namespace else kind
@@ -125,12 +125,12 @@ def normalize(body, protocol):
         if kind == "custom" and spec.get("format") is not None:
             format_ = spec["format"]
             if not isinstance(format_, dict) or format_.get("type") != "text":
-                raise ProtocolError("暂不支持原生 custom grammar 约束；不能降级成描述提示")
+                raise ProtocolError("Native custom grammar constraints are unsupported; descriptive prompting is not a substitute")
         result["tools"].append({"name": name, "description": description, "input_schema": schema})
     choice = body.get("tool_choice", "auto")
     if isinstance(choice, str):
         if choice not in {"auto", "none", "required"}:
-            raise ProtocolError("tool_choice 无效")
+            raise ProtocolError("tool_choice is invalid")
         result["tool_choice"] = {"type": "any" if choice == "required" else choice}
     elif isinstance(choice, dict):
         spec = choice.get("function", choice)
@@ -139,12 +139,12 @@ def normalize(body, protocol):
             name = spec["namespace"] + "/" + name
         result["tool_choice"] = {"type": "tool", "name": name}
     else:
-        raise ProtocolError("tool_choice 无效")
+        raise ProtocolError("tool_choice is invalid")
     system = []
     if protocol == "responses":
         if body.get("instructions"):
             if not isinstance(body["instructions"], str):
-                raise ProtocolError("instructions 须为文本")
+                raise ProtocolError("instructions must be text")
             system.append(body["instructions"])
         inputs = body.get("input")
         if isinstance(inputs, str):
@@ -152,10 +152,10 @@ def normalize(body, protocol):
     else:
         inputs = body.get("messages")
     if not isinstance(inputs, list) or not inputs:
-        raise ProtocolError("需要完整非空输入历史")
+        raise ProtocolError("Complete non-empty input history is required")
     for item in inputs:
         if not isinstance(item, dict):
-            raise ProtocolError("历史条目无效")
+            raise ProtocolError("Invalid history item")
         kind, role = item.get("type", "message"), item.get("role")
         if kind in {"function_call", "custom_tool_call"}:
             args = {"input": item.get("input")} if kind == "custom_tool_call" else parse_arguments(item.get("arguments"))
@@ -181,7 +181,7 @@ def normalize(body, protocol):
                         content.append({"type": "tool_use", "id": call.get("id"), "name": spec.get("name"), "input": parse_arguments(spec.get("arguments"))})
                 result["messages"].append({"role": role, "content": content})
         else:
-            raise ProtocolError("不支持该历史条目；不能导入隐藏推理、缓存或服务端工具状态")
+            raise ProtocolError("Unsupported history item; hidden reasoning, cache, or server tool state cannot be imported")
     result["messages"] = coalesce_messages(result["messages"])
     result["system"] = "\n\n".join(system)
     user = user_identity(body)
@@ -189,11 +189,11 @@ def normalize(body, protocol):
         result["metadata"] = {"user_id": user}
     reasoning = body.get("reasoning")
     if reasoning is not None and not isinstance(reasoning, dict):
-        raise ProtocolError("reasoning 须为对象")
+        raise ProtocolError("reasoning must be an object")
     effort = reasoning.get("effort") if reasoning is not None else None
     chat_effort = body.get("reasoning_effort")
     if effort is not None and chat_effort is not None and effort != chat_effort:
-        raise ProtocolError("reasoning.effort 与 reasoning_effort 冲突")
+        raise ProtocolError("reasoning.effort conflicts with reasoning_effort")
     effort = effort if effort is not None else chat_effort
     if effort is not None:
         result["output_config"] = {"effort": effort}
@@ -311,7 +311,7 @@ async def message_events(response):
             yield event
     decoder.decode(b"", final=True)
     if frames.incomplete():
-        raise ProtocolError("上游 SSE 在完整帧结束前断开")
+        raise ProtocolError("Upstream SSE disconnected before a complete frame ended")
 
 
 async def translate_stream(response, protocol, model, custom, *, base=None, on_complete=None, include_usage=False):
@@ -347,32 +347,32 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
                     error = event.get("error")
                     message = error.get("message") if isinstance(error, dict) else None
                     yield encode("response.failed", response={**base, "status": "failed", "error": {
-                        "code": "server_error", "message": message if isinstance(message, str) else "原生上游失败；未返回成功终态"}})
+                        "code": "server_error", "message": message if isinstance(message, str) else "Native upstream failed; no successful terminal state returned"}})
                 else:
                     yield "data: " + json.dumps({"error": event.get("error")}, ensure_ascii=False) + "\n\n"
                 return
             if kind == "message_start":
                 if started or event["message"].get("content"):
-                    raise ProtocolError("重复或非空的 message_start")
+                    raise ProtocolError("Duplicate or non-empty message_start")
                 started = True
                 payload["usage"].update(event["message"].get("usage", {}))
             elif kind in {"content_block_start", "content_block_delta", "content_block_stop"}:
                 index = event["index"]
                 if not started or type(index) is not int or index < 0 or payload["stop_reason"] is not None:
-                    raise ProtocolError("内容块不在活动消息中")
+                    raise ProtocolError("Content block is outside an active message")
                 if kind == "content_block_start":
                     if index in blocks:
-                        raise ProtocolError("内容块索引重复")
+                        raise ProtocolError("Duplicate content block index")
                     block = dict(event["content_block"])
                     if block["type"] not in {"text", "tool_use"}:
-                        raise ProtocolError("目标协议无法保留该内容块；不静默丢弃")
+                        raise ProtocolError("Target protocol cannot preserve this content block; it will not be silently discarded")
                     if block["type"] == "text":
                         if not isinstance(block["text"], str):
-                            raise ProtocolError("文本块类型无效")
+                            raise ProtocolError("Invalid text block type")
                     else:
                         if (not isinstance(block.get("id"), str) or not block["id"] or block["id"] in call_ids
                                 or not isinstance(block.get("name"), str) or not block["name"] or not isinstance(block["input"], dict)):
-                            raise ProtocolError("工具调用身份或输入无效")
+                            raise ProtocolError("Invalid tool call identity or input")
                         call_ids.add(block["id"])
                         tool_indices[index] = len(tool_indices)
                         fragments[index] = ""
@@ -398,7 +398,7 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
                             yield chat({"content": block["text"]})
                     continue
                 if index not in opened:
-                    raise ProtocolError("内容块未打开或已关闭")
+                    raise ProtocolError("Content block is not open or is already closed")
                 block, output_index = blocks[index], output_indices[index]
                 if kind == "content_block_delta":
                     delta = event["delta"]
@@ -414,13 +414,13 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
                         if protocol == "chat" or not is_custom(custom, block["name"]):
                             yield arguments_delta(index, delta["partial_json"])
                     else:
-                        raise ProtocolError("无法保真的内容增量；不冒充工具 JSON")
+                        raise ProtocolError("Content delta cannot be preserved faithfully; it will not be presented as tool JSON")
                 else:
                     if block["type"] == "tool_use":
                         if fragments[index]:
                             block["input"] = json.loads(fragments[index])
                             if not isinstance(block["input"], dict):
-                                raise ProtocolError("工具输入必须是 JSON 对象")
+                                raise ProtocolError("Tool input must be a JSON object")
                         else:
                             fragments[index] = json.dumps(block["input"], ensure_ascii=False)
                             if protocol == "chat" or not is_custom(custom, block["name"]):
@@ -443,17 +443,17 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
                         yield encode("response.output_item.done", output_index=output_index, item=item)
             elif kind == "message_delta":
                 if not started or opened:
-                    raise ProtocolError("消息增量早于内容块完成")
+                    raise ProtocolError("Message delta arrived before content blocks completed")
                 reason = event["delta"].get("stop_reason")
                 if reason is not None:
                     if reason not in {"end_turn", "stop_sequence", "tool_use", "max_tokens", "refusal"} or (payload["stop_reason"] is not None and reason != payload["stop_reason"]):
-                        raise ProtocolError("消息终止原因无效或冲突")
+                        raise ProtocolError("Invalid or conflicting message stop reason")
                     payload["stop_reason"] = reason
-                # 原生用量为累计快照：覆盖已出现字段，不相加，也不丢起始缓存用量。
+                # Native usage is a cumulative snapshot: replace reported fields without adding them or losing initial cache usage.
                 payload["usage"].update(event.get("usage", {}))
             elif kind == "message_stop":
                 if not started or opened or not payload["stop_reason"] or (payload["stop_reason"] == "tool_use" and not tool_indices):
-                    raise ProtocolError("消息未满足完成契约")
+                    raise ProtocolError("Message did not satisfy the completion contract")
                 if protocol == "responses":
                     final = {**finish_response(base, payload, custom), "output": list(items.values())}
                     if on_complete:
@@ -466,10 +466,10 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
                             "created": base["created_at"], "model": model, "choices": [], "usage": finish_chat(payload)["usage"]}) + "\n\n"
                     yield "data: [DONE]\n\n"
                 return
-            # ping 与未来新增的独立事件不改变内容或完成状态。
-        raise ProtocolError("上游在 message_stop 前断开")
+            # ping and future independent events do not change content or completion status.
+        raise ProtocolError("Upstream disconnected before message_stop")
     except (ValueError, KeyError, TypeError, AttributeError, OSError, UnicodeError):
-        error = {"type": "protocol_conversion_error", "message": "上游流不完整或无法保真转换；未返回成功终态"}
+        error = {"type": "protocol_conversion_error", "message": "Upstream stream is incomplete or cannot be converted faithfully; no successful terminal state returned"}
         if protocol == "responses":
             yield encode("response.failed", response={**base, "status": "failed", "error": {"code": "server_error", "message": error["message"]}})
         else:
@@ -487,25 +487,25 @@ def install_protocols(app, execute, request_error):
         raw = bytearray()
         async for chunk in request.stream():
             if len(raw) + len(chunk) > LIMIT:
-                raise request_error(413, "request_too_large", "请求超过8MiB")
+                raise request_error(413, "request_too_large", "Request exceeds 8 MiB")
             raw.extend(chunk)
         try:
             body = json.loads(raw)
             if not isinstance(body, dict):
-                raise ProtocolError("请求须为 JSON 对象")
+                raise ProtocolError("Request must be a JSON object")
             owner = request.headers.get("x-session-id") or user_identity(body)
             required = None
             if protocol == "responses":
                 body, required = history.restore(body, owner)
             normalized, custom = normalize(body, protocol)
             if len(json.dumps(normalized, ensure_ascii=False).encode()) > LIMIT:
-                raise request_error(413, "request_too_large", "展开后的有序历史超过8MiB；未启动模型")
+                raise request_error(413, "request_too_large", "Expanded ordered history exceeds 8 MiB; model not started")
         except HistoryError as exc:
             raise request_error(409, "invalid_previous_response", str(exc)) from exc
         except request_error:
             raise
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
-            raise request_error(400, "invalid_request_error", str(exc) if isinstance(exc, ProtocolError) else "协议请求格式无效") from exc
+            raise request_error(400, "invalid_request_error", str(exc) if isinstance(exc, ProtocolError) else "Invalid protocol request format") from exc
         base = response_base(normalized["model"])
         base["store"] = protocol == "responses" and body.get("store") is True
         # 账号绑定只在进程内传递，不从请求体或客户端头部接收。

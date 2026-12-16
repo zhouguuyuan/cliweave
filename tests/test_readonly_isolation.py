@@ -1,4 +1,4 @@
-"""只读侧问复制工具历史时，不能消费、唤醒或移除主会话。"""
+"""Read-only side questions copying tool history must not consume, wake, or remove the main session."""
 import asyncio
 from copy import deepcopy
 
@@ -17,14 +17,14 @@ def follow(protocol, body, result, question=False, merged=False):
     value = deepcopy(body)
     if protocol == "messages":
         value["messages"] += [{"role": "assistant", "content": result["content"]}, {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": result["content"][0]["id"], "content": "外部结果"}]}]
+            {"type": "tool_result", "tool_use_id": result["content"][0]["id"], "content": "External result"}]}]
     elif protocol == "responses":
-        value["input"] += result["output"] + [{"type": "function_call_output", "call_id": result["output"][0]["call_id"], "output": "外部结果"}]
+        value["input"] += result["output"] + [{"type": "function_call_output", "call_id": result["output"][0]["call_id"], "output": "External result"}]
     else:
-        value["messages"] += [result["choices"][0]["message"], {"role": "tool", "tool_call_id": result["choices"][0]["message"]["tool_calls"][0]["id"], "content": "外部结果"}]
+        value["messages"] += [result["choices"][0]["message"], {"role": "tool", "tool_call_id": result["choices"][0]["message"]["tool_calls"][0]["id"], "content": "External result"}]
     if question:
         key = "input" if protocol == "responses" else "messages"
-        block = {"type": "input_text" if protocol == "responses" else "text", "text": "新的只读问题"}
+        block = {"type": "input_text" if protocol == "responses" else "text", "text": "New read-only question"}
         if merged:
             value[key][-1]["content"].append(block)
         else:

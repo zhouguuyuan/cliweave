@@ -1,3 +1,3 @@
-"""未修改原生 CLI 的会话接入内核，业务工具与审批归调用方。"""
+"""Session access through unmodified native CLIs; callers own tools and approvals."""
 
 __version__ = "0.3.3"

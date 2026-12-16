@@ -1,4 +1,4 @@
-"""真实 loopback HTTP MCP 中继，只准许本进程随机密钥。"""
+"""Actual loopback HTTP MCP relay accepting only this process random key."""
 import asyncio
 import json
 

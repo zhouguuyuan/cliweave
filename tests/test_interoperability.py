@@ -1,4 +1,4 @@
-"""三种前端协议 × 三种后端分派，覆盖工具亲和性、鉴权及失败流。"""
+"""Three frontend protocols and three backend dispatches cover tool affinity, authentication, and failed streams."""
 import asyncio
 import json
 
@@ -28,11 +28,11 @@ def gateway(tmp_path, monkeypatch):
 def request_body(protocol, model, stream=False, tools=False):
     body = {"model": model, "stream": stream}
     if protocol == "messages":
-        body.update(max_tokens=64, messages=[{"role": "user", "content": "测试"}])
+        body.update(max_tokens=64, messages=[{"role": "user", "content": "Test"}])
     elif protocol == "responses":
-        body["input"] = [{"role": "user", "content": "测试"}]
+        body["input"] = [{"role": "user", "content": "Test"}]
     else:
-        body["messages"] = [{"role": "user", "content": "测试"}]
+        body["messages"] = [{"role": "user", "content": "Test"}]
     if tools:
         if protocol == "messages":
             body["tools"] = [{"name": "Read", "input_schema": {"type": "object"}}]
@@ -56,7 +56,7 @@ def test_text_routing_and_incremental_stream(gateway, provider, protocol):
                                      headers={"authorization": "Bearer client-secret"}) as client:
             plain = await client.post(endpoint(protocol), json=request_body(protocol, provider))
             assert plain.status_code == 200, plain.text
-            assert "第一个第二个" in plain.text
+            assert "FirstSecond" in plain.text
             assert plain.headers["x-cliweave-account"] == provider
             assert FakeSession.instances[-1].target.account.provider == provider
             stream = await client.post(endpoint(protocol), json=request_body(protocol, provider, True))
@@ -64,12 +64,12 @@ def test_text_routing_and_incremental_stream(gateway, provider, protocol):
             if protocol == "responses":
                 rows = [json.loads(line[6:]) for line in stream.text.splitlines() if line.startswith("data: ")]
                 deltas = [r["delta"] for r in rows if r["type"] == "response.output_text.delta"]
-                assert deltas == ["第一个", "第二个"]
+                assert deltas == ["First", "Second"]
                 assert rows[-1]["type"] == "response.completed"
                 assert rows[-1]["response"]["output"][0]["id"] == next(r["item"]["id"] for r in rows if r["type"] == "response.output_item.added")
             elif protocol == "chat":
                 assert stream.text.endswith("data: [DONE]\n\n")
-                assert '"content": "第一个"' in stream.text and '"content": "第二个"' in stream.text
+                assert '"content": "First"' in stream.text and '"content": "Second"' in stream.text
             else:
                 assert stream.text.count('"type": "text_delta"') == 2
         assert not app.state.sessions
@@ -92,14 +92,14 @@ def test_tool_roundtrip_same_process_and_disabled_account(gateway, protocol):
             payload = first.json()
             if protocol == "messages":
                 body["messages"] += [{"role": "assistant", "content": payload["content"]},
-                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_cw_synthetic", "content": "外部结果"}]}]
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_cw_synthetic", "content": "External result"}]}]
             elif protocol == "responses":
-                body["input"] += payload["output"] + [{"type": "function_call_output", "call_id": payload["output"][0]["call_id"], "output": "外部结果"}]
+                body["input"] += payload["output"] + [{"type": "function_call_output", "call_id": payload["output"][0]["call_id"], "output": "External result"}]
             else:
-                body["messages"] += [payload["choices"][0]["message"], {"role": "tool", "tool_call_id": "toolu_cw_synthetic", "content": "外部结果"}]
+                body["messages"] += [payload["choices"][0]["message"], {"role": "tool", "tool_call_id": "toolu_cw_synthetic", "content": "External result"}]
             final = await client.post(endpoint(protocol), json=body)
             assert final.status_code == 200, final.text
-            assert "结果已接收" in final.text
+            assert "Results received" in final.text
             assert len(FakeSession.instances) == 1 and instance.closed
             assert instance.sent[0]["id"] == "toolu_cw_synthetic"
     asyncio.run(run())
@@ -173,7 +173,7 @@ def test_stream_failure_never_emits_success(gateway, protocol):
     async def run():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", headers={"x-api-key": "client-secret"}) as client:
             response = await client.post(endpoint(protocol), json=request_body(protocol, "agy", True))
-            assert "第一个" in response.text
+            assert "First" in response.text
             assert "response.completed" not in response.text
             assert '"finish_reason": "stop"' not in response.text
             assert "error" in response.text

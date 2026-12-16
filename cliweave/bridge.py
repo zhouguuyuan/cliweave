@@ -1,4 +1,4 @@
-"""官方 CLI 的模型回合桥：认证留在 CLI，业务工具只交给调用方执行。"""
+"""Official CLI model-turn bridge: authentication stays in the CLI; only the caller executes business tools."""
 from __future__ import annotations
 
 import asyncio
@@ -29,7 +29,7 @@ def prompt_messages(messages):
 
 
 def importable_history(body, results):
-    """已有前端/HTTP 上游的已完成工具可导入；丢失的本桥调用绝不能重新启动。"""
+    """Completed tools from an existing frontend/HTTP upstream can be imported; lost bridge calls must never be restarted."""
     ids = {result.get("tool_use_id") for result in results}
     if not ids or any(not isinstance(call_id, str) or call_id.startswith(TOOL_PREFIX) for call_id in ids):
         return False
@@ -40,7 +40,7 @@ def importable_history(body, results):
 
 
 def readonly_snapshot(body, results, tools, choice):
-    """新只读问题里的已配对工具历史不是对原活动进程的续接指令。"""
+    """Paired tool history in a new read-only question is not a continuation instruction for the original live process."""
     if not results or tools and choice.get("type") != "none":
         return False
     last = body["messages"][-1]
@@ -50,7 +50,7 @@ def readonly_snapshot(body, results, tools, choice):
     if isinstance(content, str):
         question = bool(content.strip())
     elif isinstance(content, list):
-        # 只看结果块之外的顶层新问题；工具结果内的文本不能冒充侧问。
+        # Inspect only top-level new questions outside result blocks; tool result text cannot impersonate a side question.
         question = any(b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip() for b in content)
     else:
         question = False
@@ -64,30 +64,30 @@ def readonly_snapshot(body, results, tools, choice):
 
 
 def request_option_error(body, provider=None):
-    """不能由原生客户端落实的控制项，必须在认证/进程启动前拒绝。"""
+    """Reject controls the native client cannot enforce before authentication or process startup."""
     for field in ("temperature", "top_p", "top_k", "stop", "stop_sequences"):
         value = body.get(field)
         if field in {"stop", "stop_sequences"} and value == []:
-            continue  # 空停止列表没有控制效果，与未指定相同。
+            continue  # An empty stop list has no effect, just like an omitted one.
         if value is not None:
-            return f"原生桥暂不支持请求参数 {field}；未启动模型"
+            return f"Native bridge does not support request parameter {field}; model not started"
     config = body.get("output_config", {})
     if not isinstance(config, dict):
-        return "output_config 须为对象；未启动模型"
+        return "output_config must be an object; model not started"
     effort = config.get("effort")
     if effort is not None:
         if not isinstance(effort, str) or effort not in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
-            return "output_config.effort 不是支持的思考级别；未启动模型"
+            return "output_config.effort is not a supported reasoning level; model not started"
         if provider == "claude" and effort not in {"low", "medium", "high", "xhigh", "max"}:
-            return "Claude 原生桥无法落实该 output_config.effort；未启动模型"
+            return "Native Claude bridge cannot enforce this output_config.effort; model not started"
         if provider == "agy":
-            return "agy 原生桥暂不支持独立 output_config.effort；请选择已声明思考级别的模型；未启动模型"
+            return "Native agy bridge does not support separate output_config.effort; select a model with a declared reasoning level; model not started"
     return None
 
 
 def client_tool(tool):
     if tool.get("type", "custom") != "custom":
-        raise ValueError("服务端工具需要宿主提供适配器；独立服务仅接受客户端工具")
+        raise ValueError("Server tools require a host adapter; the standalone service accepts only client tools")
     return tool
 
 
@@ -102,12 +102,12 @@ def _mcp_content(content):
             source = block["source"]
             if (not isinstance(source, dict) or source.get("type") != "base64"
                     or not isinstance(source.get("data"), str) or not isinstance(source.get("media_type"), str)):
-                raise ValueError("工具图像仅支持内联 base64；不代调用方访问图像 URL")
+                raise ValueError("Tool images require inline base64; image URLs are not fetched on behalf of callers")
             result.append({"type": "image", "data": source["data"], "mimeType": source["media_type"]})
         elif isinstance(block, dict) and block.get("type") in {"text", "image", "resource"}:
             result.append(block)
         else:
-            # MCP 不认识 tool_reference 等扩展；完整保留为 JSON 文本。
+            # MCP does not recognize extensions such as tool_reference; preserve them in full as JSON text.
             result.append({"type": "text", "text": json.dumps(block, ensure_ascii=False)})
     return result
 
@@ -133,7 +133,7 @@ class ClaudeBridgeSession:
         self.target = target
         self.spec = SimpleNamespace(timeout=timeout)
         self.process = None
-        self.account = None  # 原生登录身份不读取、不推断。
+        self.account = None  # Do not read or infer native sign-in identity.
         self.pending = set()
         self.tools = []
         self.choice = {"type": "auto"}
@@ -172,7 +172,7 @@ class ClaudeBridgeSession:
         if error := request_option_error(body, "claude"):
             return _error("unsupported_request_option", error)
         if os.name != "posix":
-            return _error("unsupported_platform", "模型桥需要 POSIX Unix socket；未启动模型")
+            return _error("unsupported_platform", "Model bridge requires POSIX Unix sockets; model not started")
         prepare_session = self.connection.prepare_session
         session_status = self.connection.session_status
         # 图片等不能通过 JSON 历史导入冒充原生多模态输入。
@@ -180,21 +180,21 @@ class ClaudeBridgeSession:
             content = message.get("content", [])
             if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") in {
                 "image", "document", "audio", "video"} for b in content):
-                return _error("unsupported_native_content", "原生桥暂不支持多模态历史；未启动模型")
+                return _error("unsupported_native_content", "Native bridge does not support multimodal history; model not started")
         self._tmp = tempfile.TemporaryDirectory(prefix="cliweave-claude-")
         root = Path(self._tmp.name)
         try:
             session = prepare_session("claude-official", str(root), self.target.model)
             _, code = await asyncio.to_thread(session_status, session)
             if code:
-                return _error("official_login_required", "官方 CLI 未确认订阅认证；未提交模型请求")
+                return _error("official_login_required", "Official CLI did not confirm subscription authentication; no model request submitted")
             system = body.get("system", [])
             if isinstance(system, str):
                 system_text = system
             elif isinstance(system, list) and all(isinstance(b, dict) and b.get("type") == "text" for b in system):
                 system_text = "\n\n".join(b["text"] for b in system)
             else:
-                return _error("unsupported_native_system", "原生桥需要文本系统指令；未提交模型请求")
+                return _error("unsupported_native_system", "Native bridge requires text system instructions; no model request submitted")
             self._configure_tools(body)
             system_text += ("\n\n你是当前调用方会话的模型后端，不是另一个执行业务任务的代理。"
                             "用户输入 JSON 中的 messages 是调用方完整的有序对话历史；按其中的角色理解上下文，"
@@ -221,7 +221,7 @@ class ClaudeBridgeSession:
             if effort in {"low", "medium", "high", "xhigh", "max"}:
                 arguments += ["--effort", effort]
             if allowed:
-                # 仅允许无副作用的中继；真正工具的批准仍发生在调用方。
+                # Allow only side-effect-free relays; the caller still approves actual tools.
                 arguments += ["--allowedTools", ",".join(allowed)]
             env = dict(session.environment)
             if type(body.get("max_tokens")) is int and body["max_tokens"] > 0:
@@ -235,11 +235,11 @@ class ClaudeBridgeSession:
             self.process.stdin.write(prompt.encode())
             await self.process.stdin.drain()
             self.process.stdin.close()
-            # init 只证明进程启动；等真实内容/工具/终态后才决定是否安全顺流。
+            # init proves only process startup; wait for actual content, tools, or a terminal result before deciding whether streaming is safe.
             return await self.prefetch()
         except (OSError, ValueError, TypeError):
-            # 不输出 CLI stderr、输入、凭据目录和原始异常。
-            return _error("native_start_failed", "无法启动官方 CLI 模型桥", native_started=self.process is not None)
+            # Do not expose CLI stderr, input, credential directories, or raw exceptions.
+            return _error("native_start_failed", "Cannot start the official CLI model bridge", native_started=self.process is not None)
 
     def _spawn(self, coroutine):
         task = asyncio.create_task(coroutine)
@@ -247,14 +247,14 @@ class ClaudeBridgeSession:
         task.add_done_callback(self._tasks.discard)
 
     async def _drain_stderr(self):
-        # 只排空以防管道阻塞，不将潜在身份/令牌写入日志或响应。
+        # Drain only to avoid blocked pipes; never write potential identity or tokens to logs or responses.
         while await self.process.stderr.read(65536):
             pass
 
     def _tool_disconnected(self):
         if not self._failed:
             self._failed = True
-            self._queue.put_nowait(_error("native_tool_disconnected", "原生工具中继已断开；结果不计送达，不重放工具"))
+            self._queue.put_nowait(_error("native_tool_disconnected", "Native tool relay disconnected; results are not considered delivered and tools will not be replayed"))
             if self.process is not None:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(self.process.pid, signal.SIGTERM)
@@ -268,7 +268,7 @@ class ClaudeBridgeSession:
         try:
             raw = await reader.readline()
             if not raw or len(raw) > LIMIT:
-                raise ValueError("非法中继请求")
+                raise ValueError("Invalid relay request")
             request = json.loads(raw)
             request_id = request["id"]
             method = request.get("method")
@@ -277,26 +277,26 @@ class ClaudeBridgeSession:
                           "inputSchema": tool["input_schema"]} for name, tool in self._names.items()]}
             elif method == "tools/call":
                 if self._failed:
-                    raise ValueError("模型桥已中止")
+                    raise ValueError("Model bridge aborted")
                 params = request.get("params", {})
                 tool = self._names.get(params.get("name"))
                 args = params.get("arguments", {})
                 if (tool is None or not isinstance(args, dict) or self.choice["type"] == "none"
                         or (self.choice["type"] == "tool" and tool["name"] != self.choice.get("name"))):
-                    raise ValueError("未声明或禁止的工具")
+                    raise ValueError("Undeclared or forbidden tool")
                 from jsonschema import SchemaError, ValidationError, validate
                 from referencing import Registry
                 from referencing.exceptions import Unresolvable
 
                 try:
-                    # 禁止 schema 的外部引用触发隐式 HTTP 请求；工具中继不获取远程资源。
+                    # Prevent external schema references from making implicit HTTP requests; the tool relay never fetches remote resources.
                     validate(args, tool["input_schema"], registry=Registry())
                 except (ValidationError, SchemaError, Unresolvable) as exc:
-                    raise ValueError("工具输入不满足调用方 schema") from exc
+                    raise ValueError("Tool input does not match the caller schema") from exc
                 call_id = TOOL_PREFIX + uuid.uuid4().hex
                 future = asyncio.get_running_loop().create_future()
                 self._waiters[call_id] = future
-                self._visible = True  # 一旦交出工具就不能跨目标重放。
+                self._visible = True  # Once a tool is handed off, cross-target replay is forbidden.
                 self._queue.put_nowait({"type": "tool", "id": call_id, "name": tool["name"], "input": args})
                 disconnected = asyncio.create_task(reader.read(1))
                 try:
@@ -304,20 +304,20 @@ class ClaudeBridgeSession:
                     if disconnected in done:
                         future.cancel()
                         self._tool_disconnected()
-                        raise ConnectionError("中继连接已断开")
+                        raise ConnectionError("Relay connection disconnected")
                     result = await future
                 finally:
                     disconnected.cancel()
                     await asyncio.gather(disconnected, return_exceptions=True)
                     self._waiters.pop(call_id, None)
             else:
-                raise ValueError("非法中继方法")
+                raise ValueError("Invalid relay method")
             response = {"jsonrpc": "2.0", "id": request_id, "result": result}
         except asyncio.CancelledError:
             writer.close()
             raise
         except (ValueError, TypeError, KeyError, OSError):
-            response = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "工具中继失败"}}
+            response = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Tool relay failed"}}
         finally:
             self._tasks.discard(task)
         try:
@@ -342,10 +342,10 @@ class ClaudeBridgeSession:
             self._first = first
             self.ready = True
             return {"type": "ready", "account": None}
-        return _error("native_timeout", "原生模型回合超时；不会重放")
+        return _error("native_timeout", "Native model turn timed out; it will not be replayed")
 
     def continuation(self, body):
-        # 仅重置新一轮模型响应的可见性；已完成工具只作为历史传给后继，绝不重执行。
+        # Reset visibility only for the new model response; pass completed tools forward as history, never re-execute them.
         self._visible = False
         messages = body.get("messages", [])
         last_assistant = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1)
@@ -363,10 +363,10 @@ class ClaudeBridgeSession:
         call_id = command.get("id")
         future = self._waiters.get(call_id)
         if future is None or future.done():
-            raise ValueError("工具结果没有匹配的原生调用")
+            raise ValueError("Tool result has no matching native call")
         content = _mcp_content(command.get("content", []))
         if self._continuation:
-            content.append({"type": "text", "text": "调用方在工具结果之后新增的有序消息：\n" + prompt_json(self._continuation)})
+            content.append({"type": "text", "text": "Ordered caller messages added after the tool results:\n" + prompt_json(self._continuation)})
             self._continuation = []
         future.set_result({"content": content, "isError": command.get("is_error", False)})
 
@@ -387,25 +387,25 @@ class ClaudeBridgeSession:
                 return None
             stage = "line_limit"
             if len(line) > LIMIT:
-                raise ValueError("原生事件超过单行上限")
+                raise ValueError("Native event exceeds the single-line limit")
             stage = "non_json"
             event = json.loads(line)
             stage = "event_shape"
             if not isinstance(event, dict):
-                raise TypeError("事件不是对象")
+                raise TypeError("Event is not an object")
             stage = "parent_tool"
             if event.get("parent_tool_use_id"):
-                raise ValueError("模型后端不得启动子代理")
+                raise ValueError("Model backend must not start subagents")
             return event
 
         async def finish():
             nonlocal stage
-            # result 是回合终态，不是进程已退出；继续排空，避免退出被满管道卡住。
+            # result is the terminal turn state, not process exit; keep draining so full pipes do not block shutdown.
             while (tail := await read_event()) is not None:
                 stage = "post_result_event"
                 if tail.get("type") in {"assistant", "user", "stream_event", "result"} or (
                         tail.get("type") == "system" and tail.get("subtype") == "permission_denied"):
-                    raise ValueError("终态后出现新回合或策略拒绝；不能伪造完成")
+                    raise ValueError("A new turn or policy denial appeared after the terminal result; completion cannot be claimed")
             stage = "exit_wait"
             await self.process.wait()
 
@@ -418,20 +418,20 @@ class ClaudeBridgeSession:
                     stage = "stream_event"
                     ev = event.get("event", {})
                     if not isinstance(ev, dict):
-                        raise TypeError("流事件须为对象")
+                        raise TypeError("Stream event must be an object")
                     if ev.get("type") == "message_start":
                         message = ev.get("message", {})
                         if not isinstance(message, dict):
-                            raise TypeError("流消息须为对象")
+                            raise TypeError("Stream message must be an object")
                         self.served_model = message.get("model")
                     elif ev.get("type") == "content_block_delta":
                         delta = ev.get("delta", {})
                         if not isinstance(delta, dict):
-                            raise TypeError("流增量须为对象")
+                            raise TypeError("Stream delta must be an object")
                         if delta.get("type") == "text_delta":
                             text = delta.get("text", "")
                             if not isinstance(text, str):
-                                raise TypeError("文本增量须为字符串")
+                                raise TypeError("Text delta must be a string")
                             if text:
                                 partial = self._visible = True
                                 self._queue.put_nowait({"type": "text", "text": text})
@@ -440,40 +440,40 @@ class ClaudeBridgeSession:
                     if event.get("error"):
                         code = event["error"]
                         if not isinstance(code, str):
-                            raise TypeError("模型错误类别须为字符串")
-                        self._queue.put_nowait(_error(code, "官方 CLI 返回模型错误", safe_fallback=code == "rate_limit" and not self._visible))
+                            raise TypeError("Model error type must be a string")
+                        self._queue.put_nowait(_error(code, "Official CLI returned a model error", safe_fallback=code == "rate_limit" and not self._visible))
                         return
                     message = event.get("message", {})
                     if not isinstance(message, dict) or not isinstance(message.get("content", []), list):
-                        raise TypeError("模型消息须含内容块列表")
+                        raise TypeError("Model message must contain a list of content blocks")
                     for block in message.get("content", []):
                         if not isinstance(block, dict) or block.get("type") == "text" and not isinstance(block.get("text"), str):
-                            raise TypeError("模型内容块无效")
+                            raise TypeError("Invalid model content block")
                         if not partial and block.get("type") == "text" and block.get("text"):
                             self._visible = True
                             self._queue.put_nowait({"type": "text", "text": block["text"]})
                     partial = False
                 elif kind == "user" and self._waiters:
                     stage = "user_message"
-                    # 原生取消/拒绝仍在等待调用方的 MCP 请求时，不能把原生重试交出再执行。
+                    # Do not forward a native retry while a cancelled or denied native call still awaits the caller MCP request.
                     message = event.get("message", {})
                     if not isinstance(message, dict) or not isinstance(message.get("content", []), list):
-                        raise TypeError("原生用户消息须含内容块列表")
+                        raise TypeError("Native user message must contain a list of content blocks")
                     if any(isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error") for b in message.get("content", [])):
                         self._tool_disconnected()
                         return
                 elif kind == "system" and event.get("subtype") == "permission_denied":
-                    self._queue.put_nowait(_error("permission_denied", "原生策略拒绝模型桥工具；不会跨目标重放"))
+                    self._queue.put_nowait(_error("permission_denied", "Native policy denied a model bridge tool; no cross-target replay"))
                     return
                 elif kind == "rate_limit_event":
                     stage = "rate_limit_info"
                     info = event.get("rate_limit_info", {})
                     if not isinstance(info, dict):
-                        raise TypeError("非法原生额度事件")
+                        raise TypeError("Invalid native quota event")
                     self.rate_limits.append({k: info[k] for k in ("status", "rateLimitType", "utilization", "resetsAt") if k in info})
                     self.rate_limits = self.rate_limits[-16:]
                     if info.get("status") == "rejected" and not self._visible:
-                        self._queue.put_nowait(_error("rate_limit", "官方 CLI 明确拒绝当前额度请求", safe_fallback=True,
+                        self._queue.put_nowait(_error("rate_limit", "Official CLI explicitly rejected this quota request", safe_fallback=True,
                                                       resets_at=info.get("resetsAt")))
                         return
                 elif kind == "result":
@@ -486,20 +486,20 @@ class ClaudeBridgeSession:
                             or event.get("subtype") != "success" or event.get("permission_denials")
                             or event.get("terminal_reason") in {"aborted_streaming", "aborted_tools"}):
                         self._queue.put_nowait(_error("permission_denied" if event.get("permission_denials") else "native_failed",
-                                                     "官方 CLI 终态不满足成功契约；不会重放"))
+                                                     "Official CLI terminal state does not satisfy the success contract; no replay"))
                     else:
                         self._queue.put_nowait({"type": "done", "status": "success", "native_exit_code": 0,
                                                "usage": self.usage, "stop_reason": event.get("stop_reason", "end_turn")})
                     return
             if not terminal:
-                self._queue.put_nowait(_error("native_output_closed", "原生输出在成功终态前关闭；不会重放"))
+                self._queue.put_nowait(_error("native_output_closed", "Native output closed before a successful terminal state; no replay"))
         except (OSError, ValueError, TypeError, AttributeError, TimeoutError) as exc:
             if isinstance(exc, TimeoutError) and terminal:
                 stage = "exit_wait_timeout"
             code = "native_exit_timeout" if stage == "exit_wait_timeout" else "native_protocol_error"
-            failure = _error(code, "原生模型桥事件或进程退出未满足契约；不会重放")
+            failure = _error(code, "Native model bridge events or process exit did not satisfy the contract; no replay")
             failure["error"].update(diagnostic_stage=stage, exception_type=type(exc).__name__)
-            logging.getLogger(__name__).warning("原生模型桥失败 diagnostic_stage=%s exception_type=%s", stage, type(exc).__name__)
+            logging.getLogger(__name__).warning("Native model bridge failed diagnostic_stage=%s exception_type=%s", stage, type(exc).__name__)
             self._queue.put_nowait(failure)
 
     async def event(self, deadline=None):
@@ -564,7 +564,7 @@ class ClaudeBridgeSession:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         if self._server:
-            # Python 3.13+ 会等待活动连接；先取消待结果回调并关闭 writer，避免清理死锁。
+            # Python 3.13+ waits for active connections; cancel pending result callbacks and close the writer first to avoid cleanup deadlocks.
             await self._server.wait_closed()
         if self._tmp:
             self._tmp.cleanup()

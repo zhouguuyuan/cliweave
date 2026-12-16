@@ -1,16 +1,16 @@
-# 插件接入
+# Plugin integration
 
-CliWeave 可以独立作为 loopback HTTP 上游，也可以在宿主进程内作为模型后端。后者不要求安装 FastAPI、uvicorn、httpx 或 Orchestra；基础包仅依赖协议校验库与已安装的原生客户端。
+CliWeave can run as a standalone loopback HTTP upstream or an in-process model backend. In-process use requires neither FastAPI, uvicorn, httpx, nor Orchestra. The base package depends only on protocol validation libraries and installed native clients.
 
-## API 1 契约
+## API 1 contract
 
-入口为 `cliweave.plugin.create_session`，也可通过 `cliweave.model_backends` entry points 加载 `claude`、`codex`、`agy`。`describe()` 返回认证、路由、工具执行、费用和历史导入的所有权边界；不以插件导入成功代替推理验收。
+Use `cliweave.plugin.create_session`, or load `claude`, `codex`, and `agy` through `cliweave.model_backends` entry points. `describe()` reports ownership boundaries for authentication, routing, tool execution, spending, and history import. Importing a plugin does not establish inference acceptance.
 
 ```python
 from types import SimpleNamespace
 from cliweave.plugin import create_session
 
-# target.model 必须是此账号真实可用的原生模型；示例不保证账号可见性。
+# target.model must be a native model available to this account; example models may not be visible.
 target = SimpleNamespace(model="your-native-model")
 session = create_session("codex", target, timeout=120, api_version="1")
 try:
@@ -24,7 +24,7 @@ try:
     while True:
         event = await session.event()
         if event["type"] == "text":
-            consume_text(event["text"])  # 宿主自己的输出函数
+            consume_text(event["text"])  # Host-owned output function
         elif event["type"] == "error":
             raise RuntimeError(event["error"]["code"])
         elif event["type"] == "done":
@@ -36,36 +36,36 @@ finally:
     await session.close()
 ```
 
-这是异步函数内的最小文本示例；`consume_text` 由宿主实现。创建会话不提交推理，`start` 会真实消耗原生额度。宿主必须在断连、超时、取消或错误后调用 `close()`，不能遗留自己的原生进程。
+This minimal text example runs inside an async function; the host implements `consume_text`. Session creation submits no inference, but `start` consumes native quota. Hosts must call `close()` after disconnection, timeout, cancellation, or error, leaving no owned native processes behind.
 
-### 工具与上下文
+### Tools and context
 
-- `start(body)` 接受规范化的 Messages 文本/客户端工具请求，返回 `ready` 或受控错误；通过 `event()` 获取 `text`、`tool`、`done`、`error`。
-- 收到 `tool` 时，真实执行和审批仍由宿主负责。宿主先验证后续有序历史和工具 ID，再调用 `continuation(updated_body)` 登记新增消息，随后 `await send({"id": event["id"], "content": result_blocks, "is_error": False})` 把结果交回同一会话；不能重建进程伪装续接。
-- 宿主若需要预取，可使用 `prefetch`；结束时必须检查 `completed(event)`，不能只根据进程退出 0、最后一段文本或空流宣告成功。
-- `connection` 可注入宿主原生连接准备对象；`tool_adapter` 只转换宿主明确支持的服务端工具定义，不授予业务执行权限。工具目录、调用 ID、JSON schema 与上下文所有者必须由宿主保持一致。
-- 历史导入是有序可见文本/JSON，不是原生隐藏状态迁移。进程内插件不自动提供 HTTP Responses 历史缓存；该缓存属于独立 HTTP 协议层。
-- Codex/agy 的输出 token 上限是模型指令提示，不是硬性预算；宿主仍须设置超时和实际费用政策。
+- `start(body)` accepts normalized Messages text/client-tool requests and returns `ready` or a controlled error. Read `text`, `tool`, `done`, and `error` through `event()`.
+- On `tool`, the host retains execution and approval responsibility. Validate subsequent ordered history and tool IDs, register new messages with `continuation(updated_body)`, then return results to the same session with `await send({"id": event["id"], "content": result_blocks, "is_error": False})`. Recreating a process is not continuation.
+- Hosts may use `prefetch`. At completion, check `completed(event)`; exit code 0, final text, or an empty stream alone does not establish success.
+- `connection` injects host native connection preparation. `tool_adapter` converts only explicitly supported server-tool definitions and grants no business execution permission. The host must keep catalogs, call IDs, JSON schemas, and context ownership consistent.
+- History import is ordered visible text/JSON, not native hidden-state migration. In-process plugins do not supply HTTP Responses history caching; that belongs to the standalone HTTP protocol layer.
+- Codex/agy output token limits are model instructions, not hard budgets. Hosts must still set timeouts and actual spending policy.
 
-### 账号引用不能偷换
+### Preserve account reference ownership
 
-`target.account` 可为 `cliweave.accounts.Account`；或者通过 `account_resolver(target)` 返回实际 Account。Account 的 provider 必须与后端一致。
+`target.account` may be a `cliweave.accounts.Account`, or `account_resolver(target)` may return the actual Account. Its provider must match the backend.
 
-为兼容明确的本机默认连接，允许 `{"mode":"configured","ref":"claude-code"}`、`configured/codex`、`configured/agy` 各自对应其后端。其他 `auto`、`managed` 或自定义账号引用必须由宿主 resolver 解析，不能默默借用默认 HOME。插件不读取认证文件、不迁移令牌，也不在启动失败后自动换账号。
+Explicit local default connections may use `{"mode":"configured","ref":"claude-code"}`, `configured/codex`, or `configured/agy` for the matching backend. Other `auto`, `managed`, or custom references require the host resolver; never silently borrow the default HOME. The plugin neither reads authentication files nor migrates tokens, and does not switch accounts automatically after startup failure.
 
-## Orchestra 额外适配
+## Orchestra adapter
 
-`cliweave.orchestra.session_for(target, **host)` 只接受 `claude-official` / `codex-official`，保留旧 `ClaudeBridgeSession` 构造及 `PROTOCOL_VERSION = "1"`。宿主多后端适配通过默认关闭的 `settings.native_cliweave_bridge` 开关接线；旧 `native_claude_bridge` 仍仅开启 Claude。
+`cliweave.orchestra.session_for(target, **host)` accepts only `claude-official` / `codex-official`, preserving the legacy `ClaudeBridgeSession` constructor and `PROTOCOL_VERSION = "1"`. Host multi-backend integration uses the default-off `settings.native_cliweave_bridge` switch; legacy `native_claude_bridge` remains Claude-only.
 
-Orchestra 注入自己的原生连接准备函数和服务端工具适配器，保留模型池、准入、费用、审计与执行。响应 provider 标记使用实际 `claude-official` / `codex-official`，不把 Codex 标为 SeatMux。agy 的 `auto/antigravity` 继续由 SeatMux 所有，不能走此工厂替换为默认 agy。
+Orchestra injects its native connection preparation and server-tool adapter while retaining model pools, admission, spending, audit, and execution. Response provider labels use actual `claude-official` / `codex-official`, never labeling Codex as SeatMux. agy `auto/antigravity` remains SeatMux-owned and cannot be replaced with default agy through this factory.
 
-安装新插件不等于宿主已升级。先在独立实例验证宿主接线，再遵循既有发布流程；活动工具轮期间不能重启，不自动启用新后继或付费渠道。
+Installing a new plugin does not upgrade the host. Verify host wiring in an isolated instance before following the established release process. Do not restart during active tool turns or automatically enable new successors or paid channels.
 
-## 最小验证
+## Targeted verification
 
 ```bash
 python -m pytest -q tests/test_plugin_contract.py tests/test_rpc_backends.py
 python -m pytest -q tests/test_readonly_isolation.py tests/test_protocol_fidelity.py
 ```
 
-测试包含无 HTTP/Orchestra 依赖导入、账号 resolver 拒绝、宿主连接注入、合成原生子进程的工具往返，以及只读侧问不消费主 pending 的行为。其他网关可改为消费 loopback 的 `/v1/messages`、`/v1/responses`、`/v1/chat/completions`；不会因基础兼容接口自动获得 WebSocket、多模态或跨进程恢复能力。
+Tests cover imports without HTTP/Orchestra dependencies, account resolver rejection, host connection injection, synthetic native subprocess tool round trips, and read-only side questions preserving main pending calls. Other gateways may consume loopback `/v1/messages`, `/v1/responses`, and `/v1/chat/completions` instead. Basic compatibility does not provide WebSocket, multimodal support, or cross-process recovery.

@@ -1,4 +1,4 @@
-"""原生同角色逻辑回合不能因 Responses 输出项目切分而丢掉工具配对。"""
+"""Native same-role logical turns must preserve tool pairing across split Responses output items."""
 import asyncio
 from copy import deepcopy
 

@@ -1,4 +1,4 @@
-"""仅管理密钥可用的本机控制面；不接收供应商 token 或任意命令。"""
+"""Local control plane accessible only with a management key; accepts neither provider tokens nor arbitrary commands."""
 from __future__ import annotations
 
 import asyncio
@@ -15,11 +15,11 @@ from .quotas import query_quota, snapshot
 
 async def account_status(account):
     if account.provider == "agy":
-        # agy 没有只读登录状态命令；不以安装成功或模型目录冒充认证。
+        # agy has no read-only sign-in status command; installation or a model catalog does not prove authentication.
         import shutil
         return {"status": "unknown", "installed": shutil.which("agy") is not None,
                 "authentication_verified": False, "generation_verified": False,
-                "message": "请在原生 agy 内确认登录；ACP authenticate 可能交互，不在只读检查中触发"}
+                "message": "Confirm sign-in in native agy; ACP authenticate can be interactive and is not triggered by read-only checks"}
     with tempfile.TemporaryDirectory(prefix="cliweave-check-") as cwd:
         session = account_session(account, cwd)
         if account.provider == "claude":
@@ -67,7 +67,7 @@ async def native_models(account):
         init = await rpc.request("initialize", {"protocolVersion": 1, "clientCapabilities": {
             "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
         if "oauth-personal" not in {a.get("id") for a in init.get("authMethods", [])}:
-            raise ValueError("agy 未声明原生 personal OAuth")
+            raise ValueError("agy did not declare native personal OAuth")
         await rpc.request("authenticate", {"methodId": "oauth-personal"})
         result = await rpc.request("session/new", {"cwd": rpc._tmp.name, "mcpServers": []})
         models = result.get("models", {})
@@ -95,7 +95,7 @@ def install_management(app, store, error):
 
         from fastapi.responses import FileResponse
         if filename not in {"console.css", "console.js"}:
-            raise error(404, "not_found", "资源不存在")
+            raise error(404, "not_found", "Resource not found")
         return FileResponse(Path(__file__).with_name("web") / filename,
                             media_type="text/css" if filename.endswith(".css") else "text/javascript",
                             headers={"cache-control": "no-cache", "x-content-type-options": "nosniff"})
@@ -104,15 +104,15 @@ def install_management(app, store, error):
         raw = bytearray()
         async for chunk in request.stream():
             if len(raw) + len(chunk) > 65536:
-                raise error(413, "request_too_large", "管理请求超过64KiB")
+                raise error(413, "request_too_large", "Management request exceeds 64 KiB")
             raw.extend(chunk)
         try:
             value = json.loads(raw)
             if not isinstance(value, dict):
-                raise TypeError("管理请求须为对象")
+                raise TypeError("Management request must be an object")
             return value
         except (ValueError, TypeError) as exc:
-            raise error(400, "invalid_request_error", "管理请求须为 JSON 对象") from exc
+            raise error(400, "invalid_request_error", "Management request must be a JSON object") from exc
 
     def mutate(function, *args):
         try:
@@ -128,20 +128,20 @@ def install_management(app, store, error):
     async def add(request: Request):
         row = await body(request)
         if set(row) - {"id", "provider", "directory", "isolated"}:
-            raise error(400, "invalid_request_error", "账号登记只接受 id、provider、directory、isolated；不接收凭据")
+            raise error(400, "invalid_request_error", "Account registration accepts only id, provider, directory, and isolated; credentials are not accepted")
         if type(row.get("isolated", False)) is not bool or row.get("isolated") and row.get("directory"):
-            raise error(400, "invalid_request_error", "隔离账号与已有目录不能同时指定")
+            raise error(400, "invalid_request_error", "An isolated account and an existing directory cannot both be specified")
         directory = row.get("directory")
         created = None
         if row.get("isolated"):
             mutate(identifier, row.get("id"))
             if row.get("provider") not in PROVIDERS:
-                raise error(400, "invalid_request_error", "未知原生客户端")
+                raise error(400, "invalid_request_error", "Unknown native client")
             created = store.home / "profiles" / row["id"]
             try:
                 created.mkdir(parents=True, mode=0o700, exist_ok=False)
             except OSError as exc:
-                raise error(409, "profile_exists", "隔离目录已存在或无法创建；不会覆盖") from exc
+                raise error(409, "profile_exists", "Isolated directory already exists or cannot be created; it will not be overwritten") from exc
             directory = str(created)
         try:
             account = mutate(store.add_account, row.get("id"), row.get("provider"), directory)
@@ -172,7 +172,7 @@ def install_management(app, store, error):
                     store.save_auth(account_id, result)
                     return result
             except (ValueError, OSError, TimeoutError):
-                raise error(502, "native_check_failed", "原生认证检查失败；没有启动生成或自动换账号")
+                raise error(502, "native_check_failed", "Native authentication check failed; no generation started or automatic account switch occurred")
 
     @app.get("/v0/management/accounts/{account_id}/models")
     async def discover(account_id: str):
@@ -182,13 +182,13 @@ def install_management(app, store, error):
                 async with asyncio.timeout(30):
                     return await native_models(account)
             except (ValueError, KeyError, OSError, TimeoutError):
-                raise error(502, "native_catalog_failed", "无法读取原生模型目录；检查客户端登录和版本，不会提交推理")
+                raise error(502, "native_catalog_failed", "Cannot read the native model catalog; check client sign-in and version. No inference is submitted")
 
     @app.post("/v0/management/accounts/bulk")
     async def bulk(request: Request):
         row = await body(request)
         if set(row) != {"ids", "action"}:
-            raise error(400, "invalid_request_error", "批量操作需要 ids 和 action")
+            raise error(400, "invalid_request_error", "Bulk operations require ids and action")
         return mutate(store.bulk, row["ids"], row["action"])
 
     @app.post("/v0/management/accounts/{account_id}/quota")
@@ -200,8 +200,8 @@ def install_management(app, store, error):
         except (ValueError, OSError, TimeoutError) as exc:
             code = getattr(exc, "code", "native_quota_unavailable")
             value = snapshot("native", status="error", error=code,
-                             message="原生客户端拒绝了当前账号的地区/资格检查；未绕过该限制" if code == "native_eligibility_denied"
-                             else "原生额度查询失败；未提交推理、读取凭据或切换账号")
+                             message="Native client rejected the region/eligibility check for this account; the restriction was not bypassed" if code == "native_eligibility_denied"
+                             else "Native quota query failed; no inference submitted, credentials read, or account switch performed")
         return store.save_quota(account_id, value)
 
     @app.get("/v0/management/overview")
@@ -225,7 +225,7 @@ def install_management(app, store, error):
     async def route(request: Request):
         row = await body(request)
         if set(row) - {"alias", "account_id", "model", "enabled"}:
-            raise error(400, "invalid_request_error", "模型路由包含未知字段")
+            raise error(400, "invalid_request_error", "Model route contains unknown fields")
         mutate(store.route, row.get("alias"), row.get("account_id"), row.get("model"), row.get("enabled", True))
         return {"configured": True}
 
@@ -242,13 +242,13 @@ def install_management(app, store, error):
     @app.get("/v0/management/capabilities")
     async def capabilities():
         return {"backends": ["claude", "codex", "agy"], "protocols": ["messages", "responses", "chat.completions"],
-                "client_tools": True, "custom_tools": "Responses 仅支持纯文本 input；grammar 请求在启动前拒绝",
+                "client_tools": True, "custom_tools": "Responses supports plain-text input only; grammar requests are rejected before startup",
                 "native_sampling_controls": False, "strict_tool_generation": False,
                 "custom_grammar": False, "async_tool_results": False, "merged_readonly_question": True,
                 "multimodal": False, "previous_response_id": True, "response_history_storage": "bounded_memory_visible_only", "websocket": False,
                 "supports_websocket": False, "supports_multimodal": False, "independent_deployment": True,
                 "plugins": ["orchestra.native_backends", "cliweave.model_backends"], "plugin_api_version": "1",
-                "features": ["账号批量管理", "原生额度观测与重置时间", "仅本地状态重置", "SSE 增量与缓存用量保真", "只读侧问隔离"],
+                "features": ["Bulk account management", "Native quota observations and reset times", "Local-only state reset", "Faithful SSE deltas and cache usage", "Read-only side-question isolation"],
                 "provider_quota_reset_supported": False,
                 "quota_sources": {"codex": "account/rateLimits/read", "claude": "native rate_limit_event", "agy": "native usage (default profile only)"},
                 "account_failover_after_start": False, "credentials": "native_client_owned",

@@ -1,4 +1,4 @@
-"""原生 stdio RPC 回合的公共生命周期；不把任意 RPC 暴露到 HTTP。"""
+"""Shared lifecycle for native stdio RPC turns; arbitrary RPC is not exposed over HTTP."""
 from __future__ import annotations
 
 import asyncio
@@ -16,7 +16,7 @@ def history_prompt(body):
     for message in body.get("messages", []):
         content = message.get("content", [])
         if isinstance(content, list) and any(b.get("type") not in {"text", "tool_use", "tool_result"} for b in content):
-            raise ValueError("该原生桥只接受文本和客户端工具历史")
+            raise ValueError("This native bridge accepts only text and client tool history")
     return prompt_json({"system": body.get("system", []), "messages": prompt_messages(body.get("messages", [])),
                         "tool_choice": body.get("tool_choice", {"type": "auto"}),
                         "max_output_tokens_hint": body.get("max_tokens")})
@@ -58,7 +58,7 @@ class RPCBridgeSession(ClaudeBridgeSession):
         finally:
             self._requests.pop(key, None)
 
-    def fail(self, code="native_protocol_error", message="原生回合失败；不会重放"):
+    def fail(self, code="native_protocol_error", message="Native turn failed; no replay"):
         if not self._failed:
             self._failed = True
             self._queue.put_nowait(_error(code, message))
@@ -71,27 +71,27 @@ class RPCBridgeSession(ClaudeBridgeSession):
             while line := await self.process.stdout.readline():
                 row = json.loads(line)
                 if not isinstance(row, dict):
-                    raise TypeError("无效 RPC 对象")
+                    raise TypeError("Invalid RPC object")
                 if "method" in row:
                     await self.native_event(row)
                 elif row.get("id") in self._requests:
                     future = self._requests[row["id"]]
                     if not future.done():
                         if "error" in row or not isinstance(row.get("result"), dict):
-                            future.set_exception(ValueError("原生客户端拒绝请求"))
+                            future.set_exception(ValueError("Native client rejected the request"))
                         else:
                             future.set_result(row["result"])
             if not self._native_done:
-                self.fail("native_output_closed", "原生连接在成功终态前关闭")
+                self.fail("native_output_closed", "Native connection closed before a successful terminal state")
         except (ValueError, TypeError, KeyError, OSError):
             self.fail()
         finally:
             for future in self._requests.values():
                 if not future.done():
-                    future.set_exception(ValueError("原生连接已关闭"))
+                    future.set_exception(ValueError("Native connection closed"))
 
     async def wait_runner(self, timeout):
-        # app-server/ACP 是常驻服务，协议成功后受控结束自有进程，不等待自然退出。
+        # app-server/ACP are persistent services; after protocol success, terminate the owned process in a controlled manner without waiting for natural exit.
         if self._native_done and self.process and self.process.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(self.process.pid, signal.SIGTERM)

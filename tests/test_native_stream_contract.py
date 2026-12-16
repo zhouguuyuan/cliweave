@@ -1,4 +1,4 @@
-"""用官方形状的 Messages 事件验证转换，不依赖本项目的 SSE 生产器。"""
+"""Verify conversion using official-shaped Messages events independently of the project SSE producer."""
 import asyncio
 import json
 
@@ -34,7 +34,7 @@ def convert(events, protocol="responses", custom=None, completed=None):
     async def run():
         async def source():
             for event in events:
-                # 按字节切分覆盖 UTF-8、CRLF 和独立的 SSE 注释。
+                # Byte-level splitting covers UTF-8, CRLF, and independent SSE comments.
                 data = (": heartbeat\r\nevent: " + event["type"] + "\r\ndata: " + json.dumps(event, ensure_ascii=False) + "\r\n\r\n").encode()
                 for offset in range(0, len(data), 7):
                     yield data[offset:offset + 7]

@@ -1,4 +1,4 @@
-"""工具目录重排不是权限改变；真实目录/策略变化仍不得消费 pending。"""
+"""Catalog reordering is not a permission change; actual catalog/policy changes must preserve pending calls."""
 import asyncio
 from copy import deepcopy
 

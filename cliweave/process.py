@@ -1,7 +1,7 @@
-"""官方无头 CLI 的单次执行、终态解析与自有进程组清理。
+"""Single execution, terminal result parsing, and owned process group cleanup for official headless CLIs.
 
-只运行调用方给出的 argv/env：不读取凭据或配置目录、不追加权限参数、不换模型、不重放。
-进程以 start_new_session=True 启动，清理只针对本调用创建的进程组（pgid == 组长 pid）。
+Run only caller-supplied argv/env: do not read credentials or configuration directories, append permission flags, switch models, or replay.
+Start with start_new_session=True; clean up only the process group created by this call (pgid == leader pid).
 """
 from __future__ import annotations
 
@@ -13,10 +13,10 @@ import time
 
 __all__ = ["run_cli", "parse_cli_result", "group_exists", "signal_group"]
 
-_TERM_GRACE = 5.0       # 超时/取消后等待组长退出并收齐 stderr 的上限
-_DESCENDANT_GRACE = 0.3  # 正常退出后残留后代 SIGTERM 到 SIGKILL 的间隔
-_KILL_WAIT = 1.0        # SIGKILL 后确认组消失的上限
-_REMAINED = "CLI 退出后仍有本次同组后代；已尝试回收，不计成功"
+_TERM_GRACE = 5.0       # Maximum wait for leader exit and stderr collection after timeout/cancellation
+_DESCENDANT_GRACE = 0.3  # Delay between SIGTERM and SIGKILL for descendants remaining after normal exit
+_KILL_WAIT = 1.0        # Maximum wait to confirm group disappearance after SIGKILL
+_REMAINED = "Owned descendants remained after CLI exit; cleanup attempted, not counted as success"
 
 
 def _failure(code: str, message: str, exit_code: int = 1, diagnostic: str = "", *,
@@ -31,7 +31,7 @@ def _failure(code: str, message: str, exit_code: int = 1, diagnostic: str = "", 
 
 
 def group_exists(pid: int) -> bool:
-    """只探测本次 start_new_session 创建的组；无法确认时不声称已清理。"""
+    """Probe only the group created by this start_new_session; do not claim cleanup when unconfirmed."""
     if not hasattr(os, "killpg"):
         return True
     try:
@@ -45,7 +45,7 @@ def group_exists(pid: int) -> bool:
 
 def signal_group(pid: int, sig: int) -> None:
     if not hasattr(os, "killpg"):
-        raise NotImplementedError("unsupported_platform: 当前平台无 POSIX 进程组")
+        raise NotImplementedError("unsupported_platform: POSIX process groups are unavailable on this platform")
     try:
         os.killpg(pid, sig)
     except ProcessLookupError:
@@ -60,7 +60,7 @@ def _wait_group_gone(pid: int, seconds: float) -> bool:
 
 
 def _kill_remaining(pid: int, grace: float) -> None:
-    """组长已回收后处理同组残留：先 TERM，有界等待后 KILL。"""
+    """After reaping the leader, handle remaining group members with TERM, a bounded wait, then KILL."""
     signal_group(pid, signal.SIGTERM)
     if not _wait_group_gone(pid, grace):
         signal_group(pid, signal.SIGKILL)
@@ -69,29 +69,29 @@ def _kill_remaining(pid: int, grace: float) -> None:
 
 def run_cli(prompt: str, cwd: str, timeout: float, argv: list[str], env: dict,
             channel: str, *, result_parser=None) -> tuple[dict, int, str]:
-    """执行一次官方 CLI（JSON 输出），返回 (payload, exit_code, diagnostic)。"""
+    """Execute the official CLI once with JSON output; return (payload, exit_code, diagnostic)."""
     if os.name != "posix" or not hasattr(os, "killpg"):
-        return _failure("unsupported_platform", "当前平台不支持自有进程组清理；未启动任务", 2)
+        return _failure("unsupported_platform", "This platform does not support owned process group cleanup; task not started", 2)
     started = time.monotonic()
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, cwd=cwd, env=env,
                                 start_new_session=True)
     except OSError:
-        return _failure("cli_unavailable", "无法启动官方 CLI")
+        return _failure("cli_unavailable", "Cannot start official CLI")
     try:
         stdout, stderr = proc.communicate(prompt.encode(), timeout=timeout)
     except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
-        # 包含已经退出的组长留下的后代；仅操作本调用拥有的进程组。
+        # Include descendants left by an exited leader; operate only on the process group owned by this call.
         stderr = _stop_after_interrupt(proc)
         cancelled = isinstance(exc, KeyboardInterrupt)
         return _failure("cancelled" if cancelled else "timeout",
-                        "任务已停止；不会自动重放", 130 if cancelled else 124,
+                        "Task stopped; no automatic replay", 130 if cancelled else 124,
                         stderr.decode(errors="replace"), native_exit_code=proc.returncode)
     diagnostic = stderr.decode(errors="replace")
     descendants_at_exit = group_exists(proc.pid)
     if descendants_at_exit:
-        # EOF 只证明输出已关闭；正常退出也必须回收本次自有组，不算任务成功。
+        # EOF proves only output closure; normal exit still requires owned group cleanup and does not prove task success.
         _kill_remaining(proc.pid, _DESCENDANT_GRACE)
     parser = result_parser or parse_cli_result
     return parser(stdout, diagnostic, proc.returncode, descendants_at_exit, channel, started)
@@ -106,7 +106,7 @@ def _stop_after_interrupt(proc: subprocess.Popen) -> bytes:
         try:
             _, stderr = proc.communicate(timeout=_TERM_GRACE)
         except subprocess.TimeoutExpired:
-            # 管道被已脱离本组的进程持有：不再等待 EOF，也不去碰不属于本调用的进程。
+            # A process outside this group holds the pipe: stop waiting for EOF without touching processes not owned by this call.
             for pipe in (proc.stdin, proc.stdout, proc.stderr):
                 if pipe:
                     pipe.close()
@@ -122,11 +122,11 @@ def parse_cli_result(stdout: bytes, diagnostic: str, returncode: int, descendant
     try:
         payload = json.loads(stdout)
         if not isinstance(payload, dict):
-            raise ValueError("结果不是 JSON 对象")
+            raise ValueError("Result is not a JSON object")
     except (ValueError, UnicodeDecodeError):
         return _failure(
             "process_group_remained" if descendants_at_exit else "invalid_result",
-            _REMAINED if descendants_at_exit else "官方 CLI 未返回有效 JSON 终态", 1, diagnostic,
+            _REMAINED if descendants_at_exit else "Official CLI did not return a valid terminal JSON result", 1, diagnostic,
             native_exit_code=returncode, descendants_at_exit=descendants_at_exit,
         )
     response = payload.get("result")
@@ -150,6 +150,6 @@ def parse_cli_result(stdout: bytes, diagnostic: str, returncode: int, descendant
         result["error"] = {
             "code": error_code,
             "message": _REMAINED if descendants_at_exit
-            else "官方 CLI 退出状态、权限或终态未满足成功契约",
+            else "Official CLI exit status, permissions, or terminal result did not satisfy the success contract",
         }
     return result, 0 if valid else 1, diagnostic

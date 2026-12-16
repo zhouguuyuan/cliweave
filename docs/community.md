@@ -26,7 +26,6 @@ Public reports should contain synthetic events or sanitized errors, never native
 
 **English:** CliWeave connects compatible coding frontends to local official CLI sessions through Messages, Responses, and Chat Completions interfaces. Tools stay with the calling frontend, while native clients handle authentication and provider requests. Current support focuses on text and client-side tools.
 
-**中文：** CliWeave 连接熟悉的编程前端与原生模型会话，提供 Messages、Responses 和 Chat Completions 文本及客户端工具接口。认证沿用官方客户端，工具审批与执行留在调用方。
 
 These are drafts, not published announcements. Follow vendor terms and venue rules, disclose maintainership, and never solicit coordinated votes.
 

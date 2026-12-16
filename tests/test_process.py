@@ -1,4 +1,4 @@
-"""cliweave.process 的合成 CLI 回归；只运行本地临时 Python 脚本，不调用真实上游。"""
+"""Synthetic CLI regressions for cliweave.process; run only local temporary Python scripts, not real upstreams."""
 from __future__ import annotations
 
 import json
@@ -12,7 +12,7 @@ import pytest
 
 from cliweave import process
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="检查本测试拥有的 /proc 状态")
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Inspect /proc state owned by this test")
 
 _SUCCESS = {"result": "local artifact", "subtype": "success", "is_error": False,
             "permission_denials": [], "session_id": "s-1", "usage": {"input_tokens": 4}}
@@ -28,7 +28,7 @@ def _running(pid: int) -> bool:
 
 @pytest.fixture
 def owned(monkeypatch):
-    """记录本测试启动的组长，结束时兜底回收本测试自有组。"""
+    """Track leaders started by this test and clean up owned groups at teardown."""
     procs = []
     original = process.subprocess.Popen
 
@@ -120,7 +120,7 @@ def test_nonzero_exit_with_success_terminal_still_fails(tmp_path, owned):
 def test_missing_cli_is_unavailable(tmp_path, owned):
     payload, code, _ = _run(tmp_path, [str(tmp_path / "does-not-exist")])
     assert code == 1 and payload == {"status": "error", "error": {
-        "code": "cli_unavailable", "message": "无法启动官方 CLI"}}
+        "code": "cli_unavailable", "message": "Cannot start official CLI"}}
 
 
 def _child_script(tmp_path: Path) -> None:
@@ -145,7 +145,7 @@ def _assert_reaped(pid: int) -> None:
     deadline = time.monotonic() + 2
     while _running(pid) and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert not _running(pid), "本调用的后代仍在运行"
+    assert not _running(pid), "Descendants owned by this call are still running"
 
 
 @pytest.mark.parametrize("stdout,error", [
@@ -157,7 +157,7 @@ def test_normal_exit_reaps_owned_descendants(tmp_path, owned, stdout, error):
     _child_script(tmp_path)
     payload, code, _ = _run(tmp_path, _script(tmp_path, _SPAWN_CHILD + f"print({stdout!r})\n"))
     pid = int((tmp_path / "child.ready").read_text())
-    assert code == 1, "组长退出零不能掩盖本次后台后代"
+    assert code == 1, "Leader exit zero must not conceal owned background descendants"
     assert payload["status"] == "error" and payload["error"]["code"] == error
     assert payload["native_exit_code"] == 0 and payload["descendants_at_exit"] is True
     _assert_reaped(pid)
@@ -170,7 +170,7 @@ def test_timeout_cleans_owned_group(tmp_path, owned):
     pid = int((tmp_path / "child.ready").read_text())
     assert code == 124 and payload["error"]["code"] == "timeout"
     assert payload["native_exit_code"] == -signal.SIGTERM
-    assert "descendants_at_exit" not in payload, "未正常返回的进程不能伪造正常退出观测"
+    assert "descendants_at_exit" not in payload, "An abnormally returned process must not fabricate normal-exit observations"
     _assert_reaped(pid)
     assert not process.group_exists(owned[0].pid)
 
@@ -192,7 +192,7 @@ def test_cleanup_does_not_touch_unrelated_process(tmp_path, owned):
     try:
         _child_script(tmp_path)
         _run(tmp_path, _script(tmp_path, _SPAWN_CHILD + "time.sleep(60)\n"), timeout=1)
-        assert bystander.poll() is None, "清理越界到了不属于本调用的进程组"
+        assert bystander.poll() is None, "Cleanup crossed into a process group not owned by this call"
     finally:
         bystander.kill()
         bystander.wait(timeout=5)
@@ -203,7 +203,7 @@ def test_unsupported_platform_does_not_spawn(tmp_path, owned, monkeypatch):
     payload, code, _ = _run(tmp_path, _script(tmp_path, _emit(_SUCCESS)))
     assert code == 2 and payload["error"]["code"] == "unsupported_platform"
     assert owned == []
-    assert process.group_exists(12345) is True, "无法确认时不声称已清理"
+    assert process.group_exists(12345) is True, "Do not claim cleanup when unconfirmed"
     with pytest.raises(NotImplementedError):
         process.signal_group(12345, signal.SIGTERM)
 
