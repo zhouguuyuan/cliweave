@@ -17,6 +17,15 @@ Accounts reference native configuration directories, not tokens. Default account
 - [Codex app-server](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md): locally generated JSON schemas verify dynamic tool and turn protocols without reading authentication files.
 - [ACP](https://agentclientprotocol.com/): reference for agy authentication, model selection, streaming, and permission interactions. Allow only registered relay tools without business side effects; reject other native tool operations.
 
+## Native model discovery
+
+Use `cliweave account models local-codex` or `cliweave account models local-agy` to inspect the native catalog. Add `--register` to create provider/model routes, or use **Model routes** in the console. A catalog is not evidence of successful inference.
+
+- Codex app-server: follow opaque `model/list` cursors until `nextCursor` is null or absent. Reject invalid or repeated cursors instead of registering a partial catalog.
+- agy ACP v1: discover flat and grouped `category: model` entries from [session config options](https://agentclientprotocol.com/protocol/v1/session-config-options), preserving additional legacy `models.availableModels` entries. The model setting takes precedence for the default. This is an ACP **backend**, not a private agy frontend proxy.
+
+`python -m pytest tests/test_rpc_backends.py -k discovery` uses synthetic stdio processes to verify discovery, route creation, Responses streaming, a caller-owned tool round trip and failure on a cursor loop.
+
 ## Streaming protocol contract (0.3.1)
 
 Adapt the existing converter without introducing a parallel session or retry mechanism. Verify fields against [Anthropic streaming](https://platform.claude.com/docs/en/build-with-claude/streaming) and the official OpenAI SDK's [tool argument completion events](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_function_call_arguments_done_event.py) and [text completion events](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_text_done_event.py). These are protocol references, not reused provider authentication implementations.

@@ -44,15 +44,31 @@ async def native_models(account):
             rpc = CodexRPC(account_session(account, cwd))
             try:
                 await rpc.connect()
-                result = await rpc.request("model/list", {})
-                return {"data": [{"id": row["id"], "default": row.get("isDefault") is True} for row in result.get("data", [])],
+                models, seen = {}, set()
+                cursor = None
+                async with asyncio.timeout(30):
+                    while True:
+                        result = await rpc.request("model/list", {"cursor": cursor} if cursor else {})
+                        if not isinstance(result.get("data"), list):
+                            raise ValueError("Invalid Codex model/list page")
+                        for row in result["data"]:
+                            if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
+                                raise ValueError("Invalid Codex model identifier")
+                            models[row["id"]] = row.get("isDefault") is True
+                        cursor = result.get("nextCursor")
+                        if cursor is None:
+                            break
+                        if not isinstance(cursor, str) or not cursor or cursor in seen:
+                            raise ValueError("Invalid or repeated Codex model/list cursor")
+                        seen.add(cursor)
+                return {"data": [{"id": name, "default": default} for name, default in models.items()],
                         "source": "native_model_list", "generation_verified": False}
             finally:
                 await rpc.close()
     import os
     from types import SimpleNamespace
 
-    from .agy_bridge import agy_command
+    from .agy_bridge import acp_models, agy_command
     from .rpc_bridge import RPCBridgeSession
 
     class Catalog(RPCBridgeSession):
@@ -66,13 +82,11 @@ async def native_models(account):
         await rpc.launch(agy_command(account), dict(os.environ))
         init = await rpc.request("initialize", {"protocolVersion": 1, "clientCapabilities": {
             "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
-        if "oauth-personal" not in {a.get("id") for a in init.get("authMethods", [])}:
-            raise ValueError("agy did not declare native personal OAuth")
+        if init.get("protocolVersion") != 1 or "oauth-personal" not in {a.get("id") for a in init.get("authMethods", [])}:
+            raise ValueError("agy did not declare ACP v1 and native personal OAuth")
         await rpc.request("authenticate", {"methodId": "oauth-personal"})
         result = await rpc.request("session/new", {"cwd": rpc._tmp.name, "mcpServers": []})
-        models = result.get("models", {})
-        return {"data": [{"id": row["modelId"], "default": row["modelId"] == models.get("currentModelId")}
-                         for row in models.get("availableModels", [])], "source": "native_acp_catalog", "generation_verified": False}
+        return {"data": acp_models(result), "source": "native_acp_catalog", "generation_verified": False}
     finally:
         await rpc.close()
 

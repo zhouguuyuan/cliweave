@@ -39,14 +39,21 @@ for line in sys.stdin:
  elif m=='initialized': pass
  elif m=='account/read': reply(i,{'account':{'type':'chatgpt'},'requiresOpenaiAuth':True})
  elif m=='config/read': reply(i,{'config':{'mcp_servers':{}}})
+ elif m=='model/list':
+  if not p or mode=='loop': reply(i,{'data':[{'id':'first'}],'nextCursor':'opaque/next='})
+  else:
+   assert p=={'cursor':'opaque/next='}
+   reply(i,{'data':[{'id':'fixture','isDefault':True}],'nextCursor':None})
  elif m=='thread/start':
+  assert p['model']=='fixture'
   assert p['ephemeral'] is True and p['approvalPolicy']=='never' and p['sandbox']=='read-only'
   if mode=='tool': assert p['dynamicTools'][0]['type']=='function'
   reply(i,{'thread':{'id':session_id},'model':'served-fixture'})
  elif m=='authenticate': assert p['methodId']=='oauth-personal'; reply(i,{})
  elif m=='session/new':
   if p['mcpServers']: relay=p['mcpServers'][0]['args'][-1]
-  reply(i,{'sessionId':session_id,'configOptions':[{'id':'model','category':'model','currentValue':'fixture','options':[{'value':'fixture'}]}]})
+  reply(i,{'sessionId':session_id,'configOptions':[{'id':'model','category':'model','type':'select','currentValue':'fixture',
+   'options':[{'group':'native','options':[{'value':'first'},{'value':'fixture'}]}]}]})
  elif m=='session/set_config_option': reply(i,{'configOptions':[{'id':'model','currentValue':p['value']}]})
  elif m in ('turn/start','session/prompt'):
   if m=='turn/start': reply(i,{'turn':{'id':'turn-fixture'}})
@@ -90,6 +97,60 @@ def backend(tmp_path, monkeypatch):
     script.write_text(SCRIPT)
     monkeypatch.setattr("cliweave.codex_bridge.prepare_codex_session", lambda c, cwd, m: FakeCodex(cwd, str(script), dict(os.environ)))
     monkeypatch.setattr("cliweave.agy_bridge.agy_command", lambda *a, **k: [sys.executable, str(script), "agy", os.environ["FIXTURE_MODE"]])
+
+
+def test_acp_discovery_preserves_legacy_models_without_duplicate_defaults():
+    from cliweave.agy_bridge import acp_models
+
+    legacy = {"currentModelId": "demo-high", "availableModels": [{"modelId": "demo"}, {"modelId": "demo-high"}]}
+    assert acp_models({"models": legacy}) == [{"id": "demo", "default": False}, {"id": "demo-high", "default": True}]
+    options = [{"category": "model", "id": "model", "currentValue": "demo", "options": [{"value": "demo"}]}]
+    assert acp_models({"configOptions": options, "models": legacy}) == [
+        {"id": "demo", "default": True}, {"id": "demo-high", "default": False}]
+
+
+@pytest.mark.parametrize('provider', ['codex', 'agy', 'loop'])
+def test_discovery_to_stream_and_tool_result(provider, backend, monkeypatch, tmp_path):
+    import json
+
+    import httpx
+
+    from cliweave.accounts import Store
+    from cliweave.server import create_app
+
+    monkeypatch.setenv('FIXTURE_MODE', 'loop' if provider == 'loop' else 'tool')
+    monkeypatch.setattr('cliweave.management.account_session', lambda a, cwd: FakeCodex(cwd, str(tmp_path / 'native.py'), dict(os.environ)))
+    store = Store(tmp_path / 'registry')
+    store.add_account('test', 'agy' if provider == 'agy' else 'codex')
+    app = create_app(store=store, api_key='client', management_key='admin', timeout=5)
+
+    async def run():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app),
+                base_url='http://127.0.0.1', headers={'x-api-key': 'admin'}) as client:
+            catalog = await client.get('/v0/management/accounts/test/models')
+            if provider == 'loop':
+                assert catalog.status_code == 502 and not store.routes()
+                return
+            assert catalog.status_code == 200, catalog.text
+            assert catalog.json()['data'] == [{'id': 'first', 'default': False}, {'id': 'fixture', 'default': True}]
+            model = catalog.json()['data'][1]['id']
+            route = await client.post('/v0/management/routes', json={'account_id': 'test', 'alias': 'demo', 'model': model})
+            assert route.is_success, route.text
+            client.headers['x-api-key'] = 'client'
+            tools = [{'type': 'function', 'name': 'Read', 'parameters': {'type': 'object'}}]
+            response = await client.post('/v1/responses', json={'model': 'demo', 'input': 'Test', 'stream': True,
+                'tools': tools, 'store': True})
+            assert response.status_code == 200, response.text
+            events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith('data: ')]
+            assert events[-1]['type'] == 'response.completed', events[-1]
+            saved = events[-1]['response']
+            call = saved['output'][0]
+            assert call['name'] == 'Read' and json.loads(call['arguments']) == {'path': 'fixture'}
+            result = await client.post('/v1/responses', json={'previous_response_id': saved['id'], 'tools': tools, 'input': [
+                {'type': 'function_call_output', 'call_id': call['call_id'], 'output': 'External result'}]})
+            assert result.status_code == 200 and result.json()['output'][0]['content'][0]['text'] == 'Done', result.text
+            assert not app.state.sessions and store.routes()[0]['uses'] == 1
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("factory", [CodexBridgeSession, AgyBridgeSession])

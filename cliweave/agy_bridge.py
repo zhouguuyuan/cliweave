@@ -25,12 +25,32 @@ def agy_command(account=None, *, login=False):
 
 
 def option_values(options):
-    result = set()
+    # ACP select 支持扁平或分组列表；保留原生顺序，不用显示名替代协议值。
     for option in options or []:
-        if isinstance(option.get("value"), str):
-            result.add(option["value"])
-        result.update(option_values(option.get("options", [])))
-    return result
+        if not isinstance(option, dict):
+            raise ValueError("Invalid ACP configuration option")
+        if isinstance(option.get("value"), str) and option["value"]:
+            yield option["value"]
+        elif isinstance(option.get("options"), list):
+            yield from option_values(option["options"])
+        else:
+            raise ValueError("Missing ACP option value")
+
+
+def model_option_for(session):
+    return next((item for item in session.get("configOptions") or [] if item.get("category") == "model"), None)
+
+
+def acp_models(session):
+    option = model_option_for(session) or {}
+    legacy = session.get("models") or {}
+    # 旧目录可能额外声明带思考级别的复合模型，保留这些可选值。
+    ids = dict.fromkeys(option_values(option.get("options")))
+    current = option.get("currentValue")
+    ids.update((row["modelId"], None) for row in legacy.get("availableModels", []))
+    if current not in ids:
+        current = legacy.get("currentModelId")
+    return [{"id": name, "default": name == current} for name in ids]
 
 
 class AgyBridgeSession(RPCBridgeSession):
@@ -71,8 +91,8 @@ class AgyBridgeSession(RPCBridgeSession):
         await super()._close_impl()
 
     async def select_model(self, session):
-        options = session.get("configOptions", [])
-        model_option = next((o for o in options if o.get("category") == "model"), None)
+        options = session.get("configOptions") or []
+        model_option = model_option_for(session)
         model = self.target.model
         if model_option and model in option_values(model_option.get("options")):
             ack = await self.request("session/set_config_option", {"sessionId": self._session, "configId": model_option["id"], "value": model})
