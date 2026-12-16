@@ -198,9 +198,10 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
 
     @app.post("/v1/messages")
     async def messages(request: Request):
-        return await handle_messages(request)
+        response, _ = await handle_messages(request)
+        return response
 
-    async def handle_messages(request, body=None):
+    async def handle_messages(request, body=None, *, required=None):
         try:
             if body is None:
                 raw = bytearray()
@@ -223,6 +224,8 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
             raise RequestError(409, "invalid_tool_result", "没有唯一匹配的活动会话；不会重启或重放工具")
         if matches:
             key, session = matches[0]
+            if required is not None and session.target != required:
+                raise RequestError(409, "history_target_unavailable", "历史与活动会话的原生目标不符；未发送工具结果")
             if session.lock.locked():
                 raise RequestError(409, "native_session_busy", "同一会话已有在途请求")
             if _catalog(tools) != _catalog(session.tools) or choice != session.choice:
@@ -237,8 +240,10 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
             factory = ClaudeBridgeSession
             if store is not None:
                 try:
-                    target = store.select(body["model"])
+                    target = store.select(body["model"], required=required)
                 except ValueError as exc:
+                    if required is not None:
+                        raise RequestError(409, "history_target_unavailable", "原账号或模型已变更或不可用；历史未转发") from exc
                     raise RequestError(404, "model_not_found", str(exc)) from exc
                 if target.account.provider == "codex":
                     from .codex_bridge import CodexBridgeSession
@@ -355,6 +360,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                     await remove(key, session)
 
         iterator = events()
+        selected = session.target if store is not None else None
         headers = {"x-cliweave-provider": getattr(session.target, "provider", "claude-official")}
         if getattr(session.target, "account", None):
             headers["x-cliweave-account"] = session.target.account.id
@@ -373,7 +379,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                     await iterator.aclose()
                     if not parked:
                         await remove(key, session)
-            return StreamingResponse(stream(), media_type="text/event-stream", headers=headers)
+            return StreamingResponse(stream(), media_type="text/event-stream", headers=headers), selected
         payload = {**base, "content": []}
         fragments = {}
         try:
@@ -392,7 +398,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                     payload["usage"] = event["usage"]
             for index, text in fragments.items():
                 payload["content"][index]["input"] = json.loads(text)
-            return JSONResponse(payload, headers=headers)
+            return JSONResponse(payload, headers=headers), selected
         except (ValueError, OSError, TimeoutError) as exc:
             if isinstance(exc, RequestError):
                 raise

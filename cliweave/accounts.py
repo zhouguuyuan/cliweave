@@ -46,6 +46,7 @@ class Target:
     model: str
     account: Account
     alias: str
+    registered_at: float
 
     @property
     def provider(self):
@@ -205,18 +206,23 @@ class Store:
         with self.db() as db:
             db.execute("DELETE FROM routes WHERE alias=? AND account_id=?", (alias, account_id))
 
-    def select(self, alias):
+    def select(self, alias, *, required: Target | None = None):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            candidates = db.execute("""SELECT r.*,a.provider,a.directory,t.quota,t.cooldown_until FROM routes r
+            candidates = db.execute("""SELECT r.*,a.provider,a.directory,a.created,t.quota,t.cooldown_until FROM routes r
                 JOIN accounts a ON a.id=r.account_id LEFT JOIN account_settings s ON s.account_id=a.id
                 LEFT JOIN account_state t ON t.account_id=a.id WHERE r.alias=? AND r.enabled=1 AND a.enabled=1
-                ORDER BY COALESCE(s.priority,0) DESC,CAST(r.uses AS REAL)/COALESCE(s.weight,1),a.id""", (alias,)).fetchall()
-            row = next((r for r in candidates if self._eligible(r)), None)
-            if row is None:
-                raise ValueError("模型别名不存在，或账号已停用、处于本地冷却或原生额度限制中")
-            db.execute("UPDATE routes SET uses=uses+1 WHERE alias=? AND account_id=?", (alias, row["account_id"]))
-            return Target(row["model"], Account(row["account_id"], row["provider"], row["directory"]), alias)
+                ORDER BY COALESCE(s.priority,0) DESC,CAST(r.uses AS REAL)/COALESCE(s.weight,1),a.id""", (alias,))
+            for row in candidates:
+                account = Account(row["account_id"], row["provider"], row["directory"])
+                target = Target(row["model"], account, alias, row["created"])
+                # 同名重建也不是原登记；必须在计次之前、同一事务内核对。
+                if required is not None and target != required:
+                    continue
+                if self._eligible(row):
+                    db.execute("UPDATE routes SET uses=uses+1 WHERE alias=? AND account_id=?", (alias, account.id))
+                    return target
+            raise ValueError("模型别名不存在，或账号已停用、处于本地冷却或原生额度限制中")
 
     def models(self):
         with self.db() as db:

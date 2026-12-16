@@ -35,10 +35,15 @@ class ResponseHistory:
         return [{"role": "user", "content": value}] if isinstance(value, str) else value
 
     def expand(self, body, owner):
+        return self.restore(body, owner)[0]
+
+    def restore(self, body, owner):
         self._expire()
         previous = body.get("previous_response_id")
         if not previous:
-            return body
+            return body, None
+        if not isinstance(previous, str):
+            raise HistoryError("previous_response_id 须为字符串")
         row = self.entries.get(previous)
         if row is None or row["owner"] != owner:
             raise HistoryError("previous_response_id 已过期、未保存或不属于当前会话；不会伪造恢复")
@@ -51,9 +56,9 @@ class ResponseHistory:
         data = row["history"]
         history = json.loads(zlib.decompress(data) if len(data) < row["size"] else data)
         history.extend(inputs)
-        return {**body, "model": row["model"], "input": history, "previous_response_id": None}
+        return {**body, "model": row["model"], "input": history, "previous_response_id": None}, row["target"]
 
-    def save(self, body, response, owner):
+    def save(self, body, response, owner, *, target=None):
         if body.get("store") is not True or response.get("status") not in {"completed", "incomplete"}:
             return
         # 复用计量所需的不可变快照，不另存可变对象树；每次续接单独解码。
@@ -71,7 +76,7 @@ class ResponseHistory:
             packed = zlib.compress(history, level=1)
             if len(packed) < size:
                 history = packed
-        self.entries[key] = {"owner": owner, "model": body["model"], "history": history,
+        self.entries[key] = {"owner": owner, "model": body["model"], "target": target, "history": history,
                              "size": size, "created": time.monotonic()}
         self.bytes += size
         while len(self.entries) > self.max_entries or self.bytes > self.max_bytes:

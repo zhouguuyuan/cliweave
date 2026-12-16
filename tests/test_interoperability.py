@@ -105,6 +105,67 @@ def test_tool_roundtrip_same_process_and_disabled_account(gateway, protocol):
     asyncio.run(run())
 
 
+def test_saved_history_stays_on_original_registration(gateway):
+    app, store = gateway
+    store.route("codex", "agy", "other")
+    store.configure_account("codex", {"priority": 1})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://127.0.0.1",
+                                     headers={"x-api-key": "client-secret"}) as client:
+            first = await client.post("/v1/responses", json={"model": "codex", "input": "私有历史", "store": True})
+            assert first.headers["x-cliweave-account"] == "codex"
+            store.configure_account("agy", {"priority": 2})
+            second = await client.post("/v1/responses", json={"previous_response_id": first.json()["id"],
+                "input": "继续", "store": True, "stream": True})
+            assert second.headers["x-cliweave-account"] == "codex"
+            rows = [json.loads(line[6:]) for line in second.text.splitlines() if line.startswith("data: ")]
+            follow = {"previous_response_id": rows[-1]["response"]["id"], "input": "继续"}
+
+            async def rejected():
+                before = store.routes()
+                result = await client.post("/v1/responses", json=follow)
+                assert result.status_code == 409 and result.json()["error"]["type"] == "history_target_unavailable"
+                assert len(FakeSession.instances) == 2 and store.routes() == before
+
+            store.enable("codex", False)
+            await rejected()
+            store.enable("codex", True)
+            store.route("codex", "codex", "different-model")
+            await rejected()
+            store.remove("codex")
+            store.add_account("codex", "codex")
+            store.route("codex", "codex", "native-fixture")
+            await rejected()
+            fresh = await client.post("/v1/responses", json={"model": "codex", "input": "独立请求"})
+            assert fresh.headers["x-cliweave-account"] == "agy"
+    asyncio.run(run())
+
+
+def test_saved_history_cannot_resume_another_accounts_tool(gateway):
+    app, store = gateway
+    FakeSession.mode = "tool"
+    body = {**request_body("responses", "codex", tools=True), "store": True}
+
+    async def run():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app),
+                base_url="http://127.0.0.1", headers={"x-api-key": "client-secret"}) as client:
+            async def start():
+                data = (await client.post("/v1/responses", json=body)).json()
+                return {"previous_response_id": data["id"], "tools": body["tools"], "input": [
+                    {"type": "function_call_output", "call_id": data["output"][0]["call_id"], "output": "结果"}]}
+
+            previous = await start()
+            assert (await client.post("/v1/responses", json=previous)).status_code == 200
+            store.enable("codex", False)
+            store.route("codex", "agy", "native-fixture")
+            current = await start()  # 模拟另一个后端复用相同的工具 ID。
+            assert (await client.post("/v1/responses", json=previous)).status_code == 409
+            assert not FakeSession.instances[-1].sent
+            assert (await client.post("/v1/responses", json=current)).status_code == 200
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("protocol", ["responses", "chat"])
 def test_stream_failure_never_emits_success(gateway, protocol):
     app, _ = gateway

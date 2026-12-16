@@ -104,7 +104,7 @@ cliweave account remove work-codex
 | Chat Completions | `POST /v1/chat/completions` | 文本、function tools、JSON/SSE |
 | 模型目录 | `GET /v1/models` | 仅已登记且存在启用账号的别名 |
 
-不是完整供应商 API 实现。Claude 的 token 上限交给原生 CLI 设置；当前 Codex/agy 接口没有对应的精确输出 token 上限参数，`max_tokens`/`max_output_tokens` 仅作为模型指令提示，并通过 `x-cliweave-token-limit: advisory` 明示，不能把它当成硬性消费预算。超时和进程清理仍强制执行。Responses 的 custom 工具以 `input` 字符串中继，不自行校验 grammar。客户端可把完整有序历史、工具定义和结果传回，并透传工具 ID。Responses 也支持显式 `store: true` 后使用 `previous_response_id`：仅保存可见输入/输出的进程内历史，默认关闭，最长 900 秒、128 条、总计 32 MiB，可能提前逐出；重启即丢失。仅同会话所有者、同模型别名可续接，不继承本轮 instructions/工具配置，不保存隐藏推理或供应商缓存；未保存/已过期返回 409 `invalid_previous_response`。不支持服务端 conversation。`metadata.user_id`/`user` 或 `x-session-id` 若提供，工具续接中须保持一致。工具 ID、输出项 ID 与 SSE 顺序保留，不把失败流转成正常完成。
+不是完整供应商 API 实现。Claude 的 token 上限交给原生 CLI 设置；当前 Codex/agy 接口没有对应的精确输出 token 上限参数，`max_tokens`/`max_output_tokens` 仅作为模型指令提示，并通过 `x-cliweave-token-limit: advisory` 明示，不能把它当成硬性消费预算。超时和进程清理仍强制执行。Responses 的 custom 工具以 `input` 字符串中继，不自行校验 grammar。客户端可把完整有序历史、工具定义和结果传回，并透传工具 ID。Responses 也支持显式 `store: true` 后使用 `previous_response_id`：仅保存可见输入/输出的进程内历史，默认关闭，最长 900 秒、128 条、总计 32 MiB，可能提前逐出；重启即丢失。仅同会话所有者、同模型别名可续接，不继承本轮 instructions/工具配置，不保存隐藏推理或供应商缓存；未保存/已过期返回 409 `invalid_previous_response`。多账号模式下，`previous_response_id` 绑定原账号登记和原生模型。续聊新建进程时，原登记被删除（含同名重建）、停用、受限或模型变更会返回 409 `history_target_unavailable`，不改投其他账号；可在原目标恢复后、历史过期前重试。已等待工具结果的原进程仍可继续，但不接受其他目标的历史。此绑定不识别同一目录内手动换登的身份，也不覆盖客户端自行回传的完整历史。不支持服务端 conversation。`metadata.user_id`/`user` 或 `x-session-id` 若提供，工具续接中须保持一致。工具 ID、输出项 ID 与 SSE 顺序保留，不把失败流转成正常完成。
 
 额度回退由宿主管理；只在本轮未输出时处理明确的 429，不对认证、权限、中途 SSE error 或未知终态自动重放。只配置原来已授权的目标，不因桥接加入新的付费渠道。
 

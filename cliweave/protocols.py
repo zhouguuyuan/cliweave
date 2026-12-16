@@ -494,8 +494,9 @@ def install_protocols(app, execute, request_error):
             if not isinstance(body, dict):
                 raise ProtocolError("请求须为 JSON 对象")
             owner = request.headers.get("x-session-id") or user_identity(body)
+            required = None
             if protocol == "responses":
-                body = history.expand(body, owner)
+                body, required = history.restore(body, owner)
             normalized, custom = normalize(body, protocol)
             if len(json.dumps(normalized, ensure_ascii=False).encode()) > LIMIT:
                 raise request_error(413, "request_too_large", "展开后的有序历史超过8MiB；未启动模型")
@@ -507,11 +508,12 @@ def install_protocols(app, execute, request_error):
             raise request_error(400, "invalid_request_error", str(exc) if isinstance(exc, ProtocolError) else "协议请求格式无效") from exc
         base = response_base(normalized["model"])
         base["store"] = protocol == "responses" and body.get("store") is True
+        # 账号绑定只在进程内传递，不从请求体或客户端头部接收。
+        response, target = await execute(request, normalized, required=required)
         def completed(output):
-            output["store"] = bool(history.save(body, output, owner))
+            output["store"] = bool(history.save(body, output, owner, target=target))
             if body.get("store") is True:
                 output["metadata"] = {"cliweave_history": "memory-visible-only", "cliweave_history_ttl_seconds": "900"}
-        response = await execute(request, normalized)
         if isinstance(response, StreamingResponse):
             return StreamingResponse(translate_stream(response, protocol, normalized["model"], custom, base=base,
                 on_complete=completed if protocol == "responses" else None,
