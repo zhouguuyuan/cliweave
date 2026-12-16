@@ -6,6 +6,8 @@ import json
 import time
 import uuid
 
+from _cliweave_stream_kernel import EventFrames as _EventFrames
+
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -265,36 +267,6 @@ def finish_chat(payload):
             "choices": [{"index": 0, "message": message, "finish_reason": "length" if payload.get("stop_reason") == "max_tokens" else "tool_calls" if calls else "stop"}],
             "usage": {"prompt_tokens": usage.get("input_tokens", 0), "completion_tokens": usage.get("output_tokens", 0),
                       "total_tokens": usage["total_tokens"], **details}}
-
-
-class _PythonEventFrames:
-    def __init__(self, limit):
-        self.limit = limit
-        self.buffer = ""
-
-    def feed(self, text):
-        self.buffer = (self.buffer + text).replace("\r\n", "\n")
-        while "\n\n" in self.buffer:
-            frame, self.buffer = self.buffer.split("\n\n", 1)
-            if len(frame.encode()) > self.limit:
-                yield None
-                return
-            data = "\n".join(line[5:].lstrip(" ") for line in frame.splitlines() if line.startswith("data:"))
-            if data:
-                yield data
-        if len(self.buffer.encode()) > self.limit:
-            yield None
-
-    def incomplete(self):
-        return bool(self.buffer.strip())
-
-
-try:
-    from cliweave_stream_kernel import EventFrames as _EventFrames
-except ModuleNotFoundError as exc:
-    if exc.name != "cliweave_stream_kernel":
-        raise
-    _EventFrames = _PythonEventFrames
 
 
 async def message_events(response):

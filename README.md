@@ -44,6 +44,8 @@ Run `cliweave --help` in a wide UTF-8 terminal to see the wordmark. Redirected h
 
 ## Quick start
 
+**Rust is required for bounded incremental SSE framing.** A compatible wheel includes the [native extension](native/README.md). To build from source, put stable [Rust and Cargo](https://rustup.rs/) and a C linker on `PATH` before installing. There is no separate kernel install or Python fallback.
+
 Requires **Python 3.11+, POSIX/Linux**, and a separately installed official CLI for the backend you want to use. Install with [uv](https://docs.astral.sh/uv/) in an isolated tool environment:
 
 ```bash

@@ -10,3 +10,6 @@ dist/
 .env.*
 *.jsonl
 .state/
+
+/_cliweave_stream_kernel.*.so
+/_cliweave_stream_kernel.*.pyd
