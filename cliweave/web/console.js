@@ -427,7 +427,7 @@ function drawFlow(host, usage) {
   }
 
   const height = 260;
-  const palette = ['#265dff', '#00b8bf', '#8a63f5', '#ff835b', '#1b9be5', '#8f9eb5'];
+  const palette = ['#547794', '#69978f', '#8b859f', '#af957c', '#8299ad', '#969a9d'];
   function endpoints(key) {
     const counts = new Map();
     for (const row of rows) {
