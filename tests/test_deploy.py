@@ -66,7 +66,7 @@ def test_proxy_is_not_passed_without_explicit_choice(fake, monkeypatch):
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
     deploy.install(port=free_port(), home=fake.tmp / "home", out=lambda *_: None)
     assert "PROXY" not in (fake.units / "cliweave.service").read_text()
-    with pytest.raises(ValueError, match="未设置"):
+    with pytest.raises(ValueError, match="is not set in the current environment"):
         deploy.install(port=free_port(), home=fake.tmp / "home", pass_env=["CLIWEAVE_MISSING_VAR"], out=lambda *_: None)
 
 
@@ -87,9 +87,9 @@ def test_foreign_unit_rejected_and_adopt_backs_up(fake):
 def test_multi_instance_isolation(fake):
     port = free_port()
     deploy.install(port=port, home=fake.tmp / "a", out=lambda *_: None)
-    with pytest.raises(ValueError, match="端口"):
+    with pytest.raises(ValueError, match="Port .* is already used by instance"):
         deploy.install("second", port=port, home=fake.tmp / "b", out=lambda *_: None)
-    with pytest.raises(ValueError, match="状态目录"):
+    with pytest.raises(ValueError, match="State directory"):
         deploy.install("second", port=free_port(), home=fake.tmp / "a", out=lambda *_: None)
     deploy.install("second", port=free_port(), home=fake.tmp / "b", out=lambda *_: None)
     assert (fake.units / "cliweave-second.service").exists()
@@ -101,10 +101,10 @@ def test_occupied_port_and_missing_systemd_fail_before_writing(fake, monkeypatch
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         sock.listen()
-        with pytest.raises(ValueError, match="占用"):
+        with pytest.raises(ValueError, match="occupied by another process"):
             deploy.install(port=sock.getsockname()[1], home=fake.tmp / "h", out=lambda *_: None)
     monkeypatch.setattr(deploy, "SYSTEMCTL", str(fake.tmp / "missing-systemctl"))
-    with pytest.raises(OSError, match="前台模式"):
+    with pytest.raises(OSError, match="foreground mode"):
         deploy.install(port=free_port(), home=fake.tmp / "h", out=lambda *_: None)
     assert not fake.units.exists()
 
@@ -120,7 +120,7 @@ def test_uninstall_keeps_state_directory(fake):
     lines = []
     assert deploy.uninstall(out=lines.append) == 0
     assert not (fake.units / "cliweave.service").exists() and (home / "client.key").exists()
-    assert "--user disable --now cliweave.service" in calls(fake) and "保留" in lines[0]
+    assert "--user disable --now cliweave.service" in calls(fake) and "is retained" in lines[0]
     assert deploy.uninstall(out=lines.append) == 0
 
 
@@ -166,7 +166,7 @@ def test_install_does_not_claim_ready_when_http_probe_fails(fake, monkeypatch):
     ticks = iter([0, 21])
     monkeypatch.setattr(deploy, 'time', SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None))
     monkeypatch.setattr(deploy, 'health', lambda *a, **k: {'ok': False})
-    with pytest.raises(OSError, match='未通过'):
+    with pytest.raises(OSError, match='failed the CliWeave HTTP health check'):
         deploy.install(port=free_port(), home=fake.tmp/'h', out=lambda *_: None)
     assert (fake.units/'cliweave.service').exists()
 
@@ -179,4 +179,4 @@ def test_open_headless_prints_fragment_url(tmp_path, monkeypatch):
     monkeypatch.setenv("SSH_CONNECTION", "1 2 3 4")
     lines = []
     assert deploy.open_console(port=48001, home=tmp_path / "h", out=lines.append) == 0
-    assert lines[0].startswith("无本地图形会话") and lines[-1].endswith(f"http://127.0.0.1:48001/#key={key}")
+    assert lines[0].startswith("No local graphical session") and lines[-1].endswith(f"http://127.0.0.1:48001/#key={key}")

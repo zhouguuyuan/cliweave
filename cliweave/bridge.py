@@ -19,12 +19,12 @@ TOOL_PREFIX = "toolu_cw_"
 
 
 def prompt_json(value):
-    """仅去除模型输入中 JSON 结构的空白，保留字符串、字段及消息顺序。"""
+    """Remove only JSON structural whitespace from model input; preserve strings, fields, and message order."""
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def prompt_messages(messages):
-    """仅固定消息外层键序；不重排消息、内容块、工具输入或原文。"""
+    """Fix only the outer message key order; do not reorder messages, content blocks, tool inputs, or source text."""
     return [dict(sorted(message.items())) for message in messages]
 
 
@@ -158,7 +158,7 @@ class ClaudeBridgeSession:
         self._continuation = []
 
     def _configure_tools(self, body):
-        # 保存完整目录供续接核验；模型只看到本轮可用工具，原有 tN 编号不变。
+        # Keep the complete catalog for continuation checks; expose only this turn’s tools and preserve existing tN identifiers.
         self.tools = body.get("tools", [])
         self.choice = body.get("tool_choice", {"type": "auto"})
         kind = self.choice["type"]
@@ -175,7 +175,7 @@ class ClaudeBridgeSession:
             return _error("unsupported_platform", "Model bridge requires POSIX Unix sockets; model not started")
         prepare_session = self.connection.prepare_session
         session_status = self.connection.session_status
-        # 图片等不能通过 JSON 历史导入冒充原生多模态输入。
+        # Do not disguise images or other native multimodal input as imported JSON history.
         for message in body.get("messages", []):
             content = message.get("content", [])
             if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") in {
@@ -196,15 +196,15 @@ class ClaudeBridgeSession:
             else:
                 return _error("unsupported_native_system", "Native bridge requires text system instructions; no model request submitted")
             self._configure_tools(body)
-            system_text += ("\n\n你是当前调用方会话的模型后端，不是另一个执行业务任务的代理。"
-                            "用户输入 JSON 中的 messages 是调用方完整的有序对话历史；按其中的角色理解上下文，"
-                            "只继续最后尚未回答的请求，不重复已经完成的工具。")
-            system_text += ("业务工具只通过 MCP 提出，由调用方审批执行，不要自行执行。"
-                            "以下为别名到原名的映射，调用名为 mcp__cliweave__ 加别名：\n" + self._tool_mapping()
-                            if self._names else "本轮不提供工具，不要自行执行操作。")
+            system_text += ("\n\nYou are the model backend for the caller’s current session, not a separate agent executing the task."
+                            "The messages in the caller’s JSON input are the complete ordered conversation history; interpret context by role, "
+                            "and continue only the last unanswered request without repeating completed tools.")
+            system_text += ("Request business tools only through MCP for caller approval; do not execute them yourself."
+                            "Alias-to-name mapping follows; call names use mcp__cliweave__ plus the alias:\n" + self._tool_mapping()
+                            if self._names else "No tools are provided for this turn; do not execute operations yourself.")
             system_path = root / "system.txt"
             system_path.write_text(system_text, encoding="utf-8")
-            # 无可用工具时仍明确隔离本机 MCP 配置，但不启动空中继。
+            # Explicitly isolate local MCP configuration even when no tools are available, without starting an empty relay.
             mcp = {"mcpServers": {}}
             if self._names:
                 socket_path = root / "relay.sock"

@@ -304,10 +304,10 @@ async def message_events(response):
         text = decoder.decode(chunk) if isinstance(chunk, bytes) else chunk
         for data in frames.feed(text):
             if data is None:
-                raise ProtocolError("上游 SSE 帧超过大小限制")
+                raise ProtocolError("Upstream SSE frame exceeds size limit")
             event = json.loads(data)
             if not isinstance(event, dict) or not isinstance(event.get("type"), str):
-                raise ProtocolError("上游 SSE 事件结构无效")
+                raise ProtocolError("Invalid upstream SSE event structure")
             yield event
     decoder.decode(b"", final=True)
     if frames.incomplete():
@@ -508,7 +508,7 @@ def install_protocols(app, execute, request_error):
             raise request_error(400, "invalid_request_error", str(exc) if isinstance(exc, ProtocolError) else "Invalid protocol request format") from exc
         base = response_base(normalized["model"])
         base["store"] = protocol == "responses" and body.get("store") is True
-        # 账号绑定只在进程内传递，不从请求体或客户端头部接收。
+        # Account binding stays process-local and is never accepted from request bodies or client headers.
         response, target = await execute(request, normalized, required=required)
         def completed(output):
             output["store"] = bool(history.save(body, output, owner, target=target))

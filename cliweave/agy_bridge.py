@@ -25,7 +25,7 @@ def agy_command(account=None, *, login=False):
 
 
 def option_values(options):
-    # ACP select 支持扁平或分组列表；保留原生顺序，不用显示名替代协议值。
+    # ACP select accepts flat or grouped lists; preserve native order and protocol values rather than display names.
     for option in options or []:
         if not isinstance(option, dict):
             raise ValueError("Invalid ACP configuration option")
@@ -44,7 +44,7 @@ def model_option_for(session):
 def acp_models(session):
     option = model_option_for(session) or {}
     legacy = session.get("models") or {}
-    # 旧目录可能额外声明带思考级别的复合模型，保留这些可选值。
+    # Legacy catalogs may declare additional composite models with reasoning levels; preserve these optional values.
     ids = dict.fromkeys(option_values(option.get("options")))
     current = option.get("currentValue")
     ids.update((row["modelId"], None) for row in legacy.get("availableModels", []))

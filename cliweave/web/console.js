@@ -1181,22 +1181,22 @@ function routeAction(action, alias, accountId) {
 async function loadSystem() {
   const details = $('#system-details'), commands = $('#system-commands');
   details.replaceChildren(); commands.replaceChildren();
-  if (!state.key) { details.textContent = '连接后检查部署状态。'; return; }
+  if (!state.key) { details.textContent = 'Connect to check deployment status.'; return; }
   try {
     const data = await api('/system');
-    for (const [label, value] of [['运行版本', data.running_version], ['安装版本', data.installed_version], ['运行方式', data.mode], ['监听（服务主机）', data.listen], ['状态目录', data.home], ['服务', data.unit], ['启用 / 运行', `${data.enabled} / ${data.active}`], ['注销后常驻', data.linger]]) {
+    for (const [label, value] of [['Running version', data.running_version], ['Installed version', data.installed_version], ['Mode', data.mode], ['Listener (service host)', data.listen], ['State directory', data.home], ['Service', data.unit], ['Enabled / active', `${data.enabled} / ${data.active}`], ['Persistent after logout', data.linger]]) {
       const row = makeElement('div'); row.append(makeElement('dt', label), makeElement('dd', displayValue(value))); details.append(row);
     }
     for (const fix of data.fixes || []) details.append(makeElement('p', fix));
-    const labels = {upgrade:'升级', rollback:'回退版本', restart:'重启', tunnel:'SSH 隧道（在本地电脑执行）', uninstall:'卸载服务（保留数据）', foreground:'无 systemd 前台运行', health:'健康检查'};
+    const labels = {upgrade:'Upgrade', rollback:'Roll back', restart:'Restart', tunnel:'SSH tunnel (run locally)', uninstall:'Uninstall service (keep data)', foreground:'Foreground without systemd', health:'Health check'};
     for (const [key, label] of Object.entries(labels)) {
       const command = data.commands?.[key]; if (!command) continue;
       const row = makeElement('div'); row.append(makeElement('h4', label), makeElement('pre', command, 'code-block'));
-      const button = makeElement('button', '复制', 'button button-secondary'); button.type = 'button';
-      button.onclick = () => run(async () => { await navigator.clipboard.writeText(command); statusMessage('命令已复制，未执行。'); }, button);
+      const button = makeElement('button', 'Copy', 'button button-secondary'); button.type = 'button';
+      button.onclick = () => run(async () => { await navigator.clipboard.writeText(command); statusMessage('Command copied; not executed.'); }, button);
       row.append(button); commands.append(row);
     }
-  } catch (error) { details.textContent = `部署检查失败：${error.message}。请在服务主机运行 cliweave doctor。`; }
+  } catch (error) { details.textContent = `Deployment check failed: ${error.message}. Run cliweave doctor on the service host.`; }
 }
 
 function switchTab(tab) {

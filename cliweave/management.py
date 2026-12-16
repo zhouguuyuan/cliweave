@@ -102,7 +102,7 @@ def install_management(app, store, error):
     try:
         plugins = sorted({ep.group for ep in distribution('cliweave').entry_points if ep.group.endswith('_backends')})
     except PackageNotFoundError:
-        plugins = []  # 未安装的源码树没有可供宿主发现的入口。
+        plugins = []  # An uninstalled source tree has no entry point for host discovery.
     check_lock = asyncio.Semaphore(1)
     signin = CodexAuth()
     app.state.codex_signin = signin
@@ -296,7 +296,7 @@ def install_management(app, store, error):
 
     @app.get("/v0/management/system")
     async def system():
-        """部署视图：版本、监听、数据目录、服务管理器与可复制命令；不含密钥或原生凭据路径。"""
+        """Deployment view: version, listener, data directory, service manager, and copyable commands; excludes keys and native credential paths."""
         import os
 
         from . import deploy
