@@ -321,7 +321,8 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                     target = store.select(body["model"], required=required, request_meta={
                         "max_tokens": body["max_tokens"], "message_count": len(body["messages"]),
                         "tool_count": len(tools), "stream": body.get("stream", False),
-                    }, provider_error=lambda provider: request_option_error(body, provider))
+                    }, session_id=request.headers.get("x-session-id"),
+                        provider_error=lambda provider: request_option_error(body, provider))
                 except UnsupportedRouteOption as exc:
                     raise RequestError(400, "unsupported_request_option", str(exc)) from exc
                 except PluginDenied as exc:

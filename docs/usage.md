@@ -167,3 +167,9 @@ Design references:
 - [Model configuration](https://code.claude.com/docs/en/model-config): native model and fallback boundaries; native fallback is distinct from cross-gateway quota pools.
 - [LLM gateway](https://code.claude.com/docs/en/llm-gateway): frontend Messages integration.
 - [MCP](https://modelcontextprotocol.io/specification/2025-06-18): standard tool declarations/calls, without credential extraction or permission bypass.
+
+## Session routing and cache measurement
+
+Send one stable `x-session-id` per conversation, not per request or per user. Separate conversations may run concurrently on one account. The gateway stores a digest scoped to the model alias for six hours after selection. Eligible bindings win; new sessions prefer fewer bindings at equal priority, then weighted use. Without the header, weighted routing applies. Keep system text and tool definitions stable and append new history instead of rewriting earlier turns. Cache reuse remains upstream-controlled.
+
+Run `python -m pytest tests/test_cache_affinity.py`. For Messages, divide total cache reads by total uncached input plus reads and cache creation. Report missing usage separately; tool events may precede native counters. For Responses, cached tokens are already included in input.

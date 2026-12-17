@@ -34,6 +34,14 @@ def prompt_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def prompt_blocks(content):
+    # 只规范协议外壳，保留工具参数、文本和块顺序；缓存断点不属于模型可见历史。
+    if not isinstance(content, list):
+        return content
+    return [{k: block[k] for k in sorted(block) if k != "cache_control"}
+            if isinstance(block, dict) else block for block in content]
+
+
 def prompt_messages(messages):
     """Keep visible history ordered; never forward native reasoning or its signatures to a new process."""
     visible = []
@@ -43,8 +51,7 @@ def prompt_messages(messages):
             kept = [b for b in content if not (isinstance(b, dict) and b.get("type") in {"thinking", "redacted_thinking"})]
             if content and not kept:
                 continue
-            if len(kept) != len(content):
-                message = {**message, "content": kept}
+            message = {**message, "content": prompt_blocks(kept)}
         visible.append(dict(sorted(message.items())))
     return visible
 

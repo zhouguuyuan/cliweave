@@ -16,6 +16,19 @@ from .rpc_bridge import RPCBridgeSession
 
 
 class CodexBridgeSession(RPCBridgeSession):
+    def _configure_tools(self, body):
+        # 全量工具按名称稳定编号；强制选择单个工具时保留调用方原有 tN。
+        if body.get("tools") and body.get("tool_choice", {}).get("type", "auto") in {"auto", "any"}:
+            body = {**body, "tools": sorted(body["tools"], key=lambda tool: tool["name"])}
+        super()._configure_tools(body)
+
+    def _take_usage(self):
+        # 原生线程跨多个工具请求；只结算上次出站后新增的用量。
+        if hasattr(self, "_current_total"):
+            self._reported_total = self._current_total
+        usage, self.usage = self.usage, None
+        return usage
+
     async def start(self, body):
         if error := request_option_error(body, "codex"):
             return _error("unsupported_request_option", error)
@@ -84,7 +97,17 @@ class CodexBridgeSession(RPCBridgeSession):
                 self._visible = True
                 self._queue.put_nowait({"type": "text", "text": text})
         elif method == "thread/tokenUsage/updated":
-            usage = params.get("tokenUsage", {}).get("last", {})
+            counters = params.get("tokenUsage", {})
+            usage = counters.get("last", {})
+            cumulative = counters.get("total")
+            if isinstance(cumulative, dict) and "inputTokens" in cumulative and "outputTokens" in cumulative:
+                previous = getattr(self, "_reported_total", {})
+                usage = {k: v - previous.get(k, 0) for k, v in cumulative.items()
+                         if type(v) is int and v >= previous.get(k, 0)}
+                self._current_total = {k: v for k, v in cumulative.items() if type(v) is int}
+                if not any(usage.values()):
+                    self.usage = None
+                    return
             self.usage = {"input_tokens": usage.get("inputTokens"), "output_tokens": usage.get("outputTokens")}
             cached, total = usage.get("cachedInputTokens"), usage.get("inputTokens")
             if type(cached) is int and type(total) is int and 0 <= cached <= total:
@@ -105,7 +128,7 @@ class CodexBridgeSession(RPCBridgeSession):
                 self.fail("native_failed", "Codex turn did not satisfy the success contract")
             elif not self._failed:
                 self._native_done = True
-                self._queue.put_nowait({"type": "done", "status": "success", "usage": self.usage, "stop_reason": "end_turn"})
+                self._queue.put_nowait({"type": "done", "status": "success", "usage": self._take_usage(), "stop_reason": "end_turn"})
 
     async def _tool(self, request_id, params):
         call_id = TOOL_PREFIX + uuid.uuid4().hex
@@ -119,7 +142,8 @@ class CodexBridgeSession(RPCBridgeSession):
             future = asyncio.get_running_loop().create_future()
             self._waiters[call_id] = future
             self._visible = True
-            self._queue.put_nowait({"type": "tool", "id": call_id, "name": tool["name"], "input": args})
+            self._queue.put_nowait({"type": "tool", "id": call_id, "name": tool["name"], "input": args,
+                                    "usage": self._take_usage()})
             result = await future
             content = []
             for block in result["content"]:

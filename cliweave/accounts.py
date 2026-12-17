@@ -1,6 +1,7 @@
 """Account directory references, model routes, and minimal usage statistics; native authentication files are never read."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -11,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+AFFINITY_TTL = 6 * 3600
 PROVIDERS = {"claude": "claude-official", "codex": "codex-official", "agy": "agy-native"}
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/\[\]-]{0,127}")
@@ -98,6 +100,12 @@ class Store:
                     alias TEXT NOT NULL, account_id TEXT NOT NULL REFERENCES accounts(id),
                     model TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
                     uses INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(alias, account_id));
+                CREATE TABLE IF NOT EXISTS route_bindings(
+                    alias TEXT NOT NULL, session_hash BLOB NOT NULL, account_id TEXT NOT NULL,
+                    model TEXT NOT NULL, expires REAL NOT NULL, PRIMARY KEY(alias,session_hash),
+                    FOREIGN KEY(alias,account_id) REFERENCES routes(alias,account_id) ON DELETE CASCADE);
+                CREATE INDEX IF NOT EXISTS binding_load ON route_bindings(alias,account_id,model);
+                CREATE INDEX IF NOT EXISTS binding_expiry ON route_bindings(expires);
                 CREATE TABLE IF NOT EXISTS plugins(
                     id TEXT PRIMARY KEY, source TEXT NOT NULL, manifest TEXT NOT NULL,
                     hook TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0);
@@ -260,18 +268,28 @@ class Store:
         with self.db() as db:
             db.execute("DELETE FROM routes WHERE alias=? AND account_id=?", (alias, account_id))
 
-    def select(self, alias, *, required: Target | None = None, request_meta=None, provider_error=None):
+    def select(self, alias, *, session_id=None, required: Target | None = None, request_meta=None, provider_error=None):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             if request_meta is not None:
                 from .market import blocked_by
                 if plugin_id := blocked_by(db, {'alias': alias, **request_meta}):
                     raise PluginDenied(plugin_id)
-            candidates = db.execute("""SELECT r.*,a.provider,a.directory,a.created,t.quota,t.cooldown_until,n.config FROM routes r
+            # 选择和占位同事务完成；不持有跨原生调用的账号锁。
+            sid = hashlib.sha256(session_id.encode()).digest() if session_id else None
+            now = time.time()
+            if sid:
+                db.execute("DELETE FROM route_bindings WHERE expires<=?", (now,))
+            candidates = db.execute("""SELECT r.*,a.provider,a.directory,a.created,t.quota,t.cooldown_until,n.config,
+                CASE WHEN :sid IS NOT NULL THEN (SELECT count(*) FROM route_bindings b
+                    WHERE b.alias=r.alias AND b.account_id=a.id AND b.model=r.model) END AS active_count
+                FROM routes r LEFT JOIN route_bindings pinned ON pinned.alias=r.alias
+                    AND pinned.session_hash=:sid AND pinned.account_id=r.account_id AND pinned.model=r.model
                 JOIN accounts a ON a.id=r.account_id LEFT JOIN account_settings s ON s.account_id=a.id
                 LEFT JOIN account_nodes b ON b.account_id=a.id LEFT JOIN nodes n ON n.id=b.node_id
-                LEFT JOIN account_state t ON t.account_id=a.id WHERE r.alias=? AND r.enabled=1 AND a.enabled=1
-                ORDER BY COALESCE(s.priority,0) DESC,CAST(r.uses AS REAL)/COALESCE(s.weight,1),a.id""", (alias,))
+                LEFT JOIN account_state t ON t.account_id=a.id WHERE r.alias=:alias AND r.enabled=1 AND a.enabled=1
+                ORDER BY pinned.session_hash IS NOT NULL DESC,COALESCE(s.priority,0) DESC,active_count,
+                    CAST(r.uses AS REAL)/COALESCE(s.weight,1),a.id""", {"alias": alias, "sid": sid})
             incompatible = {}
             for row in candidates:
                 account = Account(row["account_id"], row["provider"], row["directory"], node_config=row["config"])
@@ -284,6 +302,11 @@ class Store:
                 if provider_error and (reason := provider_error(account.provider)):
                     incompatible[account.provider] = reason
                     continue
+                if sid:
+                    db.execute("""INSERT INTO route_bindings VALUES(?,?,?,?,?)
+                        ON CONFLICT(alias,session_hash) DO UPDATE SET account_id=excluded.account_id,
+                            model=excluded.model,expires=excluded.expires""",
+                        (alias, sid, account.id, target.model, now + AFFINITY_TTL))
                 db.execute("UPDATE routes SET uses=uses+1 WHERE alias=? AND account_id=?", (alias, account.id))
                 return target
             if incompatible:
@@ -386,7 +409,7 @@ class Store:
         with self.db() as db:
             db.execute("INSERT OR IGNORE INTO account_state(account_id) SELECT id FROM accounts WHERE id=?", (target.account.id,))
             if success:
-                db.execute("UPDATE account_state SET last_success_at=?,cooldown_until=0 WHERE account_id=?", (time.time(), target.account.id))
+                db.execute("UPDATE account_state SET last_success_at=? WHERE account_id=?", (time.time(), target.account.id))
             elif code:
                 db.execute("UPDATE account_state SET last_error_code=?,last_error_at=?,cooldown_until=MAX(cooldown_until,?) WHERE account_id=?",
                            (code, time.time(), until, target.account.id))
