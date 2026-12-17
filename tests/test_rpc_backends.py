@@ -69,6 +69,11 @@ for line in sys.stdin:
    assert call['id']==result['tool_use_id'] and result['content']=='Already executed'
    assert 'signed-private' not in text
    done()
+  elif mode=='parallel':
+   tag=json.loads(p['input'][0]['text'])['messages'][0]['content']
+   def ask(step):
+    send({'id':step,'method':'item/tool/call','params':{'tool':'t0','arguments':{'path':tag}}})
+   ask('first')
   elif mode=='tool':
    if provider=='codex': send({'id':'dynamic-fixture','method':'item/tool/call','params':{'tool':'t0','arguments':{'path':'fixture'}}})
    else: send({'id':'permission-fixture','method':'session/request_permission','params':{'sessionId':session_id,'toolCall':{'name':'mcp_cliweave_t0'},'options':[{'kind':'allow_once','optionId':'allow'}]}})
@@ -81,6 +86,15 @@ for line in sys.stdin:
    reply(prompt_id,{'stopReason':'end_turn'})
   elif mode=='closed': sys.exit(0)
   else: done()
+ elif mode=='parallel' and i in ('first','second'):
+  parts=row['result']['contentItems']
+  assert parts[0]['text']==tag
+  if i=='first':
+   assert 'hook additional context' in parts[1]['text']
+   ask('second')
+  else:
+   send({'method':'item/agentMessage/delta','params':{'delta':tag+':'+str(len(parts))}})
+   send({'method':'turn/completed','params':{'turn':{'status':'completed'}}})
  elif i=='dynamic-fixture':
   assert row['result']['success'] is True
   assert row['result']['contentItems'][0]['text']=='External result'
@@ -108,6 +122,64 @@ def backend(tmp_path, monkeypatch):
     script.write_text(SCRIPT)
     monkeypatch.setattr("cliweave.codex_bridge.prepare_codex_session", lambda c, cwd, m: FakeCodex(cwd, str(script), dict(os.environ)))
     monkeypatch.setattr("cliweave.agy_bridge.agy_command", lambda *a, **k: [sys.executable, str(script), "agy", os.environ["FIXTURE_MODE"]])
+
+
+def test_eight_concurrent_tool_sessions_do_not_repeat_cached_hooks(backend, monkeypatch):
+    import json
+
+    import httpx
+
+    from cliweave import server
+
+    monkeypatch.setenv('FIXTURE_MODE', 'parallel')
+    monkeypatch.setattr(server, 'ClaudeBridgeSession', CodexBridgeSession)
+
+    async def run():
+        app = server.create_app(model='fixture', timeout=10)
+        barrier = asyncio.Barrier(8)
+        calls = set()
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url='http://127.0.0.1') as client:
+            async def worker(index):
+                tag = f'client-{index}'
+                headers = {'x-session-id': tag}
+                history = [{'role': 'user', 'content': tag}]
+                body = {'model': 'fixture', 'messages': history, 'max_tokens': 128,
+                        'tools': [{'name': 'Read', 'input_schema': {'type': 'object'}}]}
+                hook = {'type': 'text', 'text': 'PreToolUse:Read hook additional context: hint',
+                        'cache_control': {'type': 'ephemeral', 'ttl': '1h'}}
+                for step in range(2):
+                    reply = await client.post('/v1/messages', headers=headers, json=body)
+                    assert reply.status_code == 200, reply.text
+                    blocks = reply.json()['content']
+                    call = blocks[0]
+                    assert call['input']['path'] == tag and call['id'] not in calls
+                    calls.add(call['id'])
+                    history.extend([{'role': 'assistant', 'content': blocks}, {'role': 'user', 'content': [
+                        {'type': 'tool_result', 'tool_use_id': call['id'], 'content': tag}]}])
+                    if not step:
+                        history.append({'role': 'system', 'content': [hook]})
+                    else:
+                        del hook['cache_control']
+                        history[-1]['content'][0]['cache_control'] = {'type': 'ephemeral'}
+                    await barrier.wait()
+                    if index == 0:
+                        processes = [s.process for s, _ in app.state.sessions.values()]
+                        assert len({p.pid for p in processes if p.returncode is None}) == 8
+                    await barrier.wait()
+                body['stream'] = bool(index % 2)
+                reply = await client.post('/v1/messages', headers=headers, json=body)
+                assert reply.status_code == 200, reply.text
+                if body['stream']:
+                    events = [json.loads(line[6:]) for line in reply.text.splitlines() if line.startswith('data: ')]
+                    assert events[-1]['type'] == 'message_stop'
+                    return ''.join(e.get('delta', {}).get('text', '') for e in events)
+                return reply.json()['content'][0]['text']
+
+            answers = await asyncio.wait_for(asyncio.gather(*(worker(i) for i in range(8))), 20)
+            assert len(calls) == 16 and not app.state.sessions
+            assert answers == [f'client-{i}:1' for i in range(8)]
+    asyncio.run(run())
 
 
 def test_acp_discovery_preserves_legacy_models_without_duplicate_defaults():

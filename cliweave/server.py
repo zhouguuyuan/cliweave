@@ -73,6 +73,9 @@ def _log_control_change(previous, current):
 def _system_context_updates(previous, current, messages):
     """Forward mutable historical system/developer context that changed before the last assistant turn."""
     def key(role, content):
+        # Cache breakpoints move between turns without changing the caller's instructions.
+        if isinstance(content, list):
+            content = [{k: v for k, v in block.items() if k != "cache_control"} for block in content]
         return json.dumps([role, content], ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
     remaining = Counter(key(role, content) for _, role, content in previous[1])
