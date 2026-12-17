@@ -46,6 +46,8 @@ def add_commands(commands):
     front.add_argument("--cwd", default=str(Path.cwd()))
     front.add_argument("--print", dest="print_mode", action="store_true", help="Print a single turn from the native frontend")
     front.add_argument("--prompt")
+    front.add_argument("--reuse-thread", action="store_true",
+                       help="Allow matching Codex backend turns to retain an idle native thread for up to 120 seconds")
 
 
 def run(args):
@@ -137,6 +139,9 @@ def run(args):
         url = args.url.rstrip("/")
         if args.client == "claude":
             binding = {"ANTHROPIC_BASE_URL": url, "ANTHROPIC_API_KEY": key, "ANTHROPIC_AUTH_TOKEN": ""}
+            if args.reuse_thread:
+                headers = env.get("ANTHROPIC_CUSTOM_HEADERS", "")
+                binding["ANTHROPIC_CUSTOM_HEADERS"] = "\n".join(filter(None, (headers, "x-cliweave-thread-reuse: 1")))
             env.update(binding)
             import subprocess
             import tempfile
@@ -156,6 +161,8 @@ def run(args):
                         "model_providers.cliweave.base_url": url + "/v1", "model_providers.cliweave.wire_api": "responses",
                         "model_providers.cliweave.env_key": "CLIWEAVE_CLIENT_KEY", "model_providers.cliweave.requires_openai_auth": False,
                         "model_providers.cliweave.supports_websockets": False, "web_search": "disabled"}
+            if args.reuse_thread:
+                settings["model_providers.cliweave.http_headers.x-cliweave-thread-reuse"] = "1"
             command = [executable, *[p for k, v in settings.items() for p in ("-c", f"{k}={json.dumps(v)}")]]
             if args.print_mode:
                 command += ["exec", "--json", "--ephemeral"]

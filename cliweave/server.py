@@ -29,6 +29,7 @@ from .bridge import (
     request_option_error,
 )
 from .protocols import coalesce_messages
+from .turn_cache import TurnPrefix
 
 
 class RequestError(ValueError):
@@ -46,8 +47,9 @@ def _error(event):
 
 
 def _routing_session(headers, body, cache_key=None):
-    # 仅用于账号亲和性，不改变工具结果和存储历史的所有权判定。
-    session = headers.get("x-session-id") or headers.get("x-claude-code-session-id") or headers.get("session_id")
+    # Routing hints never change tool-result or stored-history ownership.
+    session = (headers.get("x-session-id") or headers.get("x-claude-code-session-id")
+               or headers.get("session_id") or headers.get("session-id"))
     if session:
         return session
     user = body.get("metadata", {}).get("user_id")
@@ -219,6 +221,16 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         raise ValueError("Multi-account service requires distinct inference and management keys")
     sessions = {}
     validated = OrderedDict()
+    idle = OrderedDict()
+
+    def evict(owner):
+        session = idle.pop(owner)
+        session.timer.cancel()
+        session.timer = None
+        return session
+
+    def retire(owner):
+        asyncio.create_task(evict(owner).close())
 
     async def remove(key, session):
         if sessions.get(key, (None,))[0] is session:
@@ -245,10 +257,12 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                 workspace_root = None
                 if store is not None:
                     await app.state.codex_signin.close()
-                await asyncio.gather(*(remove(k, s) for k, (s, _) in list(sessions.items())))
+                await asyncio.gather(*(remove(k, s) for k, (s, _) in list(sessions.items())),
+                                     *(evict(owner).close() for owner in list(idle)))
 
     app = FastAPI(title="CliWeave", lifespan=lifespan)
     app.state.sessions = sessions
+    app.state.idle_threads = idle
     app.state.store = store
 
     @app.middleware("http")
@@ -273,7 +287,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
     @app.get("/health")
     async def health():
         from . import __version__
-        return {"status": "ok", "app": "cliweave", "version": __version__, "active_sessions": len(sessions), "generation_verified": False}
+        return {"status": "ok", "app": "cliweave", "version": __version__, "active_sessions": len(sessions), "idle_threads": len(idle), "generation_verified": False}
 
     @app.get("/v1/models")
     async def models():
@@ -333,8 +347,21 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         # An ID-only result can resume its live waiter. Supplied assistant history must never be partial.
         if ids and (not continuing or any(m["role"] == "assistant" for m in body["messages"])) and not recoverable_history(body, results):
             raise RequestError(409, "invalid_tool_result", "Latest assistant tool calls and completed results must match one-to-one")
+        owner = None
+        if store is not None and not snapshot and request.headers.get("x-cliweave-thread-reuse") == "1":
+            # A routing-only prompt_cache_key must never authorize access to a live thread.
+            session_id = _routing_session(request.headers, body)
+            if session_id and session_id.strip():
+                owner = (scope, session_id, body.get("metadata", {}).get("user_id"))
+        prefix = None
+        reused = False
+        discard = None
         if continuing:
             key, session = previous_key, previous
+            if owner and getattr(session, "turn_owner", None) == owner:
+                prefix = TurnPrefix(body)
+                if not prefix.prior or prefix.prior != session.answer_digest:
+                    prefix = None
             updates = _system_context_updates(before, controls, body["messages"]) if controls != before else []
         else:
             if previous is None and len(sessions) >= max_sessions:
@@ -364,8 +391,22 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                 elif target.account.provider == "agy":
                     from .agy_bridge import AgyBridgeSession
                     factory = AgyBridgeSession
-            session = factory(target, timeout=timeout)
-            if workspace_root is not None:
+            if owner and target.account.provider == "codex" and hasattr(factory, "next_turn"):
+                prefix = TurnPrefix(body)
+                if owner in idle:
+                    candidate = evict(owner)
+                    if (previous is None and not ids and candidate.target == target
+                            and candidate.target.account.node_config == target.account.node_config
+                            and candidate.http_controls[0] == controls[0] and candidate.http_controls[2:] == controls[2:]
+                            and candidate.choice == choice and _catalog(candidate.tools) == _catalog(tools)
+                            and prefix.user_turn() and candidate.answer_digest == prefix.prior and candidate.reusable()):
+                        reused = True
+                    else:
+                        discard = candidate
+            if previous is None and len(sessions) + len(idle) >= max_sessions:
+                discard = evict(next(iter(idle)))
+            session = candidate if reused else factory(target, timeout=timeout)
+            if not reused and workspace_root is not None:
                 # Anonymous requests keep weighted routing; reuse only empty path slots on the selected target.
                 identity = [body["model"], routing_session, target.model]
                 if not routing_session:
@@ -378,13 +419,19 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             session.pending.update(ids)
             sessions[key] = (session, scope)
         session.http_controls = controls
+        if prefix is not None or getattr(session, "turn_owner", None):
+            session.turn_owner = owner if prefix is not None else None
         if previous is not None and previous.timer:
             previous.timer.cancel()
             previous.timer = None
         await session.lock.acquire()
         try:
             async with asyncio.timeout(timeout):
-                if continuing:
+                if discard is not None:
+                    await discard.close()
+                if reused:
+                    first = await session.next_turn(body, prefix.tail)
+                elif continuing:
                     session.tool_seen = False
                     session.continuation(_continuation_body(body, updates))
                     for result in results:
@@ -421,6 +468,8 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             nonlocal parked
             outcome, measured_usage = "failed", None
             index, opened = 0, False
+            answer = []
+            keep = False
             deadline = time.monotonic() + timeout
             yield {"type": "message_start", "message": base}
             try:
@@ -430,6 +479,8 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                     if kind == "alive":
                         yield {"type": "ping"}
                     elif kind == "text":
+                        if prefix is not None:
+                            answer.append(event["text"])
                         if not opened:
                             yield {"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}}
                             opened = True
@@ -449,20 +500,35 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                             yield {"type": "content_block_delta", "index": index, "delta": {
                                 "type": "input_json_delta", "partial_json": json.dumps(event["input"], ensure_ascii=False)}}
                             yield {"type": "content_block_stop", "index": index}
+                            if prefix is not None:
+                                session.answer_digest = prefix.answered(answer, event)
                             session.pending = {event["id"]}
                             session.lock.release()
                             session.timer = asyncio.get_running_loop().call_later(timeout, expire, key, session)
                             parked = True
                             stop = "tool_use"
                         else:
-                            await session.wait_runner(5)
-                            if not session.completed(event) or choice["type"] in {"any", "tool"} and not session.tool_seen:
+                            keep = (prefix is not None and bool(answer) and event.get("status") == "success"
+                                    and event.get("stop_reason") == "end_turn" and session.reusable()
+                                    and len(idle) < min(4, max_sessions) and owner not in idle)
+                            if not keep:
+                                await session.wait_runner(5)
+                            if (not keep and not session.completed(event)) or choice["type"] in {"any", "tool"} and not session.tool_seen:
                                 raise ValueError("Terminal state did not satisfy the success or tool call contract")
                             stop = event.get("stop_reason") or "end_turn"
                         outcome = "tool_use" if kind == "tool" else "success"
                         measured_usage = event.get("usage")
                         yield {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
                                "usage": _usage(measured_usage)}
+                        if (keep and owner not in idle and len(idle) < min(4, max_sessions)
+                                and session.reusable() and key in sessions):
+                            session.answer_digest = prefix.answered(answer, event)
+                            session.pending.clear()
+                            sessions.pop(key)
+                            session.lock.release()
+                            idle[owner] = session
+                            session.timer = asyncio.get_running_loop().call_later(min(timeout, 120), retire, owner)
+                            parked = True
                         yield {"type": "message_stop"}
                         return
                     elif kind == "error":
@@ -489,6 +555,8 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         if getattr(session.target, "account", None):
             headers["x-cliweave-account"] = session.target.account.id
             headers["x-cliweave-token-limit"] = "native" if session.target.account.provider == "claude" else "advisory"
+        if prefix is not None:
+            headers["x-cliweave-thread"] = "continued" if continuing else "reused" if reused else "fresh"
         if session.served_model:
             headers["x-cliweave-model"] = session.served_model
         if body.get("stream"):

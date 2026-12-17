@@ -53,7 +53,7 @@ def prompt_system(content):
 
 
 def prompt_blocks(content):
-    # 只规范协议外壳，保留工具参数、文本和块顺序；缓存断点不属于模型可见历史。
+    # Normalize only protocol wrappers and cache hints, preserving arguments, text and block order.
     if not isinstance(content, list):
         return content
     def clean(block):
@@ -228,7 +228,7 @@ class ClaudeBridgeSession:
         self.tools = body.get("tools", [])
         self.choice = body.get("tool_choice", {"type": "auto"})
         kind = self.choice["type"]
-        # 全量工具按名称稳定编号；强制选择单个工具时保留调用方原有 tN。
+        # Sort full catalogs by name; forced selection retains the original tN.
         catalog = sorted(self.tools, key=lambda tool: tool["name"]) if kind in {"auto", "any"} else self.tools
         self._names = {f"t{i}": self.tool_adapter(tool) for i, tool in enumerate(catalog)
                        if kind != "none" and (kind != "tool" or tool["name"] == self.choice.get("name"))}
@@ -243,7 +243,7 @@ class ClaudeBridgeSession:
         return prompt_json({key: tool["name"] for key, tool in self._names.items()})
 
     def _prepare_cwd(self):
-        # 原生客户端可能把 cwd 写入首条消息。只复用路径，每次创建空目录，通信文件仍隔离。
+        # The CLI may include cwd in the prompt. Reuse only the path, never files or sockets.
         path = self.workspace_path
         if path is None:
             return self._tmp.name

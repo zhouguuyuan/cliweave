@@ -17,7 +17,7 @@ from .rpc_bridge import RPCBridgeSession
 
 class CodexBridgeSession(RPCBridgeSession):
     def _take_usage(self):
-        # 原生线程跨多个工具请求；只结算上次出站后新增的用量。
+        # Report only the increment since the last response on this thread.
         if hasattr(self, "_current_total"):
             self._reported_total = self._current_total
         usage, self.usage = self.usage, None
@@ -60,24 +60,64 @@ class CodexBridgeSession(RPCBridgeSession):
             servers = config.get("config", {}).get("mcp_servers", {})
             overrides = {f"mcp_servers.{name}.enabled": False for name in servers}
             tools = [{"type": "function", **tool} for tool in self._native_tools()]
-            instructions = RELAY_PREAMBLE + "Use only the declared dynamic tools. Tool mappings: " + self._tool_mapping()
+            instructions = RELAY_PREAMBLE
+            if getattr(self, "turn_owner", None):
+                instructions += ("The first input contains the complete history. Later turns in this thread contain "
+                                 "only new ordered messages. Continue from the existing conversation.\n")
+            instructions += "Use only the declared dynamic tools. Tool mappings: " + self._tool_mapping()
             # An empty environment list suppresses native environment tools, including model-provided apply_patch.
             thread = await self.request("thread/start", {"model": self.target.model, "cwd": self.cwd, "environments": [],
                 "ephemeral": True, "sandbox": "workspace-write", "approvalPolicy": "never", "config": overrides,
                 "baseInstructions": instructions, "dynamicTools": tools})
             self.served_model = thread.get("model")
             self._thread = thread["thread"]["id"]
-            turn = {"threadId": self._thread, "input": [{"type": "text", "text": prompt}]}
-            effort = body.get("output_config", {}).get("effort")
-            if effort:
-                turn["effort"] = effort
-            await self.request("turn/start", turn)
-            return await self.prefetch()
+            return await self._start_turn(prompt, body)
         except (ValueError, TypeError, KeyError, OSError, TimeoutError):
             return _error("native_start_failed", "Cannot start the Codex model bridge; check native version, sign-in, and policy")
 
+    async def _start_turn(self, prompt, body):
+        turn = {"threadId": self._thread, "input": [{"type": "text", "text": prompt}]}
+        effort = body.get("output_config", {}).get("effort")
+        if effort:
+            turn["effort"] = effort
+        self._turn_id = None
+        result = await self.request("turn/start", turn)
+        self._turn_id = result.get("turn", {}).get("id")
+        if getattr(self, "_resuming", False) and (
+                not self._turn_id or self._turn_id == self._previous_turn
+                or self._native_done and self._finished_turn != self._turn_id):
+            raise ValueError("Native thread did not acknowledge a distinct matching turn")
+        return await self.prefetch()
+
+    def reusable(self):
+        return (self._native_done and not self._failed and not self._closed and self.process is not None
+                and self.process.returncode is None and not self.process.stdout.at_eof()
+                and not self._waiters and self._queue.empty() and not self._requests
+                and self._first is None and self._turn_id and self._finished_turn == self._turn_id
+                and self.served_model == self.target.model)
+
+    async def next_turn(self, body, tail):
+        from .bridge import prompt_json, prompt_messages
+
+        self._resuming = True
+        self._previous_turn = self._turn_id
+        self._native_done = self._visible = self.tool_seen = False
+        self._finished_turn = None
+        self.usage = None
+        # Keep cumulative token baselines: the app-server reports totals for the entire thread.
+        prompt = "Continue the same conversation. Only new ordered messages follow:\n" + prompt_json(
+            {"messages": prompt_messages(tail), "tool_choice": self.choice, "max_output_tokens_hint": body["max_tokens"]})
+        return await self._start_turn(prompt, body)
+
     async def native_event(self, row):
         method, params = row["method"], row.get("params", {})
+        if getattr(self, "_resuming", False):
+            turn_id = params.get("turn", {}).get("id") if method == "turn/completed" else params.get("turnId")
+            if (params.get("threadId", self._thread) != self._thread
+                    or turn_id is not None and (turn_id == self._previous_turn or self._turn_id and turn_id != self._turn_id)
+                    or method == "turn/completed" and not turn_id):
+                self.fail("native_protocol_error", "Mismatched native turn; no replay")
+                return
         if "id" in row:
             if method == "item/tool/call":
                 self._spawn(self._tool(row["id"], params))
@@ -120,6 +160,7 @@ class CodexBridgeSession(RPCBridgeSession):
             if turn.get("status") != "completed" or turn.get("error") or self._waiters:
                 self.fail("native_failed", "Codex turn did not satisfy the success contract")
             elif not self._failed:
+                self._finished_turn = turn.get("id")
                 self._native_done = True
                 self._queue.put_nowait({"type": "done", "status": "success", "usage": self._take_usage(), "stop_reason": "end_turn"})
 

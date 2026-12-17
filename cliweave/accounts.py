@@ -116,8 +116,10 @@ class Store:
                     known_usage_count INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY(account_id, alias, outcome));
             """)
-            if "known_usage_count" not in {row[1] for row in db.execute("PRAGMA table_info(usage)")}:
-                db.execute("ALTER TABLE usage ADD COLUMN known_usage_count INTEGER NOT NULL DEFAULT 0")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(usage)")}
+            for column in ("known_usage_count", "cache_known_count", "cache_measured_input_tokens", "cache_read_input_tokens"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE usage ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def db(self):
@@ -275,7 +277,7 @@ class Store:
                 from .market import blocked_by
                 if plugin_id := blocked_by(db, {'alias': alias, **request_meta}):
                     raise PluginDenied(plugin_id)
-            # 选择和占位同事务完成；不持有跨原生调用的账号锁。
+            # Reserve the route atomically without holding the account lock during inference.
             sid = hashlib.sha256(session_id.encode()).digest() if session_id else None
             now = time.time()
             if sid:
@@ -324,12 +326,20 @@ class Store:
         tokens[0] += sum(usage[k] for k in ("cache_read_input_tokens", "cache_creation_input_tokens") if type(usage.get(k)) is int and usage[k] >= 0)
         with self.db() as db:
             known = int(all(type(usage.get(k)) is int and usage[k] >= 0 for k in ("input_tokens", "output_tokens")))
-            db.execute("""INSERT INTO usage(account_id,alias,outcome,count,input_tokens,output_tokens,updated,known_usage_count)
-                VALUES(?,?,?,1,?,?,?,?) ON CONFLICT(account_id,alias,outcome)
+            measured = all(type(usage.get(k)) is int and usage[k] >= 0 for k in ("input_tokens", "cache_read_input_tokens"))
+            created = usage.get("cache_creation_input_tokens", 0)
+            measured = measured and type(created) is int and created >= 0
+            db.execute("""INSERT INTO usage(account_id,alias,outcome,count,input_tokens,output_tokens,updated,known_usage_count,
+                cache_known_count,cache_measured_input_tokens,cache_read_input_tokens)
+                VALUES(?,?,?,1,?,?,?,?,?,?,?) ON CONFLICT(account_id,alias,outcome)
                 DO UPDATE SET count=count+1,input_tokens=input_tokens+excluded.input_tokens,
                 output_tokens=output_tokens+excluded.output_tokens,updated=excluded.updated,
-                known_usage_count=known_usage_count+excluded.known_usage_count""",
-                (target.account.id, target.alias, outcome, *tokens, time.time(), known))
+                known_usage_count=known_usage_count+excluded.known_usage_count,
+                cache_known_count=cache_known_count+excluded.cache_known_count,
+                cache_measured_input_tokens=cache_measured_input_tokens+excluded.cache_measured_input_tokens,
+                cache_read_input_tokens=cache_read_input_tokens+excluded.cache_read_input_tokens""",
+                (target.account.id, target.alias, outcome, *tokens, time.time(), known, int(measured),
+                 tokens[0] if measured else 0, usage["cache_read_input_tokens"] if measured else 0))
 
     def statistics(self):
         with self.db() as db:

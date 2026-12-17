@@ -46,7 +46,8 @@ def test_quota_and_local_resets_do_not_reset_provider_or_enable_account(tmp_path
 
 
 @pytest.mark.parametrize("client", ["claude", "codex"])
-def test_frontend_uses_native_permissions_without_leaking_key_in_argv(tmp_path, monkeypatch, client):
+@pytest.mark.parametrize("reuse", [False, True])
+def test_frontend_uses_native_permissions_without_leaking_key_in_argv(tmp_path, monkeypatch, client, reuse):
     store = Store(tmp_path / "state")
     store.add_account("backend", "codex")
     store.route("coding", "backend", "native-fixture")
@@ -64,8 +65,13 @@ def test_frontend_uses_native_permissions_without_leaking_key_in_argv(tmp_path, 
     monkeypatch.setattr("cliweave.account_cli.os.execvpe", execute)
     monkeypatch.setattr("subprocess.call", call)
     monkeypatch.chdir(tmp_path)
-    assert cli.main(["front", "--client", client, "--home", str(store.home), "--model", "coding", "--cwd", str(tmp_path), "--print", "--prompt", "OK"]) == 0
+    monkeypatch.delenv("ANTHROPIC_CUSTOM_HEADERS", raising=False)
+    flags = ["--reuse-thread"] if reuse else []
+    assert cli.main(["front", "--client", client, "--home", str(store.home), "--model", "coding", "--cwd", str(tmp_path),
+                     "--print", "--prompt", "OK", *flags]) == 0
     argv, env = calls[0]
+    assert ('model_providers.cliweave.http_headers.x-cliweave-thread-reuse="1"' in argv) == (reuse and client == "codex")
+    assert (env.get("ANTHROPIC_CUSTOM_HEADERS") == "x-cliweave-thread-reuse: 1") == (reuse and client == "claude")
     assert key not in " ".join(argv)
     assert not any("skip-permissions" in arg or "bypass" in arg for arg in argv)
     if client == "codex":
