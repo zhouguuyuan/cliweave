@@ -33,6 +33,9 @@ from .protocols import coalesce_messages
 from .turn_cache import TurnPrefix
 
 
+THREAD_REUSE_TTL = 600
+
+
 class RequestError(ValueError):
     def __init__(self, status, code, message):
         self.status, self.code = status, code
@@ -542,7 +545,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                             sessions.pop(key)
                             session.lock.release()
                             idle[owner] = session
-                            session.timer = asyncio.get_running_loop().call_later(min(timeout, 120), retire, owner)
+                            session.timer = asyncio.get_running_loop().call_later(min(timeout, THREAD_REUSE_TTL), retire, owner)
                             parked = True
                         yield {"type": "message_stop"}
                         return
