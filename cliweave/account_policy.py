@@ -74,8 +74,12 @@ def _deactivated(store, account):
 
 
 def _claim(store, account, quota, manual):
-    weekly = next((w for w in quota['windows'] if w['scope'] == 'account' and w['duration_minutes'] == 10080
-                   and (w['resets_at'] or 0) > time.time()), None)
+    now = time.time()
+    weekly = None
+    if quota['account_week_count'] == 1:
+        weekly = next((w for w in quota['windows'] if w['scope'] == 'account'
+                       and w['duration_minutes'] == 10080
+                       and now < (w['resets_at'] or 0) <= now + 604800 + 300), None)
     if not manual and (not weekly or weekly['remaining_percent'] >= 50):
         return None, 'monitoring'
     credits = quota['reset_credits_available']
@@ -91,9 +95,11 @@ def _claim(store, account, quota, manual):
             return None, 'notAssigned'
         previous = db.execute('SELECT * FROM reset_attempts WHERE account_id=?', (account.id,)).fetchone()
         # Claim before native I/O. A timeout or process exit is not proof that no credit was spent.
-        if previous and (time.time() - previous['started'] < 60 or (
-                not manual and previous['deadline'] == deadline)):
-            return None, 'alreadyAttempted'
+        # 以首次记录的窗口为准，避免上游微调结束时间后重复扣次。
+        if previous:
+            if now - previous['started'] < 75 or (not manual and previous['deadline'] > now):
+                return None, 'alreadyAttempted'
+            deadline = max(deadline, previous['deadline'])
         key = str(uuid.uuid4())
         db.execute('INSERT OR REPLACE INTO reset_attempts VALUES(?,?,?,?)', (account.id, deadline, key, time.time()))
     return key, None
@@ -110,7 +116,7 @@ async def refresh(store, account, *, manual=False):
             try:
                 quota = codex_quota(await rpc.request(READ_LIMITS, {}))
             except DeactivatedAccount:
-                if _deactivated(store, account):
+                if not manual and _deactivated(store, account):
                     return {'outcome': 'removed', 'removed': True, 'native_credentials_deleted': False}
                 raise
             store.save_quota(account.id, quota, registered_at=account.registered_at)
@@ -119,7 +125,7 @@ async def refresh(store, account, *, manual=False):
                 _record(store, account, 'outcomeUnknown')
                 try:
                     reply = await rpc.request(CONSUME, {'idempotencyKey': key})
-                    outcome = reply.get('outcome')
+                    outcome = reply.get('outcome') if isinstance(reply, dict) else None
                     if outcome not in ('reset', 'nothingToReset', 'noCredit', 'alreadyRedeemed'):
                         outcome = 'outcomeUnknown'
                 except (ValueError, OSError, TimeoutError):

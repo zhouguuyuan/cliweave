@@ -22,6 +22,16 @@ proxies:
 '''
 
 
+def test_duplicate_configs_not_duplicate_names(tmp_path):
+    from cliweave import market
+    store = Store(tmp_path)
+    market.install(store, {'id': 'clash-egress'})
+    market.configure(store, 'clash-egress', True)
+    node = {'name': 'East', 'type': 'http', 'server': 'example.invalid', 'port': 443}
+    first, second = store.import_nodes([node, dict(reversed(node.items())), dict(node, port=444)])
+    assert first['id'] != second['id'] and first['name'] == second['name'] == 'East'
+
+
 def test_node_import_and_binding(tmp_path, monkeypatch):
     store = Store(tmp_path)
     from cliweave import market

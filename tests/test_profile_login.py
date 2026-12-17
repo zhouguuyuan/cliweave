@@ -120,6 +120,48 @@ def test_managed_login_and_quota(gateway, name):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('change', ['enable', 'disable', 'write_error'])
+def test_policy_during_signin(gateway, monkeypatch, change):
+    import sqlite3
+    from cliweave import account_policy, market
+
+    store = gateway.state.store
+    market.install(store, {'id': 'account-policy'})
+    if change != 'enable':
+        market.configure(store, 'account-policy', True)
+
+    def fail_write(*args):
+        raise sqlite3.OperationalError('private storage detail')
+
+    if change == 'write_error':
+        monkeypatch.setattr(account_policy, 'login_complete', fail_write)
+
+    async def run():
+        signin = gateway.state.codex_signin
+        original = signin._wait_login
+        ready = asyncio.Event()
+
+        async def wait_login(row, callback):
+            await ready.wait()
+            await original(row, callback)
+
+        monkeypatch.setattr(signin, '_wait_login', wait_login)
+        async with gateway.router.lifespan_context(gateway), client(gateway) as c:
+            start = await register(c, 'work')
+            session = (await c.post(start, json={})).json()['id']
+            if change != 'write_error':
+                market.configure(store, 'account-policy', change == 'enable')
+            ready.set()
+            await asyncio.wait_for(signin.sessions[session].task, 4)
+            result = (await c.get(start + '/' + session)).json()
+            assert result['phase'] == 'authenticated' and result['error'] is None
+            assert ('warning' in result) == (change == 'write_error')
+            assert 'private storage detail' not in str(result)
+            assert not any('policy' in a for a in store.accounts())
+
+    asyncio.run(run())
+
+
 def test_twenty_distinct_local_registrations(gateway):
     async def run():
         async with gateway.router.lifespan_context(gateway), client(gateway) as c:

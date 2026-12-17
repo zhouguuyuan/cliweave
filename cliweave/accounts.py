@@ -166,8 +166,12 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             require_plugin(db, 'clash-egress')
             result = []
+            seen = set()
             for node in nodes:
                 config = json.dumps(node, sort_keys=True, ensure_ascii=False, allow_nan=False)
+                if config in seen:
+                    continue
+                seen.add(config)
                 db.execute("INSERT INTO nodes VALUES(?,?,?) ON CONFLICT(config) DO NOTHING",
                            (secrets.token_hex(12), node["name"], config))
                 result.append(dict(db.execute("SELECT id,name FROM nodes WHERE config=?", (config,)).fetchone()))

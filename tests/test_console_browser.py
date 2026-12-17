@@ -102,6 +102,16 @@ def test_account_node_import_select_and_clear(tmp_path, monkeypatch):
         page.click('#account-submit')
         page.locator('#account-list').get_by_text('East', exact=True).wait_for()
         page.click('[data-action="edit-account"]')
+        saved = page.input_value('#account-node-id')
+        page.select_option('#account-node-id', label='West')
+        page.once('dialog', lambda dialog: dialog.accept())
+        page.click('#account-node-delete')
+        page.get_by_text('Node deleted.', exact=True).wait_for()
+        assert page.input_value('#account-node-id') == saved
+        page.click('#account-submit')
+        page.wait_for_selector('#account-modal', state='hidden')
+        assert store.accounts()[0]['node_id'] == saved
+        page.click('[data-action="edit-account"]')
         page.select_option('#account-node-id', value='')
         page.click('#account-submit')
         page.locator('#account-list').get_by_text('Inherit environment', exact=True).wait_for()

@@ -300,7 +300,7 @@ function renderAccountCard(account) {
   if (state.accountPlugins['account-policy'] && account.provider === 'codex') {
     if (account.enabled) actions.append(createActionButton('Use reset credit', 'reset-credit', account.id));
     if (account.policy) appendText(details, 'p', 'Auto reset: ' + (account.policy.auto_reset ? 'on' : 'off') +
-      ' · Remove on deactivation: ' + (account.policy.remove_invalid ? 'on' : 'off') + ' · Last check: ' + (account.policy.last_result || 'pending'));
+      ' · Remove on deactivation: ' + (account.policy.remove_invalid ? 'on' : 'off') + ' · Last check: ' + policyResult(account.policy.last_result));
   }
   details.append(detailList, renderQuota(account.quota));
   card.append(details);
@@ -1003,6 +1003,7 @@ async function pollSignIn(flow) {
       await loadData();
       return;
     }
+    setText('#signin-error', result.warning || '');
     setText('#signin-state', 'Approval received. Checking this profile…');
     const base = `/accounts/${encodeURIComponent(flow.id)}`;
     const checked = await api(`${base}/check`, 'POST');
@@ -1016,7 +1017,7 @@ async function pollSignIn(flow) {
   } catch (err) {
     if (signIn === flow) {
       setText('#signin-state', 'Could not confirm the latest status. Refresh Accounts and check authentication.');
-      setText('#signin-error', err.message);
+      setText('#signin-error', [$('#signin-error').textContent, err.message].filter(Boolean).join(' '));
     }
   }
 }
@@ -1060,6 +1061,7 @@ function fillAccountForm(account) {
   $('#account-weight').value = account && isNumber(account.weight) ? account.weight : '';
   $('#account-enabled').checked = account ? account.enabled !== false : true;
   const select = $('#account-node-id');
+  select.dataset.savedNode = account?.node_id ?? '';
   select.replaceChildren(new Option('Inherit environment', ''));
   if (account?.node_id) select.add(new Option(account.node_name, account.node_id, false, true));
   $('#account-node-url').value = '';
@@ -1134,8 +1136,9 @@ async function deleteSelectedAccountNode() {
   await api(`/nodes/${encodeURIComponent(option.value)}`, 'DELETE');
   if (generation !== state.nodeRequestGeneration || !$('#account-modal').open) return;
   state.nodeRequestGeneration += 1;
-  if (select.value === option.value) select.value = '';
+  if (select.value === option.value) select.value = select.dataset.savedNode;
   option.remove();
+  updateNodeChoices([]);
   $('#account-form-error').textContent = '';
   $('#account-node-hint').textContent = 'Node deleted.';
 }
@@ -1162,6 +1165,10 @@ async function submitAccountForm(event) {
   const error = $('#account-form-error');
   error.textContent = '';
   const data = new FormData(form);
+  if ($('#account-node-delete').disabled) {
+    error.textContent = 'Wait for node deletion to finish before saving.';
+    return;
+  }
   if ($('#account-node-url').value.trim() || $('#account-node-import').disabled) {
     error.textContent = 'Finish importing the subscription and select a node, or clear the URL before saving.';
     return;
@@ -1365,6 +1372,21 @@ function accountButton(action, id) {
   return $$('#account-list [data-action]').find(button => button.dataset.action === action && button.dataset.id === id);
 }
 
+function policyResult(value) {
+  switch (value) {
+    case 'outcomeUnknown': return 'Reset unconfirmed. Check your credit balance before retrying.';
+    case 'alreadyAttempted': return 'Reset already requested. Check your balance before retrying.';
+    case 'creditsUnknown': return 'Reset credit balance unavailable.';
+    case 'noCredit': return 'No reset credits available.';
+    case 'nothingToReset': return 'Nothing to reset.';
+    case 'alreadyRedeemed': return 'Credit already redeemed.';
+    case 'account_deactivated': return 'Account deactivated.';
+    case 'native_quota_unavailable': return 'Could not read current quota.';
+    case 'reset': return 'Reset confirmed.';
+    default: return value || 'pending';
+  }
+}
+
 function accountAction(action, id) {
   const account = state.accounts.find(item => item.id === id);
   if (!account) return;
@@ -1386,7 +1408,7 @@ function accountAction(action, id) {
     label: 'Use credit', action: async () => {
       const result = await api('/accounts/' + encodeURIComponent(id) + '/reset', 'POST', {confirm: true});
       await loadData();
-      statusMessage(id + ': ' + result.outcome);
+      statusMessage(id + ': ' + policyResult(result.outcome));
     }});
   if (action === 'reset-state') openConfirm({ title: 'Clear local state', message: `Clear local errors, cooldowns, and route rotation counters for account ${id}?`, warning: 'Provider quotas are not reset and disabled accounts remain disabled.', action: async () => {
     await api('/accounts/bulk', 'POST', { ids: [id], action: 'reset_state' });

@@ -117,7 +117,7 @@ def install_management(app, store, error):
         if not enabled_plugins()[plugin]:
             raise error(409, 'plugin_disabled', f'Install and enable {plugin} in Plugins first.')
 
-    signin = CodexAuth(on_authenticated=lambda account: account_policy.login_complete(store, account))
+    signin = CodexAuth()
     app.state.codex_signin = signin
     owner = None
 
@@ -150,7 +150,9 @@ def install_management(app, store, error):
             raise error(409, 'login_pending', 'Another sign-in is active. Finish or cancel it first.')
         owner = account_id
         try:
-            row = await signin.start(account=account)
+            from functools import partial
+            callback = partial(account_policy.login_complete, store) if enabled_plugins()['account-policy'] else None
+            row = await signin.start(account=account, on_authenticated=callback)
         except AuthFlowError as exc:
             raise error(exc.status, 'login_failed', str(exc)) from exc
         return JSONResponse({'id': row['id'], 'authorization_url': row['authorization_url']},
@@ -165,7 +167,10 @@ def install_management(app, store, error):
             row = await signin.cancel(session_id) if request.method == 'DELETE' else signin.get(session_id)
         except AuthFlowError as exc:
             raise error(exc.status, 'login_not_found', str(exc)) from exc
-        return JSONResponse({'phase': row['phase'], 'error': row['error']}, headers={'Cache-Control': 'no-store'})
+        status = {'phase': row['phase'], 'error': row['error']}
+        if row.get('warning'):
+            status['warning'] = row['warning']
+        return JSONResponse(status, headers={'Cache-Control': 'no-store'})
 
     @app.get("/", include_in_schema=False)
     async def console():

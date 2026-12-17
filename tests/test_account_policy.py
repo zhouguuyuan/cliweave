@@ -44,7 +44,7 @@ def native(monkeypatch):
                 self.reads += 1
                 if self.fail:
                     raise self.fail
-                return {'rateLimits': {'secondary': self.window},
+                return {'rateLimits': {'primary': getattr(self, 'primary', None), 'secondary': self.window},
                         'rateLimitResetCredits': {'availableCount': self.credits}}
             assert method == 'account/rateLimitResetCredit/consume'
             assert set(params) == {'idempotencyKey'} and params['idempotencyKey']
@@ -76,11 +76,32 @@ def test_threshold(registry, native, used, duration, credits, expected):
     assert native.spent == expected and native.reads == 1 + expected
 
 
+@pytest.mark.parametrize('offset', [None, -1, 605101])
+def test_invalid_deadline(registry, native, offset):
+    store, account = registry
+    assign(store)
+    native.window['resetsAt'] = None if offset is None else int(time.time()) + offset
+    assert asyncio.run(policy.refresh(store, account))['outcome'] == 'monitoring'
+    assert not native.spent
+
+
+@pytest.mark.parametrize('used', [70, None])
+def test_conflicting_weeks(registry, native, used):
+    store, account = registry
+    assign(store)
+    native.primary = dict(native.window, usedPercent=used)
+    assert asyncio.run(policy.refresh(store, account))['outcome'] == 'monitoring'
+    assert not native.spent
+
+
 def test_timeout_is_not_retried_after_restart(registry, native):
     store, account = registry
     assign(store)
     native.timeout = True
     assert asyncio.run(policy.refresh(store, account))['outcome'] == 'outcomeUnknown'
+    with store.db() as db:
+        db.execute('UPDATE reset_attempts SET started=started-90')
+    native.window['resetsAt'] += 1
     assert asyncio.run(policy.refresh(Store(store.home), account))['outcome'] == 'alreadyAttempted'
     assert native.spent == 1
 
@@ -97,6 +118,8 @@ def test_only_explicit_deactivation_removes_local_registration(registry, native)
         asyncio.run(policy.refresh(store, account))
         assert store.routes() and store.account('work').enabled
     native.fail = _rpc_error({'data': {'error': {'code': 'account_deactivated'}}})
+    assert asyncio.run(policy.refresh(store, account, manual=True))['outcome'] == 'account_deactivated'
+    assert store.routes() and store.account('work').enabled and not native.spent
     assert asyncio.run(policy.refresh(store, account))['removed']
     assert not store.accounts() and not store.routes() and store.home.parent.is_dir()
 
