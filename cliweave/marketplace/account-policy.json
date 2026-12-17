@@ -1,0 +1,15 @@
+{
+  "id": "account-policy",
+  "name": "Account policy",
+  "version": "1.0.0",
+  "api_version": "1",
+  "license": "MIT",
+  "author": "wlllaaa",
+  "description": "Assign per Codex account: consume an earned reset credit below 50% weekly remaining, remove a confirmed deactivated local registration and routes, or both. With ChatGPT sign-in enabled, both default on for new sign-ins. Native files are preserved.",
+  "hook": "account",
+  "when": {
+    "operation": {
+      "const": "manage_policy"
+    }
+  }
+}

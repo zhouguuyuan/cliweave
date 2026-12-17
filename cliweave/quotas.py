@@ -1,4 +1,4 @@
-"""Read-only native quota adaptation without reading credentials, redeeming quota resets, or calling private provider HTTP endpoints."""
+"""Native quota observations. Explicit credit redemption lives in account_policy."""
 from __future__ import annotations
 
 import asyncio
@@ -54,6 +54,7 @@ def codex_quota(value):
         single = value.get("rateLimits")
         buckets = {single.get("limitId") or "codex": single} if isinstance(single, dict) else {}
     windows, plan = [], None
+    account_weeks = 0
     for key, bucket in buckets.items():
         if not isinstance(bucket, dict):
             continue
@@ -62,15 +63,19 @@ def codex_quota(value):
             window = bucket.get(name)
             if not isinstance(window, dict):
                 continue
+            duration = number(window.get("windowDurationMins"), 1, 10**7)
+            if key == "codex" and duration == 10080:
+                account_weeks += 1
             used = number(window.get("usedPercent"))
             if used is not None:
                 windows.append({"id": f"{key}/{name}", "name": f"{key} / {name}", "used_percent": used,
                     "remaining_percent": 100 - used, "resets_at": timestamp(window.get("resetsAt")),
-                    "duration_minutes": number(window.get("windowDurationMins"), 1, 10**7),
+                    "duration_minutes": duration,
                     "scope": "account" if key == "codex" else "meter"})
     allowed = value.get("ordinaryUsageAllowed")
     credits = value.get("rateLimitResetCredits")
     return snapshot("codex:account/rateLimits/read", windows, plan=plan,
+        account_week_count=account_weeks,
         ordinary_usage_allowed=allowed if type(allowed) is bool else None,
         reset_credits_available=credits.get("availableCount") if isinstance(credits, dict) and type(credits.get("availableCount")) is int else None,
         provider_reset_supported=False)
@@ -117,20 +122,27 @@ def decode_usage(raw):
     raise ValueError("No native usage command result")
 
 
+@contextlib.asynccontextmanager
+async def codex_connection(account):
+    from .codex_auth import CodexRPC
+    with tempfile.TemporaryDirectory(prefix="cliweave-quota-") as cwd:
+        rpc = CodexRPC(prepare_account_session(account, cwd), account)
+        try:
+            await rpc.connect()
+            yield rpc
+        finally:
+            await rpc.close()
+
+
 async def query_quota(account):
     if account.provider == "claude":
         return snapshot("claude:native_events", status="unsupported", error="readonly_quota_command_unavailable",
                         message="Native CLI provides no verified read-only quota command; native rate_limit_event during generation will update observations.")
+    if account.provider == "codex":
+        async with codex_connection(account) as rpc:
+            return codex_quota(await rpc.request("account/rateLimits/read", {}))
     async with contextlib.AsyncExitStack() as resources:
         cwd = resources.enter_context(tempfile.TemporaryDirectory(prefix="cliweave-quota-"))
-        if account.provider == "codex":
-            from .codex_auth import CodexRPC
-            rpc = CodexRPC(prepare_account_session(account, cwd), account)
-            try:
-                await rpc.connect()
-                return codex_quota(await rpc.request("account/rateLimits/read", {}))
-            finally:
-                await rpc.close()
         if account.directory:
             return snapshot("agy:usage", status="unsupported", error="isolated_quota_command_unavailable",
                             message="This agy usage version does not declare a separate app-data-dir argument; default account quota will not be borrowed.")

@@ -56,6 +56,9 @@ for line in sys.stdin:
     monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
     monkeypatch.setenv('OPENAI_API_KEY', 'must-not-be-forwarded')
     store = Store(tmp_path / 'registry')
+    from cliweave import market
+    market.install(store, {'id': 'gpt-login'})
+    market.configure(store, 'gpt-login', True)
     store.add_account('local', 'codex')
     store.add_account('external', 'codex', str(tmp_path))
     return create_app(store=store, api_key='inference', management_key='admin')
@@ -75,6 +78,9 @@ async def register(c, name):
 def test_managed_login_and_quota(gateway, name):
     async def run():
         async with gateway.router.lifespan_context(gateway), client(gateway) as c:
+            from cliweave import market
+            market.install(gateway.state.store, {'id': 'account-policy'})
+            market.configure(gateway.state.store, 'account-policy', True)
             start = await register(c, name)
             reply = await c.post(start, json={})
             if name == 'bad':
@@ -89,6 +95,7 @@ def test_managed_login_and_quota(gateway, name):
             assert not any(x in state.text for x in ('private', 'authUrl', 'authorization_url'))
             if name == 'unverified':
                 assert state.json()['phase'] == 'failed'
+                assert not any('policy' in a for a in gateway.state.store.accounts())
                 return
             assert state.json()['phase'] == 'authenticated'
             assert (await c.post('accounts/work/check')).json()['status'] == 'authenticated'
@@ -99,6 +106,8 @@ def test_managed_login_and_quota(gateway, name):
                 assert (await c.post('accounts/bulk', json={'ids': ['work'], 'action': action})).json()['provider_limits_reset'] is False
             rows = {a['id']: a for a in (await c.get('accounts')).json()['data']}
             assert rows['work']['quota']['windows'] == quota['windows'] and rows['local']['authentication'] == 'unknown'
+            assert rows['work']['policy'] == {'auto_reset': True, 'remove_invalid': True, 'last_result': None}
+            assert 'policy' not in rows['external']
             assert rows['work']['managed_codex'] and not rows['external']['managed_codex']
             assert 'private' not in json.dumps(rows) and not gateway.state.store.routes()
             models = (await c.get('accounts/work/models')).json()['data']
@@ -108,6 +117,48 @@ def test_managed_login_and_quota(gateway, name):
             listed = await c.get('http://127.0.0.1/v1/models', headers={'x-api-key': 'inference'})
             assert [entry['id'] for entry in listed.json()['data']] == [alias]
             assert (await c.post(start, json={})).status_code == 409
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('change', ['enable', 'disable', 'write_error'])
+def test_policy_during_signin(gateway, monkeypatch, change):
+    import sqlite3
+    from cliweave import account_policy, market
+
+    store = gateway.state.store
+    market.install(store, {'id': 'account-policy'})
+    if change != 'enable':
+        market.configure(store, 'account-policy', True)
+
+    def fail_write(*args):
+        raise sqlite3.OperationalError('private storage detail')
+
+    if change == 'write_error':
+        monkeypatch.setattr(account_policy, 'login_complete', fail_write)
+
+    async def run():
+        signin = gateway.state.codex_signin
+        original = signin._wait_login
+        ready = asyncio.Event()
+
+        async def wait_login(row, callback):
+            await ready.wait()
+            await original(row, callback)
+
+        monkeypatch.setattr(signin, '_wait_login', wait_login)
+        async with gateway.router.lifespan_context(gateway), client(gateway) as c:
+            start = await register(c, 'work')
+            session = (await c.post(start, json={})).json()['id']
+            if change != 'write_error':
+                market.configure(store, 'account-policy', change == 'enable')
+            ready.set()
+            await asyncio.wait_for(signin.sessions[session].task, 4)
+            result = (await c.get(start + '/' + session)).json()
+            assert result['phase'] == 'authenticated' and result['error'] is None
+            assert ('warning' in result) == (change == 'write_error')
+            assert 'private storage detail' not in str(result)
+            assert not any('policy' in a for a in store.accounts())
+
     asyncio.run(run())
 
 

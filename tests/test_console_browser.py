@@ -67,6 +67,9 @@ def test_account_node_import_select_and_clear(tmp_path, monkeypatch):
     monkeypatch.setattr('cliweave.management.subscription', lambda url: [
         {'name': label, 'type': 'http', 'server': 'example.invalid', 'port': 1234} for label in ('East', 'West')])
     store = Store(tmp_path)
+    from cliweave import market
+    market.install(store, {'id': 'clash-egress'})
+    market.configure(store, 'clash-egress', True)
     app = create_app(store=store, api_key='client', management_key='admin')
     with TestClient(app) as api, sync_playwright() as playwright:
         def respond(route):
@@ -98,6 +101,16 @@ def test_account_node_import_select_and_clear(tmp_path, monkeypatch):
         page.select_option('#account-node-id', label='East')
         page.click('#account-submit')
         page.locator('#account-list').get_by_text('East', exact=True).wait_for()
+        page.click('[data-action="edit-account"]')
+        saved = page.input_value('#account-node-id')
+        page.select_option('#account-node-id', label='West')
+        page.once('dialog', lambda dialog: dialog.accept())
+        page.click('#account-node-delete')
+        page.get_by_text('Node deleted.', exact=True).wait_for()
+        assert page.input_value('#account-node-id') == saved
+        page.click('#account-submit')
+        page.wait_for_selector('#account-modal', state='hidden')
+        assert store.accounts()[0]['node_id'] == saved
         page.click('[data-action="edit-account"]')
         page.select_option('#account-node-id', value='')
         page.click('#account-submit')

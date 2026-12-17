@@ -1,12 +1,25 @@
 # Build and publish a plugin
 
-A plugin is one readable JSON file. CliWeave evaluates its conditions locally. A `request` rule can reject a new session; a `usage` report selects aggregate records on demand. No third-party script, Python package, HTML, URL fetch or native command is involved. To embed a model backend in another application, see the separate [backend API](plugins.md).
+A plugin is one readable JSON file. CliWeave evaluates its conditions locally. A `request` rule can reject a new session; a `usage` report selects aggregate records on demand. Neither rule type runs third-party code. The bundled account plugins below enable specific host actions, including network requests. To embed a model backend in another application, see the separate [backend API](plugins.md).
 
 ## Try the marketplace
 
 Connect to the local console with the management key and open **Plugins**. Search the bundled catalog, expand **View source**, then choose **Install** and **Enable**. Try **Failed turns → Run report**. An empty report means no matching rows, not proof of successful generation. **Import JSON** installs a local file without waiting for a release. Local author and license fields are self-declared, not verified identities.
 
 New installs and updates are **disabled**. Request rules apply to every client using this instance. Inspect the actual `when` conditions, not just the description. Disable a rule to stop applying it immediately; uninstall to remove its saved copy. Neither operation deletes native profiles, routes or usage. There is no automatic download, update, paid marketplace or public service.
+
+## Account plugins
+
+Install and enable the plugins you want in **Plugins**. New installations start disabled. The host only accepts an `account` manifest identical to its bundled copy. A JSON file cannot supply a command, credentials or a new privileged operation. Upgrade the host first if it does not list the plugin.
+
+- **Clash egress** (`clash-egress`): import a trusted HTTPS Clash configuration once under **Accounts → Add account** and select a node per account. Identical configurations appear once. Deleting a temporary selection restores the saved binding. Disabling stops new imports and bindings. Existing bindings stay in force; edit a profile and choose **Inherit environment** to detach it.
+- **ChatGPT sign-in** (`gpt-login`): **Accounts → Add ChatGPT account** starts interactive Codex browser authorization for a separate profile. No password or verification code is collected. If both plugins are enabled at sign-in start and completion, confirmed sign-in assigns both switches to profiles without an assignment. Existing choices, including two off switches, are preserved. A failed or cancelled login assigns nothing. If a policy write fails, sign-in stays valid; check the switches under **Accounts → Edit**. Native terminal login remains independent.
+- **Account policy** (`account-policy`): **Accounts → Edit** a Codex registration and select either switch or both. Existing accounts are not enrolled just by enabling the plugin. The server checks enabled, assigned accounts on startup and five minutes after each scan. The normal quota refresh stays read-only.
+  - **Auto reset** uses an earned credit only for exactly one live account-level 10,080-minute window with less than 50% remaining, a reset time within the next week (plus five minutes of clock tolerance) and positive available credits. One automatic attempt per window; no automatic retry after a timeout. **Use reset credit** requires confirmation, ignores the threshold and never removes a registration. Check current balance before retrying an unknown result. Local resets do not spend credits.
+  - **Remove on deactivation** requires an explicit structured `account_deactivated` code on the native limit read. Generic failures, revoked tokens and text messages do not qualify. Clients that omit this signal cannot trigger removal. Routes and registration are removed, not usage history or native files. Re-register the existing directory and recreate routes to restore the registration.
+  - Disable to pause scans; uninstall to clear assignments. A request already sent cannot be undone.
+
+Management key only: PATCH `/v0/management/accounts/{id}` with `{"policy":{"auto_reset":true,"remove_invalid":false}}`. POST `/v0/management/accounts/{id}/reset` with `{"confirm":true}` spends a real credit if eligible. For an offline test run `python -m pytest -q tests/test_account_policy.py tests/test_profile_login.py`.
 
 ## Make your first rule
 

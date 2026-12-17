@@ -184,7 +184,7 @@ cliweave front --client codex --model &lt;alias&gt; --cwd /path/to/project</pre>
         <section class="tab-panel" id="plugins" role="tabpanel" aria-labelledby="tab-plugins" hidden>
           <div class="plugin-tools">
             <input type="search" id="plugin-search" aria-label="Search plugins" placeholder="Search plugins, authors or aliases">
-            <select id="plugin-filter" aria-label="Filter plugins"><option value="all">All plugins</option><option value="installed">Installed</option><option value="request">Request rules</option><option value="usage">Usage reports</option></select>
+            <select id="plugin-filter" aria-label="Filter plugins"><option value="all">All plugins</option><option value="installed">Installed</option><option value="request">Request rules</option><option value="usage">Usage reports</option><option value="account">Account plugins</option></select>
             <button type="button" class="button button-secondary" id="plugin-import" disabled>Import JSON</button>
             <input type="file" id="plugin-file" accept=".json,application/json" hidden>
           </div>
@@ -224,6 +224,12 @@ cliweave plugin test my-plugin.json '{"max_tokens":9000}'</pre>
           <small>Import saves node credentials locally, not the subscription URL. Use a trusted source.</small>
           <small id="account-node-hint" role="status"></small>
         </div>
+        <fieldset id="account-policy" class="full-field" hidden>
+          <legend>Account policy</legend>
+          <label class="check-field"><input type="checkbox" id="policy-reset">Use an earned reset credit below 50% weekly remaining</label>
+          <label class="check-field"><input type="checkbox" id="policy-remove">Remove registration and routes on confirmed deactivation</label>
+          <small>Native files are kept. Network and sign-in failures do not remove accounts.</small>
+        </fieldset>
         <label class="full-field" for="account-label">Display name (optional)<input id="account-label" name="label" placeholder="e.g. Work account"></label><label class="full-field" for="account-tags">Tags (optional)<input id="account-tags" name="tags" placeholder="e.g. work, long-context"></label><div class="edit-only-fields full-field" id="edit-only-fields" hidden><div class="inline-fields"><label for="account-priority">Priority<span class="field-hint">-100 to 100</span><input id="account-priority" name="priority" type="number" min="-100" max="100" step="1"></label><label for="account-weight">Weight<span class="field-hint">1 to 100</span><input id="account-weight" name="weight" type="number" min="1" max="100" step="1"></label></div><label class="check-field"><input id="account-enabled" name="enabled" type="checkbox"><span>Eligible for new turns</span></label></div></div>
       <p class="form-error" id="account-form-error" role="alert"></p>
       <div class="modal-actions"><button class="button button-quiet" type="button" data-close-modal="account-modal">Cancel</button><button class="button button-primary" type="submit" id="account-submit">Register account</button></div>
@@ -234,6 +240,7 @@ cliweave plugin test my-plugin.json '{"max_tokens":9000}'</pre>
     <div class="modal-card">
       <div class="modal-heading"><h2 id="signin-title">Connect ChatGPT</h2><button class="icon-button modal-close" type="button" data-close-modal="signin-modal" aria-label="Close">×</button></div>
       <p class="modal-description">This account uses its own Codex profile. Your default sign-in stays unchanged. Check which ChatGPT account is selected before approving on OpenAI’s site.</p>
+      <p class="modal-description" id="signin-policy" hidden>After approval, unassigned profiles will use earned reset credits below 50% weekly remaining and remove local registrations and routes on confirmed deactivation. Edit the account to change either setting.</p>
       <form id="signin-form">
         <p class="modal-description">Need a specific proxy before sign-in? Use Add account, select Codex and a proxy node, then sign in from the account card.</p>
         <label>Account ID<input id="signin-id" required maxlength="96" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,95}" placeholder="e.g. gpt-work" autocomplete="off"></label>

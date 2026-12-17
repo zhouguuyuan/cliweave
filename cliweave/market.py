@@ -9,7 +9,9 @@ from jsonschema import Draft202012Validator
 
 CATALOG = Path(__file__).with_name('marketplace')
 MAX_BYTES = 16384
+ACCOUNT_OPERATIONS = {'clash-egress': 'bind_node', 'gpt-login': 'sign_in', 'account-policy': 'manage_policy'}
 FIELDS = {
+    'account': {'operation': 'string'},
     'request': {'alias': 'string', 'max_tokens': 'integer', 'message_count': 'integer',
                 'tool_count': 'integer', 'stream': 'boolean'},
     'usage': {'alias': 'string', 'account_id': 'string', 'outcome': 'string',
@@ -72,6 +74,10 @@ def validate(manifest):
     if len(encoded) > MAX_BYTES:
         raise ValueError('Plugin exceeds 16 KiB')
     _validate(_VALIDATOR, manifest)
+    if manifest['hook'] == 'account' or manifest['id'] in ACCOUNT_OPERATIONS:
+        operation = ACCOUNT_OPERATIONS.get(manifest['id'])
+        if not operation or manifest['hook'] != 'account' or manifest['when'] != {'operation': {'const': operation}}:
+            raise ValueError('Account operations are reserved for the matching bundled plugin')
     if any(not manifest[k].isprintable() for k in ('id', 'version', 'name', 'author', 'description')):
         raise ValueError('Plugin metadata must be printable text')
     return encoded.decode()
@@ -130,6 +136,11 @@ def install(store, payload):
     elif set(payload) == {'manifest'}:
         item = payload['manifest']
         source = 'local'
+        if isinstance(item, dict) and item.get('hook') == 'account':
+            validate(item)
+            if item != available.get(item['id']):
+                raise ValueError('Account plugin must exactly match this host catalog; update CliWeave first')
+            source = 'catalog'
     else:
         raise ValueError('Specify a catalog id or a local manifest')
     encoded = validate(item)
@@ -148,6 +159,17 @@ def install(store, payload):
         db.execute('INSERT OR REPLACE INTO plugins(id,source,manifest,hook) VALUES(?,?,?,?)',
                    (item['id'], source, encoded, item['hook']))
     return {'installed': item['id'], 'enabled': False}
+
+
+def account_plugins(db):
+    active = {row['id'] for row in db.execute(
+        "SELECT id FROM plugins WHERE enabled=1 AND source='catalog' AND hook='account'")}
+    return {key: key in active for key in ACCOUNT_OPERATIONS}
+
+
+def require_plugin(db, plugin_id):
+    if not account_plugins(db)[plugin_id]:
+        raise ValueError(f'Install and enable {plugin_id} in Plugins first')
 
 
 def configure(store, plugin_id, enabled, version=None):
@@ -171,6 +193,8 @@ def uninstall(store, plugin_id):
     with store.db() as db:
         if not db.execute('DELETE FROM plugins WHERE id=?', (plugin_id,)).rowcount:
             raise ValueError('Plugin is not installed')
+        if plugin_id == 'account-policy':
+            db.execute('DELETE FROM account_policies')
     return {'removed': True}
 
 

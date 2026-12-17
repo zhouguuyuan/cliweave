@@ -7,6 +7,7 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -27,6 +28,21 @@ def _public_status(result: dict) -> dict:
             "generation_verified": False,
             **({} if authenticated else {"error": {"code": "official_login_required",
                 "message": "Native Codex ChatGPT authentication is unconfirmed; sign in explicitly. API keys will not be used as a fallback"}})}
+
+
+class DeactivatedAccount(ValueError):
+    """Only explicit native account deactivation, never a generic auth failure."""
+
+
+def _rpc_error(error):
+    if isinstance(error, dict):
+        data = error.get('data')
+        if isinstance(data, dict):
+            nested = data.get('error')
+            if data.get('code') == 'account_deactivated' or (
+                    isinstance(nested, dict) and nested.get('code') == 'account_deactivated'):
+                return DeactivatedAccount('account_deactivated')
+    return ValueError('Official client rejected the authentication request')
 
 
 class CodexRPC:
@@ -85,7 +101,7 @@ class CodexRPC:
                     if not future.done():
                         result = row.get("result")
                         if "error" in row or not isinstance(result, dict):
-                            future.set_exception(ValueError("Official client rejected the authentication request"))
+                            future.set_exception(_rpc_error(row.get("error")))
                         else:
                             future.set_result(result)
                 elif row.get("method") == "account/login/completed":
@@ -136,6 +152,7 @@ class _Login:
     user_code: str | None = field(default=None, repr=False)
     phase: str = "waiting"
     error: str | None = None
+    warning: str | None = None
     authentication_status: dict | None = None
     task: asyncio.Task | None = field(default=None, repr=False)
 
@@ -143,6 +160,7 @@ class _Login:
         return {"id": self.id, "channel": "codex-official", "phase": self.phase,
                 "authorization_url": self.authorization_url, "user_code": self.user_code,
                 "authentication_status": self.authentication_status, "error": self.error,
+                **({"warning": self.warning} if self.warning else {}),
                 "generation_verified": False}
 
 
@@ -165,7 +183,7 @@ class CodexAuth:
                 if rpc:
                     await rpc.close()
 
-    async def start(self, *, device=False, account=None):
+    async def start(self, *, device=False, account=None, on_authenticated=None):
         async with self.lock:
             if any(row.phase == "waiting" for row in self.sessions.values()):
                 raise AuthFlowError(409, "A Codex sign-in is already in progress; complete or cancel it")
@@ -202,7 +220,7 @@ class CodexAuth:
                     raise ValueError("Official client did not provide valid authorization information")
                 row = _Login(uuid.uuid4().hex, login_id, rpc, directory, url, code if device else None)
                 self.sessions[row.id] = row
-                row.task = asyncio.create_task(self._watch(row))
+                row.task = asyncio.create_task(self._watch(row, on_authenticated))
                 return row.public()
             except asyncio.CancelledError:
                 if rpc:
@@ -225,7 +243,7 @@ class CodexAuth:
     def get(self, session_id):
         return self._get(session_id).public()
 
-    async def _wait_login(self, row):
+    async def _wait_login(self, row, on_authenticated):
         while True:
             notice = await row.rpc.notifications.get()
             if row.phase != "waiting":
@@ -240,13 +258,18 @@ class CodexAuth:
                     return
                 row.authentication_status = status["authentication_status"]
                 row.phase = "authenticated" if status["status"] == "authenticated" else "failed"
+                if row.phase == "authenticated" and on_authenticated and row.rpc.account:
+                    try:
+                        on_authenticated(row.rpc.account)
+                    except (sqlite3.Error, OSError, ValueError):
+                        row.warning = "Signed in, but policy assignment could not be confirmed. Check account settings."
                 if row.phase == "failed":
                     row.error = "Official client did not confirm native ChatGPT authentication"
                 return
 
-    async def _watch(self, row):
+    async def _watch(self, row, on_authenticated):
         try:
-            await asyncio.wait_for(self._wait_login(row), self.timeout)
+            await asyncio.wait_for(self._wait_login(row, on_authenticated), self.timeout)
         except asyncio.TimeoutError:
             row.phase, row.error = "expired", "Codex sign-in timed out; no automatic retry"
         except asyncio.CancelledError:

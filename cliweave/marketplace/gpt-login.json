@@ -1,0 +1,15 @@
+{
+  "id": "gpt-login",
+  "name": "ChatGPT sign-in",
+  "version": "1.0.0",
+  "api_version": "1",
+  "license": "MIT",
+  "author": "saaaadme",
+  "description": "Sign in to a separate Codex profile with official interactive browser authorization. With Account policy enabled, successful sign-in assigns both policies to previously unassigned profiles.",
+  "hook": "account",
+  "when": {
+    "operation": {
+      "const": "sign_in"
+    }
+  }
+}
