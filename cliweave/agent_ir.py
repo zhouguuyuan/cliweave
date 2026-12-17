@@ -6,7 +6,8 @@ import re
 from dataclasses import dataclass
 from typing import Literal, cast
 
-from jsonschema import SchemaError, ValidationError, validate
+from jsonschema import SchemaError, ValidationError
+from jsonschema.validators import validator_for
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
@@ -104,6 +105,7 @@ class ToolRegistry(dict):
 
     def __init__(self, tools, choice, adapt):
         super().__init__()
+        self._validators = {}
         if choice["type"] == "none":
             return
         for original in sorted(tools, key=lambda t: t["name"]):
@@ -133,12 +135,25 @@ def _stable_schema(value):
     return value
 
 
+def _compile_validator(schema):
+    validator_class = validator_for(schema)
+    validator_class.check_schema(schema)
+    return validator_class(schema, registry=_SCHEMA_REGISTRY)
+
+
 def resolve_tool(registry, alias, arguments):
     if not isinstance(alias, str) or alias not in registry or not isinstance(arguments, dict):
         raise ValueError("Undeclared or forbidden tool")
     tool = registry[alias]
     try:
-        validate(arguments, tool["input_schema"], registry=_SCHEMA_REGISTRY)
+        if isinstance(registry, ToolRegistry):
+            validator = registry._validators.get(alias)
+            if validator is None:
+                validator = _compile_validator(tool["input_schema"])
+                registry._validators[alias] = validator
+        else:
+            validator = _compile_validator(tool["input_schema"])
+        validator.validate(arguments)
     except (ValidationError, SchemaError, Unresolvable) as exc:
         raise ValueError("Tool input does not match the caller schema") from exc
     return tool
