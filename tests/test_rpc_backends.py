@@ -46,7 +46,8 @@ for line in sys.stdin:
    reply(i,{'data':[{'id':'fixture','isDefault':True}],'nextCursor':None})
  elif m=='thread/start':
   assert p['model']=='fixture'
-  assert p['ephemeral'] is True and p['approvalPolicy']=='never' and p['sandbox']=='read-only'
+  assert p['ephemeral'] is True and p['approvalPolicy']=='never' and p['sandbox']=='workspace-write'
+  assert p['environments']==[] and 'never replay' in p['baseInstructions'] and 'Never claim' in p['baseInstructions']
   if mode=='tool': assert p['dynamicTools'][0]['type']=='function'
   reply(i,{'thread':{'id':session_id},'model':'served-fixture'})
  elif m=='authenticate': assert p['methodId']=='oauth-personal'; reply(i,{})
@@ -57,8 +58,18 @@ for line in sys.stdin:
  elif m=='session/set_config_option': reply(i,{'configOptions':[{'id':'model','currentValue':p['value']}]})
  elif m in ('turn/start','session/prompt'):
   if m=='turn/start': reply(i,{'turn':{'id':'turn-fixture'}})
-  else: prompt_id=i
-  if mode=='tool':
+  else:
+   prompt_id=i
+   assert 'never replay' in p['prompt'][0]['text'] and 'Never claim' in p['prompt'][0]['text']
+  if mode=='recovered':
+   text=p['input' if provider=='codex' else 'prompt'][0]['text']
+   messages=json.loads(text[text.index('{'):])['messages']
+   assert [msg['role'] for msg in messages]==['user','assistant','user']
+   call,result=messages[1]['content'][0],messages[2]['content'][0]
+   assert call['id']==result['tool_use_id'] and result['content']=='Already executed'
+   assert 'signed-private' not in text
+   done()
+  elif mode=='tool':
    if provider=='codex': send({'id':'dynamic-fixture','method':'item/tool/call','params':{'tool':'t0','arguments':{'path':'fixture'}}})
    else: send({'id':'permission-fixture','method':'session/request_permission','params':{'sessionId':session_id,'toolCall':{'name':'mcp_cliweave_t0'},'options':[{'kind':'allow_once','optionId':'allow'}]}})
   elif mode=='denied':
@@ -150,6 +161,45 @@ def test_discovery_to_stream_and_tool_result(provider, backend, monkeypatch, tmp
                 {'type': 'function_call_output', 'call_id': call['call_id'], 'output': 'External result'}]})
             assert result.status_code == 200 and result.json()['output'][0]['content'][0]['text'] == 'Done', result.text
             assert not app.state.sessions and store.routes()[0]['uses'] == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("providers", [("codex", "agy"), ("agy", "codex")])
+def test_dead_parked_process_recovers_on_another_native_provider(providers, backend, monkeypatch, tmp_path):
+    import httpx
+
+    from cliweave.accounts import Store
+    from cliweave.server import create_app
+
+    store = Store(tmp_path / "registry")
+    for key, provider in zip(("first", "second"), providers, strict=True):
+        store.add_account(key, provider)
+        store.route("pool", key, "fixture")
+    app = create_app(store=store, api_key="client", management_key="admin", timeout=5, max_sessions=1)
+
+    async def run():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app),
+                base_url="http://127.0.0.1", headers={"x-api-key": "client"}) as client:
+            monkeypatch.setenv("FIXTURE_MODE", "tool")
+            body = {"model": "pool", "max_tokens": 64, "messages": [{"role": "user", "content": "Test"}],
+                    "tools": [{"name": "Read", "input_schema": {"type": "object"}}]}
+            first = await client.post("/v1/messages", json=body)
+            assert first.headers["x-cliweave-account"] == "first", first.text
+            old = next(iter(app.state.sessions.values()))[0]
+            old.process.terminate()
+            await asyncio.wait_for(old.process.wait(), 2)
+            assert old.pending and not old.lock.locked()
+            call = first.json()["content"][0]
+            body["messages"].extend([
+                {"role": "assistant", "content": [{"type": "thinking", "signature": "signed-private"}, call]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call["id"], "content": "Already executed"}]},
+            ])
+            monkeypatch.setenv("FIXTURE_MODE", "recovered")
+            last = await client.post("/v1/messages", json=body)
+            assert last.status_code == 200, last.text
+            assert last.headers["x-cliweave-account"] == "second"
+            assert last.json()["content"] == [{"type": "text", "text": "Done"}]
+            assert not app.state.sessions and not old._waiters
     asyncio.run(run())
 
 

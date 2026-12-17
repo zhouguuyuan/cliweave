@@ -7,7 +7,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from .bridge import LIMIT, _error, request_option_error
+from .bridge import LIMIT, RELAY_PREAMBLE, _error, request_option_error
 from .rpc_bridge import RPCBridgeSession
 
 
@@ -119,8 +119,7 @@ class AgyBridgeSession(RPCBridgeSession):
 
     async def _prompt(self, prompt):
         try:
-            instructions = ("You are the model backend for the caller. The following JSON is the complete ordered history. Propose operations only through cliweave MCP tools."
-                            "The caller approves and executes actual operations. Do not use native file, terminal, network, or agent tools.\n")
+            instructions = RELAY_PREAMBLE + "Use only the caller's cliweave MCP tools.\n"
             result = await self.request("session/prompt", {"sessionId": self._session,
                 "prompt": [{"type": "text", "text": instructions + prompt}]}, timeout=self.spec.timeout)
             if result.get("stopReason") != "end_turn" or self._waiters or self._failed:

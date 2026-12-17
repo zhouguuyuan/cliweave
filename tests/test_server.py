@@ -22,6 +22,7 @@ class FakeSession:
         self.instances.append(self)
 
     async def start(self, body):
+        self.started = body
         self.tools, self.choice = body.get("tools", []), body.get("tool_choice", {"type": "auto"})
         if self.mode in {"quota", "auth"}:
             return {"type": "error", "safe_fallback": self.mode == "quota", "error": {"code": self.mode, "message": "Synthetic denial"}}
@@ -36,6 +37,9 @@ class FakeSession:
     @staticmethod
     def done():
         return {"type": "done", "status": "success", "native_exit_code": 0, "usage": {"input_tokens": 7, "output_tokens": 3}}
+
+    def exit_code(self):
+        return 0 if self.closed else None
 
     async def prefetch(self):
         return {"type": "ready"}
@@ -156,6 +160,250 @@ def test_tool_continues_same_session_and_scope():
     asyncio.run(run())
 
 
+def test_default_session_limit_supports_concurrent_sessions():
+    async def run():
+        FakeSession.mode = "tool"
+        app = server.create_app()
+        async with app.router.lifespan_context(app), client(app) as c:
+            for index in range(5):
+                response = await c.post("/v1/messages", json=tool_body(), headers={"x-session-id": f"session-{index}"})
+                assert response.status_code == 200
+            assert len(app.state.sessions) == 5
+    asyncio.run(run())
+
+
+def test_lost_bridge_tool_round_recovers_with_tools_and_history():
+    async def run():
+        FakeSession.mode = "tool"
+        app = server.create_app()
+        async with app.router.lifespan_context(app), client(app) as c:
+            request = tool_body()
+            first = await c.post("/v1/messages", json=request)
+            assert first.status_code == 200
+            old = FakeSession.instances[0]
+            if old.timer:
+                old.timer.cancel()
+            await old.close()
+            app.state.sessions.clear()
+            follow = continued(request, first.json())
+            recovered = await c.post("/v1/messages", json=follow)
+            assert recovered.status_code == 200, recovered.text
+            assert len(FakeSession.instances) == 2
+            new = FakeSession.instances[1]
+            assert new.started["tools"] == request["tools"]
+            assert new.started["messages"] == follow["messages"]
+            assert any(block.get("type") == "tool_result"
+                       for message in new.started["messages"] if isinstance(message.get("content"), list)
+                       for block in message["content"] if isinstance(block, dict))
+    asyncio.run(run())
+
+
+def test_lost_bridge_tool_round_can_resume_on_another_provider(tmp_path, monkeypatch):
+    from cliweave.accounts import Store
+    import cliweave.codex_bridge as codex_bridge
+
+    FakeSession.instances, FakeSession.mode = [], "tool"
+    monkeypatch.setattr(server, "ClaudeBridgeSession", FakeSession)
+    monkeypatch.setattr(codex_bridge, "CodexBridgeSession", FakeSession)
+    (tmp_path / "claude-account").mkdir()
+    (tmp_path / "codex-account").mkdir()
+    store = Store(tmp_path / "state")
+    store.add_account("claude-account", "claude", str(tmp_path / "claude-account"))
+    store.add_account("codex-account", "codex", str(tmp_path / "codex-account"))
+    store.route("native-pool", "claude-account", "claude-opus-5-5")
+    store.route("native-pool", "codex-account", "gpt-6.3-astra")
+    app = server.create_app(store=store, api_key="client", management_key="admin")
+
+    async def run():
+        async with app.router.lifespan_context(app), client(
+                app, {"Authorization": "Bearer client", "x-session-id": "same"}) as c:
+            request = {**tool_body(), "model": "native-pool"}
+            first = await c.post("/v1/messages", json=request)
+            assert first.status_code == 200, first.text
+            old = FakeSession.instances[0]
+            assert old.target.account.provider == "claude"
+            if old.timer:
+                old.timer.cancel()
+            await old.close()
+            app.state.sessions.clear()
+            follow = continued(request, first.json())
+            recovered = await c.post("/v1/messages", json=follow)
+            assert recovered.status_code == 200, recovered.text
+            assert len(FakeSession.instances) == 2
+            new = FakeSession.instances[1]
+            assert new.target.account.provider == "codex"
+            assert new.started["tools"] == request["tools"]
+            assert new.started["messages"] == follow["messages"]
+    asyncio.run(run())
+
+
+def test_recovery_does_not_block_unrelated_pending_ids_in_the_same_scope():
+    async def run():
+        FakeSession.mode = "tool"
+        app = server.create_app()
+        async with app.router.lifespan_context(app), client(app) as c:
+            request = tool_body()
+            first = await c.post("/v1/messages", json=request)
+            main = FakeSession.instances[0]
+            follow = continued(request, first.json())
+            follow["messages"][-2]["content"][0]["id"] = "toolu_cw_other"
+            follow["messages"][-1]["content"][0]["tool_use_id"] = "toolu_cw_other"
+            FakeSession.mode = "text"
+            recovered = await c.post("/v1/messages", json=follow)
+            assert recovered.status_code == 200, recovered.text
+            assert not main.sent and not main.closed and main.pending == {"toolu_cw_synthetic"}
+            assert FakeSession.instances[1].started == follow
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["catalog", "continue", "recover"])
+def test_results_are_reserved_until_response_even_across_process_replacement(monkeypatch, change):
+    async def run():
+        entered, resume = asyncio.Event(), asyncio.Event()
+        FakeSession.mode = "tool"
+        app = server.create_app(max_sessions=2)
+        async with app.router.lifespan_context(app), client(app) as c:
+            request = tool_body()
+            first = await c.post("/v1/messages", json=request)
+            old = FakeSession.instances[0]
+            follow = continued(request, first.json())
+            if change == "catalog":
+                follow["tool_choice"] = {"type": "none"}
+                method = "close"
+            elif change == "recover":
+                await old.close()
+                app.state.sessions.clear()
+                method = "start"
+            else:
+                method = "prefetch"
+            original = getattr(FakeSession, method)
+
+            async def paused(self, *args):
+                if not entered.is_set():
+                    entered.set()
+                    await resume.wait()
+                return await original(self, *args)
+
+            monkeypatch.setattr(FakeSession, method, paused)
+            FakeSession.mode = "text"
+            task = asyncio.create_task(c.post("/v1/messages", json=follow))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                duplicate = await c.post("/v1/messages", json=follow)
+                assert duplicate.status_code == 409 and duplicate.json()["error"]["type"] == "native_session_busy"
+                other = await c.post("/v1/messages", json=follow, headers={"x-session-id": "other"})
+                assert other.status_code == 409 and other.json()["error"]["type"] == "invalid_tool_result"
+                assert (await c.post("/v1/messages", json=body())).status_code == 200
+            finally:
+                resume.set()
+                response = await task
+            assert response.status_code == 200, response.text
+            assert len(old.sent) == int(change == "continue") and not app.state.sessions
+    asyncio.run(run())
+
+
+def test_invalid_pair_cannot_replace_a_live_catalog():
+    async def run():
+        FakeSession.mode = "tool"
+        app = server.create_app()
+        async with app.router.lifespan_context(app), client(app) as c:
+            request = tool_body()
+            first = await c.post("/v1/messages", json=request)
+            old = FakeSession.instances[0]
+            follow = continued(request, first.json())
+            follow["tool_choice"] = {"type": "any"}
+            calls = follow["messages"][-2]["content"]
+            calls.append(calls[0])
+            response = await c.post("/v1/messages", json=follow)
+            assert response.status_code == 409 and not old.closed and not old.sent
+            assert len(FakeSession.instances) == 1
+    asyncio.run(run())
+
+
+def test_continuation_accepts_appended_system_context():
+    async def run():
+        FakeSession.mode = "tool"
+        app = server.create_app()
+        async with app.router.lifespan_context(app), client(app) as c:
+            request = tool_body()
+            request["messages"].insert(0, {"role": "system", "content": [{"type": "text", "text": "policy"}]})
+            first = await c.post("/v1/messages", json=request)
+            assert first.status_code == 200
+            session = FakeSession.instances[0]
+            follow = continued(request, first.json())
+            follow["messages"].append(
+                {"role": "system", "content": [{"type": "text", "text": "PreToolUse:Bash hook additional context: test"}]})
+            last = await c.post("/v1/messages", json=follow)
+            assert last.status_code == 200 and len(session.sent) == 1
+    asyncio.run(run())
+
+
+def test_changed_historical_system_context_reaches_tool_continuation(monkeypatch):
+    from cliweave.bridge import ClaudeBridgeSession
+
+    class Forwarding(FakeSession):
+        mode = "tool"
+        instances = []
+        continuation = ClaudeBridgeSession.continuation
+
+        async def send(self, command):
+            future = asyncio.get_running_loop().create_future()
+            self._waiters = {command["id"]: future}
+            await ClaudeBridgeSession.send(self, command)
+            self.delivered = await future
+            await super().send(command)
+
+    monkeypatch.setattr(server, "ClaudeBridgeSession", Forwarding)
+
+    async def run():
+        app = server.create_app()
+        async with app.router.lifespan_context(app), client(app) as c:
+            request = tool_body()
+            request["messages"].insert(0, {"role": "system", "content": "initial inline policy"})
+            first = await c.post("/v1/messages", json=request)
+            assert first.status_code == 200
+            follow = continued(request, first.json())
+            follow["messages"][0] = {"role": "system", "content": "changed inline policy"}
+            response = await c.post("/v1/messages", json=follow)
+            assert response.status_code == 200, response.text
+            delivered = Forwarding.instances[0].delivered
+            assert any("changed inline policy" in block.get("text", "") for block in delivered["content"])
+    asyncio.run(run())
+
+
+def test_continuation_rejects_process_control_changes():
+    async def rejected(mutate):
+        FakeSession.mode = "tool"
+        FakeSession.instances.clear()
+        app = server.create_app()
+        async with client(app) as c:
+            request = tool_body()
+            request["messages"].insert(0, {"role": "system", "content": [{"type": "text", "text": "policy"}]})
+            first = await c.post("/v1/messages", json=request)
+            session = FakeSession.instances[0]
+            follow = continued(request, first.json())
+            follow["messages"].append(
+                {"role": "system", "content": [{"type": "text", "text": "PreToolUse:Bash hook additional context: test"}]})
+            mutate(follow)
+            response = await c.post("/v1/messages", json=follow)
+            assert response.status_code == 400 and not session.sent
+
+    async def run():
+        def changed_system(request):
+            request["system"] = "changed"
+
+        def changed_max_tokens(request):
+            request["max_tokens"] = 128
+
+        def changed_effort(request):
+            request["output_config"] = {"effort": "high"}
+
+        for mutate in (changed_system, changed_max_tokens, changed_effort):
+            await rejected(mutate)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("mode,status", [("quota", 429), ("auth", 502)])
 def test_explicit_limit_is_429_but_auth_is_not(mode, status):
     async def run():
@@ -196,7 +444,7 @@ def test_invalid_request_does_not_start(change):
     asyncio.run(run())
 
 
-def test_capacity_shutdown_and_lost_tool_do_not_replay():
+def test_capacity_shutdown_and_lost_tool_recovers_without_replay():
     async def run():
         FakeSession.mode = "tool"
         app = server.create_app(max_sessions=1)
@@ -208,7 +456,9 @@ def test_capacity_shutdown_and_lost_tool_do_not_replay():
         assert FakeSession.instances[0].closed and not app.state.sessions
         async with client(app) as c:
             lost = await c.post("/v1/messages", json=follow)
-            assert lost.status_code == 409 and len(FakeSession.instances) == 1
+            assert lost.status_code == 200, lost.text
+            assert len(FakeSession.instances) == 2
+            assert FakeSession.instances[1].started["messages"] == follow["messages"]
     asyncio.run(run())
 
 

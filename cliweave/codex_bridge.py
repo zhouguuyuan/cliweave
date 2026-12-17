@@ -10,7 +10,7 @@ from jsonschema import SchemaError, ValidationError, validate
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
-from .bridge import TOOL_PREFIX, _error, request_option_error
+from .bridge import RELAY_PREAMBLE, TOOL_PREFIX, _error, request_option_error
 from .codex_session import prepare_codex_session
 from .rpc_bridge import RPCBridgeSession
 
@@ -26,10 +26,14 @@ class CodexBridgeSession(RPCBridgeSession):
             account = self.execution_account
             if account:
                 session = replace(session, environment={**session.environment, **account.environment})
-            # Disable native business execution; read-only sandbox and never approval settings restrict rather than expand permissions.
+            # Disable native business execution while keeping the relay's ephemeral cwd writable for the
+            # Codex app-server itself. User file operations still go through caller-owned dynamic tools.
             restrictions = {
                 "features.shell_tool": False, "features.unified_exec": False,
-                "features.apply_patch_freeform": False, "features.multi_agent": False,
+                "features.apply_patch_freeform": False, "features.stable_environment_tools": False,
+                "sandbox_workspace_write.writable_roots": [], "sandbox_workspace_write.network_access": False,
+                "sandbox_workspace_write.exclude_slash_tmp": True, "sandbox_workspace_write.exclude_tmpdir_env_var": True,
+                "features.multi_agent": False,
                 "features.multi_agent_v2": False, "features.js_repl": False,
                 "features.code_mode": False, "features.web_search": False,
                 "web_search": "disabled", "apps._default.enabled": False,
@@ -50,11 +54,10 @@ class CodexBridgeSession(RPCBridgeSession):
             overrides = {f"mcp_servers.{name}.enabled": False for name in servers}
             tools = [{"type": "function", "name": name, "description": f'{tool["name"]}: ' + tool.get("description", ""),
                       "inputSchema": tool["input_schema"]} for name, tool in self._names.items()]
-            instructions = ("You are the model backend for the caller. Input JSON contains the complete ordered history; continue the last unanswered request."
-                            "Use only declared dynamic tools; the caller approves and executes actual operations. Native shell, file, network, agent, and other tools are forbidden."
-                            "Tool mappings:" + self._tool_mapping())
-            thread = await self.request("thread/start", {"model": self.target.model, "cwd": self._tmp.name,
-                "ephemeral": True, "sandbox": "read-only", "approvalPolicy": "never", "config": overrides,
+            instructions = RELAY_PREAMBLE + "Use only the declared dynamic tools. Tool mappings: " + self._tool_mapping()
+            # An empty environment list suppresses native environment tools, including model-provided apply_patch.
+            thread = await self.request("thread/start", {"model": self.target.model, "cwd": self._tmp.name, "environments": [],
+                "ephemeral": True, "sandbox": "workspace-write", "approvalPolicy": "never", "config": overrides,
                 "baseInstructions": instructions, "dynamicTools": tools})
             self.served_model = thread.get("model")
             self._thread = thread["thread"]["id"]

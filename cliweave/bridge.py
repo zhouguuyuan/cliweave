@@ -18,6 +18,15 @@ from .nodes import node_environment
 
 LIMIT = 8 * 1024 * 1024
 TOOL_PREFIX = "toolu_cw_"
+RELAY_PREAMBLE = (
+    "You are the model backend for the caller, not an independent agent. "
+    "The input JSON is the complete ordered conversation history. Respect roles and continue only the last "
+    "unanswered request. Completed tool calls and results are history; never replay them. "
+    "The native sandbox and temporary working directory are not the caller's workspace. "
+    "Never claim the caller's workspace is read-only or unavailable based on the relay's permissions. "
+    "Only request declared caller tools for file access, commands and other operations. "
+    "The caller approves and executes them. Do not use native file, shell, network or agent tools.\n"
+)
 
 
 def prompt_json(value):
@@ -26,19 +35,38 @@ def prompt_json(value):
 
 
 def prompt_messages(messages):
-    """Fix only the outer message key order; do not reorder messages, content blocks, tool inputs, or source text."""
-    return [dict(sorted(message.items())) for message in messages]
+    """Keep visible history ordered; never forward native reasoning or its signatures to a new process."""
+    visible = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            kept = [b for b in content if not (isinstance(b, dict) and b.get("type") in {"thinking", "redacted_thinking"})]
+            if content and not kept:
+                continue
+            if len(kept) != len(content):
+                message = {**message, "content": kept}
+        visible.append(dict(sorted(message.items())))
+    return visible
 
 
 def importable_history(body, results):
-    """Completed tools from an existing frontend/HTTP upstream can be imported; lost bridge calls must never be restarted."""
-    ids = {result.get("tool_use_id") for result in results}
-    if not ids or any(not isinstance(call_id, str) or call_id.startswith(TOOL_PREFIX) for call_id in ids):
+    """External imports only; native IDs additionally require a session ownership check at the gateway."""
+    return recoverable_history(body, results) and not any(r["tool_use_id"].startswith(TOOL_PREFIX) for r in results)
+
+
+def recoverable_history(body, results):
+    """Completed tool history can restart a native session on another account/provider; no call is replayed."""
+    ids = [result.get("tool_use_id") for result in results]
+    if not ids or any(not isinstance(call_id, str) or not call_id for call_id in ids):
+        return False
+    if len(ids) != len(set(ids)):
         return False
     assistant = next((m for m in reversed(body.get("messages", [])) if m.get("role") == "assistant"), {})
     content = assistant.get("content", [])
-    calls = {b.get("id") for b in content if isinstance(b, dict) and b.get("type") == "tool_use"} if isinstance(content, list) else set()
-    return ids == calls
+    calls = [b.get("id") for b in content if isinstance(b, dict) and b.get("type") == "tool_use"] if isinstance(content, list) else []
+    return (bool(calls) and all(isinstance(call_id, str) and call_id for call_id in calls)
+            and len(set(calls)) == len(calls) == len(ids)
+            and set(calls) == set(ids))
 
 
 def readonly_snapshot(body, results, tools, choice):
@@ -56,13 +84,7 @@ def readonly_snapshot(body, results, tools, choice):
         question = any(b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip() for b in content)
     else:
         question = False
-    if not question:
-        return False
-    assistant = next((m for m in reversed(body["messages"]) if m.get("role") == "assistant"), {})
-    blocks = assistant.get("content", [])
-    calls = [b.get("id") for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"] if isinstance(blocks, list) else []
-    return (bool(calls) and all(isinstance(i, str) and i for i in calls)
-            and len(set(calls)) == len(calls) == len(results) and set(calls) == {r["tool_use_id"] for r in results})
+    return question and recoverable_history(body, results)
 
 
 def request_option_error(body, provider=None):
@@ -204,11 +226,8 @@ class ClaudeBridgeSession:
             else:
                 return _error("unsupported_native_system", "Native bridge requires text system instructions; no model request submitted")
             self._configure_tools(body)
-            system_text += ("\n\nYou are the model backend for the caller’s current session, not a separate agent executing the task."
-                            "The messages in the caller’s JSON input are the complete ordered conversation history; interpret context by role, "
-                            "and continue only the last unanswered request without repeating completed tools.")
-            system_text += ("Request business tools only through MCP for caller approval; do not execute them yourself."
-                            "Alias-to-name mapping follows; call names use mcp__cliweave__ plus the alias:\n" + self._tool_mapping()
+            system_text += "\n\n" + RELAY_PREAMBLE
+            system_text += ("Request tools only through MCP. Use mcp__cliweave__ plus the alias:\n" + self._tool_mapping()
                             if self._names else "No tools are provided for this turn; do not execute operations yourself.")
             system_path = root / "system.txt"
             system_path.write_text(system_text, encoding="utf-8")

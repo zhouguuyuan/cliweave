@@ -22,7 +22,6 @@ def test_catalog_identity_controls_continuation_not_list_order(monkeypatch, stre
             first = await c.post("/v1/messages", json=request)
             assert first.status_code == 200
             session = FakeSession.instances[0]
-            pending = set(session.pending)
             follow = deepcopy(continued(request, first.json()))
             follow["stream"] = stream
             follow["tools"].reverse()
@@ -41,7 +40,12 @@ def test_catalog_identity_controls_continuation_not_list_order(monkeypatch, stre
                 else:
                     assert last.json()["stop_reason"] == "end_turn"
             else:
-                assert last.status_code == 400 and last.json()["error"]["type"] == "tool_catalog_changed"
-                assert session.pending == pending and not session.sent and not session.closed
-                assert len(FakeSession.instances) == 1
+                assert last.status_code == 200, last.text
+                assert not session.sent and session.closed
+                assert len(FakeSession.instances) == 2
+                new = FakeSession.instances[1]
+                assert new.started["tools"] == follow["tools"]
+                assert new.started["messages"] == follow["messages"]
+                assert new.choice == follow.get("tool_choice", {"type": "auto"})
+                assert app.state.sessions and next(iter(app.state.sessions.values()))[0] is new
     asyncio.run(run())

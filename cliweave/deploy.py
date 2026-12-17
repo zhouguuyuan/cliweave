@@ -13,7 +13,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import __version__
+from . import DEFAULT_MAX_SESSIONS, SESSION_LIMIT, __version__
 from .accounts import identifier, state_home
 
 # Tests may substitute fake systemd tools; production uses system commands from PATH.
@@ -213,8 +213,10 @@ def _systemctl(*args):
     return out
 
 
-def install(instance="default", port=None, home=None, *, model="claude-opus-5-5", timeout=600, max_sessions=4,
+def install(instance="default", port=None, home=None, *, model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SESSIONS,
             pass_env=(), pass_proxy=False, adopt=False, start=True, enable_linger=False, out=print):
+    if type(max_sessions) is not int or not 1 <= max_sessions <= SESSION_LIMIT:
+        raise ValueError(f"Session limit must be 1–{SESSION_LIMIT}")
     path = unit_dir() / unit_name(instance)
     current = read_unit(path)
     if path.exists() and current is None and not adopt:
@@ -401,7 +403,7 @@ def add_commands(commands):
     target(install_parser)
     install_parser.add_argument("--model", default="claude-opus-5-5")
     install_parser.add_argument("--timeout", type=float, default=600)
-    install_parser.add_argument("--max-sessions", type=int, default=4)
+    install_parser.add_argument("--max-sessions", type=int, default=DEFAULT_MAX_SESSIONS)
     install_parser.add_argument("--pass-env", action="append", default=[], metavar="NAME", help="Pass an environment variable to the unit; repeatable")
     install_parser.add_argument("--pass-proxy", action="store_true", help="Pass currently set HTTP(S)/ALL/NO_PROXY")
     install_parser.add_argument("--adopt", action="store_true", help="Back up and adopt a same-name unowned unit")

@@ -6,7 +6,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import __version__
+from . import DEFAULT_MAX_SESSIONS, SESSION_LIMIT, __version__
 from .native import CHANNELS, prepare_session, replace_with_native, session_status
 
 
@@ -56,7 +56,7 @@ def main(argv=None):
     serve.add_argument("--port", type=int, default=47321)
     serve.add_argument("--model", default="claude-opus-5-5")
     serve.add_argument("--timeout", type=float, default=600)
-    serve.add_argument("--max-sessions", type=int, default=4)
+    serve.add_argument("--max-sessions", type=int, default=DEFAULT_MAX_SESSIONS)
     serve.add_argument("--home", help="Directory for account registrations, routes, and private gateway keys")
     from .account_cli import add_commands
     add_commands(commands)
@@ -75,8 +75,8 @@ def main(argv=None):
         if args.command in {"service", "doctor", "health", "tunnel", "open"}:
             return deploy.run(args)
         if args.command == "serve":
-            if not 1 <= args.port <= 65535 or not 1 <= args.timeout <= 3600 or not 1 <= args.max_sessions <= 64:
-                parser.error("Port must be 1–65535, timeout 1–3600 seconds, and session limit 1–64")
+            if not 1 <= args.port <= 65535 or not 1 <= args.timeout <= 3600 or not 1 <= args.max_sessions <= SESSION_LIMIT:
+                parser.error(f"Port must be 1–65535, timeout 1–3600 seconds, and session limit 1–{SESSION_LIMIT}")
             # A missing client must not prevent other configured backends from starting.
             from .accounts import Store
             store = Store(args.home)

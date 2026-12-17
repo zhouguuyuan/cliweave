@@ -21,6 +21,32 @@ def test_compact_history_preserves_tool_order_and_text():
     assert len(prompt.encode()) < len(json.dumps(expected, ensure_ascii=False).encode())
 
 
+def test_history_prompt_ignores_foreign_thinking_blocks():
+    from cliweave.rpc_bridge import history_prompt
+
+    messages = [
+        {"role": "user", "content": "start"},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "private", "signature": "signed"},
+            {"type": "redacted_thinking", "data": "cipher"},
+            {"type": "text", "text": "working"},
+            {"type": "tool_use", "id": "call", "name": "probe", "input": {"q": 1}},
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call", "content": "done"}]},
+    ]
+    prompt = json.loads(history_prompt({"messages": messages}))
+    assert [b["type"] for b in prompt["messages"][1]["content"]] == ["text", "tool_use"]
+    assert prompt["messages"][0] == messages[0] and prompt["messages"][2]["content"] == messages[2]["content"]
+    assert "private" not in json.dumps(prompt) and "cipher" not in json.dumps(prompt)
+
+
+def test_history_prompt_still_rejects_unsupported_blocks():
+    from cliweave.rpc_bridge import history_prompt
+
+    with pytest.raises(ValueError, match="text, thinking, and client tool history"):
+        history_prompt({"messages": [{"role": "user", "content": [{"type": "image", "source": {}}]}]})
+
+
 @pytest.mark.parametrize('kind,keys', [('none', []), ('tool', ['t47']), ('auto', [f't{i}' for i in range(48)])])
 def test_model_mapping_filters_tools_before_adapting_without_renumbering(kind, keys):
     adapted = []
@@ -41,7 +67,7 @@ def test_native_start_exposes_only_effective_mapping(kind, tmp_path):
 from pathlib import Path
 args=sys.argv[1:]
 raw=sys.stdin.read()
-Path('capture.json').write_text(json.dumps([args,Path(args[args.index('--system-prompt-file')+1]).read_text()]))
+Path('capture.json').write_text(json.dumps([args,Path(args[args.index('--system-prompt-file')+1]).read_text(),json.loads(raw)]))
 print(json.dumps({'type':'result','subtype':'success','is_error':False}))'''
         native = SimpleNamespace(cwd=tmp_path, environment={}, command=lambda *args: [sys.executable, '-c', source, *args])
         host = SimpleNamespace(prepare_session=lambda *args: native, session_status=lambda session: ({}, 0))
@@ -49,8 +75,14 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False}))'''
         tools = [{'name': name, 'input_schema': {}} for name in ['Unused', 'Selected']]
         choice = {'type': 'none'} if kind == 'none' else {'type': 'tool', 'name': 'Selected'}
         try:
-            await session.start({'messages': [{'role': 'user', 'content': '测试'}], 'tools': tools, 'tool_choice': choice})
-            args, system = json.loads((tmp_path / 'capture.json').read_text())
+            messages = [{'role': 'user', 'content': '测试'}, {'role': 'assistant', 'content': [
+                {'type': 'thinking', 'signature': 'secret'}, {'type': 'redacted_thinking', 'data': 'hidden'},
+                {'type': 'text', 'text': 'visible'}]}]
+            await session.start({'messages': messages, 'tools': tools, 'tool_choice': choice})
+            args, system, prompt = json.loads((tmp_path / 'capture.json').read_text())
+            assert 'never replay' in system and 'Never claim' in system
+            assert prompt['messages'][1]['content'] == [{'type': 'text', 'text': 'visible'}]
+            assert len(messages[1]['content']) == 3
             assert '--strict-mcp-config' in args and args[args.index('--tools')+1] == ''
             servers = json.loads(args[args.index('--mcp-config')+1])['mcpServers']
             assert 'Unused' not in system

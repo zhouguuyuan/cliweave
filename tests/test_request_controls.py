@@ -131,7 +131,7 @@ def test_running_tool_result_does_not_complete_or_consume_pending(monkeypatch, h
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("control,value", [("max_tokens", 123), ("output_config", {"effort": "high"}), ("system", "changed policy"), ("inline_system", "changed inline policy")])
+@pytest.mark.parametrize("control,value", [("max_tokens", 123), ("output_config", {"effort": "high"}), ("system", "changed policy")])
 def test_changed_process_controls_cannot_silently_consume_tool_result(monkeypatch, control, value):
     FakeSession.instances, FakeSession.mode = [], "tool"
     monkeypatch.setattr(server, "ClaudeBridgeSession", FakeSession)
@@ -145,14 +145,41 @@ def test_changed_process_controls_cannot_silently_consume_tool_result(monkeypatc
             pending = set(session.pending)
             follow = {**body, "messages": body["messages"] + [{"role": "assistant", "content": first.json()["content"]},
                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": next(iter(pending)), "content": "result"}]}]}
-            changed = ({**follow, "messages": [{"role": "system", "content": value}, *follow["messages"][1:]]}
-                       if control == "inline_system" else {**follow, control: value})
+            changed = {**follow, control: value}
             response = await c.post("/v1/messages", json=changed)
             assert response.status_code == 400 and response.json()["error"]["type"] == "continuation_control_changed", response.text
             assert session.pending == pending and not session.sent and not session.closed
             correct = {**follow, "system": [{"type": "text", "text": "original policy", "cache_control": {"type": "ephemeral"}}]}
             final = await c.post("/v1/messages", json=correct)
             assert final.status_code == 200 and len(session.sent) == 1 and len(FakeSession.instances) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("position", ["historical", "trailing"])
+def test_changed_inline_system_context_is_forwarded_to_the_native_process(monkeypatch, position):
+    FakeSession.instances, FakeSession.mode = [], "tool"
+    monkeypatch.setattr(server, "ClaudeBridgeSession", FakeSession)
+    async def run():
+        app = server.create_app()
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as c:
+            body = {**request_body("messages", "alias", tools=True), "system": "original policy"}
+            body["messages"].insert(0, {"role": "system", "content": "initial inline policy"})
+            first = await c.post("/v1/messages", json=body)
+            assert first.status_code == 200
+            session = FakeSession.instances[0]
+            pending = set(session.pending)
+            follow = {**body, "messages": body["messages"] + [{"role": "assistant", "content": first.json()["content"]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": next(iter(pending)), "content": "result"}]}]}
+            if position == "historical":
+                follow["messages"][0] = {"role": "system", "content": "changed inline policy"}
+                expected = "changed inline policy"
+            else:
+                follow["messages"].append({"role": "system", "content": "trailing inline policy"})
+                expected = "trailing inline policy"
+            response = await c.post("/v1/messages", json=follow)
+            assert response.status_code == 200, response.text
+            assert len(session.sent) == 1
+            assert expected in str(session.continued["messages"][-1])
     asyncio.run(run())
 
 

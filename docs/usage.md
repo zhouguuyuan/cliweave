@@ -7,7 +7,7 @@ This reference covers operations, compatibility, and verification. For a first r
 ## Standalone deployment
 
 ```bash
-cliweave serve --host 127.0.0.1 --port 47321 --model claude-opus-5-5 --max-sessions 4
+cliweave serve --host 127.0.0.1 --port 47321 --model claude-opus-5-5 --max-sessions 64
 # In another terminal: startup registers installed clients' default native directories without reading credentials.
 cliweave account list
 cliweave account models local-codex --register
@@ -52,6 +52,19 @@ cliweave account reset-state work-codex # Local errors, cooldowns, and routing c
 cliweave account reset-usage work-codex # Selected account's local usage aggregates only.
 cliweave account remove work-codex
 ```
+
+An alias may contain routes from different native providers. Each model must come from its account's native catalog; credentials are never copied between providers. A new user turn, or a complete tool-result recovery after the original native process disappeared, may select another eligible route under the same alias and start a fresh native process with the caller's full ordered history and current tool catalog. Completed tool results are supplied as history and are never replayed by the gateway. This supports turn-level `claude` / `codex` / `agy` interoperability without migrating hidden native CLI state.
+
+For example, replace each example model below with an ID returned by `cliweave account models ACCOUNT`. The account IDs must already exist. Use `native-pool` as the client's `model`:
+
+```bash
+cliweave route set native-pool --account local-claude --model claude-opus-5-5
+cliweave route set native-pool --account local-codex --model gpt-6.1-sol
+cliweave route set native-pool --account local-agy --model gemini-4-hydrogen
+cliweave route list
+```
+
+To remove a newly added binding, run `cliweave route remove native-pool --account ACCOUNT`. If you replaced an existing binding, restore its previous model with `route set`. To test recovery with local protocol fixtures and no model calls, run `python -m pytest tests/test_server.py tests/test_rpc_backends.py tests/test_catalog_continuation.py`.
 
 Supported providers are `claude`, `codex`, and `agy`. A provider's default directory can be registered only once; duplicate references are not separate accounts. Claude uses `CLAUDE_CONFIG_DIR`, Codex uses `CODEX_HOME`, and agy uses native `--app-data-dir`; the host HOME is unchanged. Removing a registration removes associated routes but preserves native directories and sign-in. Enabling or disabling an account does not affect tool sessions already in progress. `check` does not verify inference or quota. If agy has no read-only sign-in status command, it explicitly returns unknown rather than triggering interactive sign-in.
 
@@ -108,8 +121,9 @@ Publish through the instance's established `orchestra publish` process, not by o
 ## Session boundaries and recovery
 
 - CLI processes persist across consecutive tool turns in a conversation. Stream disconnection, errors, final exit, or tool-wait timeout cleans up owned process groups and temporary sockets.
-- `toolu_cw_` IDs must match a live session. After process restart, unfinished tool results are rejected rather than restarting tasks to simulate seamless recovery.
-- Completed external tool history can be imported as ordered text/JSON. This does not migrate hidden reasoning, raw Messages bytes, or cache state.
+- For a live tool turn, keep the same alias and session identity. Changing the tool set, schema or `tool_choice` starts a new process on the same eligible route with the updated tools. A reordered catalog or a change to `cache_control` or `defer_loading` alone does not restart it.
+- After process loss, submit the full visible history including the latest assistant calls and exactly one completed result per ID. Unclaimed `toolu_cw_` IDs can then recover on an eligible route under the alias. A bare result without matching history cannot start a process. `previous_response_id` still requires the original in-memory record and route. No hidden reasoning, signatures or native cache state are transferred.
+- The default limit is 64 native sessions (`--max-sessions` accepts 1–256). On `409 native_session_busy`, wait for the outstanding request. On `503 session_capacity`, let another session finish. Neither is a reason to fail over accounts.
 - A read-only side question copied from the main history must contain complete paired tool history and a new independent user message, with tools cleared or `tool_choice: none`. It uses a separate native process without waking, consuming, or cancelling the main tool session. Tool results alone, without a new question, cannot replay lost calls.
 - Protocol conversion preserves ordered developer/system messages, tool error markers, namespace tool selection, and reported cache/reasoning tokens. Chat `stream_options.include_usage` supports a final usage block. Truncated UTF-8/SSE or missing native success states fail explicitly; no success is synthesized.
 - Direct image, document, audio, and video history is unsupported. Textual base64 does not establish visual input support. The standalone service does not implement provider server tools; hosts may inject explicit adapters.

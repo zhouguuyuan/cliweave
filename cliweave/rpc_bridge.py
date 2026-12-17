@@ -13,11 +13,13 @@ from .bridge import LIMIT, ClaudeBridgeSession, _error, prompt_json, prompt_mess
 
 
 def history_prompt(body):
-    for message in body.get("messages", []):
+    messages = prompt_messages(body.get("messages", []))
+    for message in messages:
         content = message.get("content", [])
-        if isinstance(content, list) and any(b.get("type") not in {"text", "tool_use", "tool_result"} for b in content):
-            raise ValueError("This native bridge accepts only text and client tool history")
-    return prompt_json({"system": body.get("system", []), "messages": prompt_messages(body.get("messages", [])),
+        if isinstance(content, list) and any(not isinstance(b, dict) or b.get("type") not in {
+                "text", "tool_use", "tool_result"} for b in content):
+            raise ValueError("This native bridge accepts only text, thinking, and client tool history")
+    return prompt_json({"system": body.get("system", []), "messages": messages,
                         "tool_choice": body.get("tool_choice", {"type": "auto"}),
                         "max_output_tokens_hint": body.get("max_tokens")})
 

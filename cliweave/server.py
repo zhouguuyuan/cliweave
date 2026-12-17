@@ -4,10 +4,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import secrets
 import time
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -15,11 +16,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
+from . import DEFAULT_MAX_SESSIONS, SESSION_LIMIT
 from .accounts import PluginDenied
 from .bridge import (
     LIMIT,
     ClaudeBridgeSession,
-    importable_history,
+    recoverable_history,
     readonly_snapshot,
     request_option_error,
 )
@@ -41,7 +43,8 @@ def _error(event):
 
 
 def _catalog(tools):
-    return sorted(({k: v for k, v in tool.items() if k != "cache_control"} for tool in tools), key=lambda tool: tool["name"])
+    return sorted(({k: v for k, v in tool.items() if k not in {"cache_control", "defer_loading"}} for tool in tools),
+                  key=lambda tool: tool["name"])
 
 
 def _process_controls(body):
@@ -50,6 +53,48 @@ def _process_controls(body):
     inline = [(i, message.get("cliweave_original_role", "system"), message["content"])
               for i, message in enumerate(body["messages"]) if message["role"] == "system"]
     return text, inline, body["max_tokens"], body.get("output_config", {}).get("effort")
+
+
+def _control_fingerprint(control):
+    system, inline, max_tokens, effort = control
+    def digest(value):
+        return hashlib.blake2b(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode(), digest_size=6).hexdigest()
+    return {"system": [len(system), digest(system)], "inline_count": len(inline), "inline": digest(inline),
+            "max_tokens": max_tokens, "effort": effort}
+
+
+def _log_control_change(previous, current):
+    before, after = _control_fingerprint(previous), _control_fingerprint(current)
+    fields = [key for key in before if before[key] != after[key]]
+    logging.getLogger(__name__).warning("continuation_control_changed fields=%s before=%s after=%s", fields, before, after)
+
+
+def _system_context_updates(previous, current, messages):
+    """Forward mutable historical system/developer context that changed before the last assistant turn."""
+    def key(role, content):
+        return json.dumps([role, content], ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+    remaining = Counter(key(role, content) for _, role, content in previous[1])
+    last = max((i for i, message in enumerate(messages) if message.get("role") == "assistant"), default=-1)
+    updates = []
+    for index, role, content in current[1]:
+        value = key(role, content)
+        if remaining[value]:
+            remaining[value] -= 1
+            continue
+        if index <= last:
+            updates.append({"role": "system", "content": [{
+                "type": "text",
+                "text": "Updated caller context:\n" + json.dumps(
+                    {"role": role, "content": content}, ensure_ascii=False, separators=(",", ":")),
+            }]})
+    return updates
+
+
+def _continuation_body(body, updates):
+    if not updates:
+        return body
+    return {**body, "messages": [*body["messages"], *updates]}
 
 
 def _check_schema(schema, validated):
@@ -144,9 +189,9 @@ def _usage(value):
     return result
 
 
-def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=None, api_key=None, management_key=None):
-    if not 1 <= timeout <= 3600 or type(max_sessions) is not int or not 1 <= max_sessions <= 64:
-        raise ValueError("Timeout must be 1–3600 seconds and session limit 1–64")
+def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SESSIONS, *, store=None, api_key=None, management_key=None):
+    if not 1 <= timeout <= 3600 or type(max_sessions) is not int or not 1 <= max_sessions <= SESSION_LIMIT:
+        raise ValueError(f"Timeout must be 1–3600 seconds and session limit 1–{SESSION_LIMIT}")
     if store is not None and (not api_key or not management_key or api_key == management_key):
         raise ValueError("Multi-account service requires distinct inference and management keys")
     sessions = {}
@@ -156,6 +201,12 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
         if sessions.get(key, (None,))[0] is session:
             sessions.pop(key)
         await session.close()
+
+    def expire(key, session):
+        # Detach synchronously: a continuation must not acquire a session already scheduled for shutdown.
+        if sessions.get(key, (None,))[0] is session:
+            sessions.pop(key)
+            asyncio.create_task(session.close())
 
     @asynccontextmanager
     async def lifespan(app):
@@ -221,25 +272,40 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
             raise RequestError(400, "invalid_request_error", "Invalid request format; check messages, tools, system, and token limits") from exc
         scope = (body["model"], request.headers.get("x-session-id") or body.get("metadata", {}).get("user_id"))
         snapshot = readonly_snapshot(body, results, tools, choice)
-        ids = {b["tool_use_id"] for b in results}
-        matches = [(k, s) for k, (s, owner) in sessions.items() if results and not snapshot and owner == scope and s.pending == ids]
-        if results and not snapshot and len(matches) != 1 and not (
-                not matches and importable_history(body, results) and not any(owner == scope for _, owner in sessions.values())):
-            raise RequestError(409, "invalid_tool_result", "No unique matching active session; tools will not be restarted or replayed")
-        if matches:
-            key, session = matches[0]
-            if required is not None and session.target != required:
+        ids = set() if snapshot else {b["tool_use_id"] for b in results}
+        controls = _process_controls(body)
+        previous = None
+        if ids:
+            for key, (candidate, owner) in sessions.items():
+                if ids.isdisjoint(candidate.pending):
+                    continue
+                if previous is not None or owner != scope or candidate.pending != ids:
+                    raise RequestError(409, "invalid_tool_result", "Tool IDs conflict with another pending request; no results sent")
+                previous_key, previous = key, candidate
+        continuing = False
+        if previous is not None:
+            if required is not None and previous.target != required:
                 raise RequestError(409, "history_target_unavailable", "History target does not match the active native session; no tool results sent")
-            if session.lock.locked():
+            if previous.lock.locked():
                 raise RequestError(409, "native_session_busy", "This session already has a request in flight")
-            if _catalog(tools) != _catalog(session.tools) or choice != session.choice:
-                raise RequestError(400, "tool_catalog_changed", "Active session tools or selection policy changed; no results sent")
-            if _process_controls(body) != session.http_controls:
-                raise RequestError(400, "continuation_control_changed", "The active native process cannot update system, max_tokens, or effort; no tool results sent")
+            if previous.exit_code() is None:
+                before = previous.http_controls
+                if (controls[0], *controls[2:]) != (before[0], *before[2:]):
+                    _log_control_change(before, controls)
+                    raise RequestError(400, "continuation_control_changed", "The active native process cannot update system, max_tokens, or effort; no tool results sent")
+                continuing = _catalog(tools) == _catalog(previous.tools) and choice == previous.choice
+                if not continuing and store is not None:
+                    # Changing the catalog is not permission to switch providers. Recheck the route and plugin rules.
+                    required = previous.target
+        if continuing:
+            key, session = previous_key, previous
+            updates = _system_context_updates(before, controls, body["messages"]) if controls != before else []
         else:
-            if len(sessions) >= max_sessions:
+            if ids and not recoverable_history(body, results):
+                raise RequestError(409, "invalid_tool_result", "Starting a new process requires exactly paired latest tool calls and results")
+            if previous is None and len(sessions) >= max_sessions:
                 raise RequestError(503, "session_capacity", "Active session limit reached; model not started")
-            key = uuid.uuid4().hex
+            key = previous_key if previous is not None else uuid.uuid4().hex
             target = SimpleNamespace(model=model)
             factory = ClaudeBridgeSession
             if store is not None:
@@ -261,26 +327,29 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                     from .agy_bridge import AgyBridgeSession
                     factory = AgyBridgeSession
             session = factory(target, timeout=timeout)
-            session.http_controls = _process_controls(body)
-            sessions[key] = (session, scope)  # Reserve before the first await so capacity checks cannot overbook through a race.
+            # Reserve both the slot and IDs before awaiting shutdown, startup or model output.
+            session.pending.update(ids)
+            sessions[key] = (session, scope)
+        session.http_controls = controls
+        if previous is not None and previous.timer:
+            previous.timer.cancel()
+            previous.timer = None
         await session.lock.acquire()
-        if session.timer:
-            session.timer.cancel()
-            session.timer = None
         try:
             async with asyncio.timeout(timeout):
-                if matches:
+                if continuing:
                     session.tool_seen = False
-                    session.continuation(body)
+                    session.continuation(_continuation_body(body, updates))
                     for result in results:
                         content = result.get("content", "")
                         if isinstance(content, str):
                             content = [{"type": "text", "text": content}]
                         await session.send({"id": result["tool_use_id"], "content": content,
                                             "is_error": result.get("is_error", False)})
-                    session.pending.clear()
                     first = await session.prefetch()
                 else:
+                    if previous is not None:
+                        await previous.close()
                     first = await session.start(body)
                 if first.get("type") != "ready":
                     if store is not None:
@@ -328,15 +397,14 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                                     choice["type"] == "tool" and choice["name"] != event.get("name")):
                                 raise ValueError("Undeclared or forbidden tool")
                             session.tool_seen = True
-                            session.pending.add(event["id"])
                             yield {"type": "content_block_start", "index": index, "content_block": {
                                 "type": "tool_use", "id": event["id"], "name": event["name"], "input": {}}}
                             yield {"type": "content_block_delta", "index": index, "delta": {
                                 "type": "input_json_delta", "partial_json": json.dumps(event["input"], ensure_ascii=False)}}
                             yield {"type": "content_block_stop", "index": index}
+                            session.pending = {event["id"]}
                             session.lock.release()
-                            session.timer = asyncio.get_running_loop().call_later(timeout,
-                                lambda: asyncio.create_task(remove(key, session)))
+                            session.timer = asyncio.get_running_loop().call_later(timeout, expire, key, session)
                             parked = True
                             stop = "tool_use"
                         else:
