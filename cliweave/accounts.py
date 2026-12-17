@@ -270,7 +270,8 @@ class Store:
         with self.db() as db:
             db.execute("DELETE FROM routes WHERE alias=? AND account_id=?", (alias, account_id))
 
-    def select(self, alias, *, session_id=None, required: Target | None = None, request_meta=None, provider_error=None):
+    def select(self, alias, *, session_id=None, required: Target | None = None, request_meta=None, provider_error=None,
+               live_load=None):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             if request_meta is not None:
@@ -282,15 +283,18 @@ class Store:
             now = time.time()
             if sid:
                 db.execute("DELETE FROM route_bindings WHERE expires<=?", (now,))
+            # Active processes are owned by the serving app, not the persistent affinity table.
+            db.create_function("live_sessions", 1, (live_load or {}).get, deterministic=True)
             candidates = db.execute("""SELECT r.*,a.provider,a.directory,a.created,t.quota,t.cooldown_until,n.config,
                 CASE WHEN :sid IS NOT NULL THEN (SELECT count(*) FROM route_bindings b
-                    WHERE b.alias=r.alias AND b.account_id=a.id AND b.model=r.model) END AS active_count
+                    WHERE b.alias=r.alias AND b.account_id=a.id AND b.model=r.model) END AS binding_count
                 FROM routes r LEFT JOIN route_bindings pinned ON pinned.alias=r.alias
                     AND pinned.session_hash=:sid AND pinned.account_id=r.account_id AND pinned.model=r.model
                 JOIN accounts a ON a.id=r.account_id LEFT JOIN account_settings s ON s.account_id=a.id
                 LEFT JOIN account_nodes b ON b.account_id=a.id LEFT JOIN nodes n ON n.id=b.node_id
                 LEFT JOIN account_state t ON t.account_id=a.id WHERE r.alias=:alias AND r.enabled=1 AND a.enabled=1
-                ORDER BY pinned.session_hash IS NOT NULL DESC,COALESCE(s.priority,0) DESC,active_count,
+                ORDER BY pinned.session_hash IS NOT NULL DESC,COALESCE(s.priority,0) DESC,
+                    COALESCE(live_sessions(a.id),0),binding_count,
                     CAST(r.uses AS REAL)/COALESCE(s.weight,1),a.id""", {"alias": alias, "sid": sid})
             incompatible = {}
             for row in candidates:

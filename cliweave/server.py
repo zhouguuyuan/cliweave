@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import secrets
 import tempfile
 import time
@@ -72,12 +73,21 @@ def _catalog(tools):
                    if k not in {"cache_control", "defer_loading"}}} for tool in tools), key=lambda tool: tool["name"])
 
 
+# Only compare away volatile Claude Code fingerprints in a complete leading metadata line.
+# Never rewrite the system text sent to the native process.
+_CLIENT_HEADER = re.compile(
+    r"\A(x-anthropic-billing-header: cc_version=[0-9]+\.[0-9]+\.[0-9]+\.)[0-9a-f]{3}"
+    r"(; cc_entrypoint=cli;)(?: cch=[0-9a-f]{5};)?(?=\n|\Z)"
+)
+
+
 def _process_controls(body):
     system = body.get("system", "")
     text = system if isinstance(system, str) else "\n\n".join(block["text"] for block in system)
     inline = [(i, message.get("cliweave_original_role", "system"), prompt_content(message["content"]))
               for i, message in enumerate(body["messages"]) if message["role"] == "system"]
-    return text, inline, body["max_tokens"], body.get("output_config", {}).get("effort")
+    comparable = _CLIENT_HEADER.sub(r"\g<1>000\2", text)
+    return comparable, inline, body["max_tokens"], body.get("output_config", {}).get("effort")
 
 
 def _control_fingerprint(control):
@@ -339,7 +349,10 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                 before = previous.http_controls
                 if (controls[0], *controls[2:]) != (before[0], *before[2:]):
                     _log_control_change(before, controls)
-                    raise RequestError(400, "continuation_control_changed", "The active native process cannot update system, max_tokens, or effort; no tool results sent")
+                    changed = [name for i, name in ((0, "system"), (2, "max_tokens"), (3, "effort"))
+                               if controls[i] != before[i]]
+                    raise RequestError(400, "continuation_control_changed",
+                                       f"The active native process cannot update {', '.join(changed)}; no tool results sent")
                 continuing = _catalog(tools) == _catalog(previous.tools) and choice == previous.choice
                 if not continuing and store is not None:
                     # Changing the catalog is not permission to switch providers. Recheck the route and plugin rules.
@@ -372,7 +385,9 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             factory = ClaudeBridgeSession
             if store is not None:
                 try:
-                    target = store.select(body["model"], required=required, request_meta={
+                    # No await between this snapshot, selection and sessions[key] reservation.
+                    live_load = Counter(s.target.account.id for s, _ in sessions.values())
+                    target = store.select(body["model"], required=required, live_load=live_load, request_meta={
                         "max_tokens": body["max_tokens"], "message_count": len(body["messages"]),
                         "tool_count": len(tools), "stream": body.get("stream", False),
                     }, session_id=routing_session,
