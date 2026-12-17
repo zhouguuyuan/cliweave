@@ -23,6 +23,7 @@ from .accounts import PluginDenied, UnsupportedRouteOption
 from .bridge import (
     LIMIT,
     ClaudeBridgeSession,
+    prompt_content,
     recoverable_history,
     readonly_snapshot,
     request_option_error,
@@ -44,22 +45,22 @@ def _error(event):
                         error.get("message", "Native model did not complete; no replay"))
 
 
-def _routing_session(headers, body):
+def _routing_session(headers, body, cache_key=None):
     # 仅用于账号亲和性，不改变工具结果和存储历史的所有权判定。
-    session = headers.get("x-session-id") or headers.get("x-claude-code-session-id")
+    session = headers.get("x-session-id") or headers.get("x-claude-code-session-id") or headers.get("session_id")
     if session:
         return session
     user = body.get("metadata", {}).get("user_id")
-    if not user or not user.lstrip().startswith("{"):
-        return None
-    try:
-        metadata = json.loads(user)
-        session = metadata.get("session_id")
-        if isinstance(session, str) and session.strip():
-            session.encode("utf-8")
-            return session
-    except (ValueError, RecursionError):
-        pass
+    if user and user.lstrip().startswith("{"):
+        try:
+            session = json.loads(user).get("session_id")
+            if isinstance(session, str) and session.strip():
+                session.encode("utf-8")
+                return session
+        except (ValueError, RecursionError):
+            pass
+    if cache_key:
+        return "cache:" + hashlib.sha256(cache_key.encode()).hexdigest()
     return None
 
 
@@ -72,7 +73,7 @@ def _catalog(tools):
 def _process_controls(body):
     system = body.get("system", "")
     text = system if isinstance(system, str) else "\n\n".join(block["text"] for block in system)
-    inline = [(i, message.get("cliweave_original_role", "system"), message["content"])
+    inline = [(i, message.get("cliweave_original_role", "system"), prompt_content(message["content"]))
               for i, message in enumerate(body["messages"]) if message["role"] == "system"]
     return text, inline, body["max_tokens"], body.get("output_config", {}).get("effort")
 
@@ -94,9 +95,6 @@ def _log_control_change(previous, current):
 def _system_context_updates(previous, current, messages):
     """Forward mutable historical system/developer context that changed before the last assistant turn."""
     def key(role, content):
-        # Cache breakpoints move between turns without changing the caller's instructions.
-        if isinstance(content, list):
-            content = [{k: v for k, v in block.items() if k != "cache_control"} for block in content]
         return json.dumps([role, content], ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
     remaining = Counter(key(role, content) for _, role, content in previous[1])
@@ -127,7 +125,7 @@ def _check_schema(schema, validated):
         Draft202012Validator.check_schema(schema)
         return
     # Cache only this app’s schema-validation digest, never caller definitions or execution authority.
-    key = hashlib.blake2b(json.dumps(schema, separators=(",", ":")).encode(), digest_size=32).digest()
+    key = hashlib.blake2b(json.dumps(schema, sort_keys=True, separators=(",", ":")).encode(), digest_size=32).digest()
     if key in validated:
         validated.move_to_end(key)
         return
@@ -288,7 +286,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         response, _ = await handle_messages(request)
         return response
 
-    async def handle_messages(request, body=None, *, required=None, implicit_limit=False):
+    async def handle_messages(request, body=None, *, required=None, implicit_limit=False, cache_key=None):
         try:
             if body is None:
                 raw = bytearray()
@@ -342,7 +340,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             if previous is None and len(sessions) >= max_sessions:
                 raise RequestError(503, "session_capacity", "Active session limit reached; model not started")
             key = previous_key if previous is not None else uuid.uuid4().hex
-            routing_session = _routing_session(request.headers, body)
+            routing_session = _routing_session(request.headers, body, cache_key)
             target = SimpleNamespace(model=model)
             factory = ClaudeBridgeSession
             if store is not None:
@@ -367,8 +365,11 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                     from .agy_bridge import AgyBridgeSession
                     factory = AgyBridgeSession
             session = factory(target, timeout=timeout)
-            if workspace_root is not None and routing_session:
+            if workspace_root is not None:
+                # Anonymous requests keep weighted routing; reuse only empty path slots on the selected target.
                 identity = [body["model"], routing_session, target.model]
+                if not routing_session:
+                    identity.append(scope[1])
                 if store is not None:
                     identity.extend([target.account.id, target.registered_at])
                 slot = hashlib.blake2b(json.dumps(identity).encode(), key=workspace_key, digest_size=16)

@@ -479,6 +479,11 @@ def install_protocols(app, execute, request_error):
             if protocol == "responses":
                 body, required = history.restore(body, owner)
             normalized, custom = normalize(body, protocol)
+            cache_key = body.get("prompt_cache_key")
+            if cache_key is not None:
+                if not isinstance(cache_key, str) or not cache_key.strip():
+                    raise ProtocolError("prompt_cache_key must be a non-empty string")
+                cache_key.encode("utf-8")
             if len(json.dumps(normalized, ensure_ascii=False).encode()) > LIMIT:
                 raise request_error(413, "request_too_large", "Expanded ordered history exceeds 8 MiB; model not started")
         except HistoryError as exc:
@@ -491,7 +496,8 @@ def install_protocols(app, execute, request_error):
         base["store"] = protocol == "responses" and body.get("store") is True
         # Account binding stays process-local and is never accepted from request bodies or client headers.
         implicit_limit = not any(key in body for key in ("max_output_tokens", "max_completion_tokens", "max_tokens"))
-        response, target = await execute(request, normalized, required=required, implicit_limit=implicit_limit)
+        response, target = await execute(request, normalized, required=required, implicit_limit=implicit_limit,
+                                         cache_key=cache_key)
         def completed(output):
             output["store"] = bool(history.save(body, output, owner, target=target))
             if body.get("store") is True:

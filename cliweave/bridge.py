@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
+from . import SESSION_LIMIT
 from .nodes import node_environment
 
 LIMIT = 8 * 1024 * 1024
@@ -35,6 +36,22 @@ def prompt_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def _plain_text(block):
+    return (isinstance(block, dict) and block.keys() == {"type", "text"}
+            and block["type"] == "text" and isinstance(block["text"], str))
+
+
+def _single_text(blocks):
+    return blocks[0]["text"] if len(blocks) == 1 and _plain_text(blocks[0]) else blocks
+
+
+def prompt_system(content):
+    blocks = prompt_blocks(content)
+    if isinstance(blocks, list) and all(_plain_text(block) for block in blocks):
+        return "\n\n".join(block["text"] for block in blocks)
+    return blocks
+
+
 def prompt_blocks(content):
     # 只规范协议外壳，保留工具参数、文本和块顺序；缓存断点不属于模型可见历史。
     if not isinstance(content, list):
@@ -47,8 +64,13 @@ def prompt_blocks(content):
     blocks = [clean(block) for block in content]
     for block in blocks:
         if isinstance(block, dict) and block.get("type") == "tool_result" and isinstance(block.get("content"), list):
-            block["content"] = [clean(item) for item in block["content"]]
+            block["content"] = _single_text([clean(item) for item in block["content"]])
     return blocks
+
+
+def prompt_content(content):
+    blocks = prompt_blocks(content)
+    return _single_text(blocks) if isinstance(blocks, list) else blocks
 
 
 def prompt_messages(messages):
@@ -60,7 +82,10 @@ def prompt_messages(messages):
             kept = [b for b in content if not (isinstance(b, dict) and b.get("type") in {"thinking", "redacted_thinking"})]
             if content and not kept:
                 continue
-            message = {**message, "content": prompt_blocks(kept)}
+            blocks = prompt_blocks(kept) if message.get("role") == "assistant" else prompt_content(kept)
+            message = {**message, "content": blocks}
+        elif message.get("role") == "assistant" and isinstance(content, str):
+            message = {**message, "content": [{"text": content, "type": "text"}]}
         visible.append(dict(sorted(message.items())))
     return visible
 
@@ -208,6 +233,12 @@ class ClaudeBridgeSession:
         self._names = {f"t{i}": self.tool_adapter(tool) for i, tool in enumerate(catalog)
                        if kind != "none" and (kind != "tool" or tool["name"] == self.choice.get("name"))}
 
+    def _native_tools(self):
+        # Canonicalize only the schema on the wire. Validation and caller arguments keep their original objects.
+        return [{"name": name, "description": f'{tool["name"]}: ' + tool.get("description", ""),
+                 "inputSchema": json.loads(json.dumps(tool["input_schema"], sort_keys=True, ensure_ascii=False))}
+                for name, tool in self._names.items()]
+
     def _tool_mapping(self):
         return prompt_json({key: tool["name"] for key, tool in self._names.items()})
 
@@ -216,13 +247,16 @@ class ClaudeBridgeSession:
         path = self.workspace_path
         if path is None:
             return self._tmp.name
-        try:
-            path.mkdir(mode=0o700)
-        except FileExistsError:
-            # 并行分支或上个进程尚在退出，绝不进入已有目录。
-            return self._tmp.name
-        self._network.callback(shutil.rmtree, path)
-        return str(path)
+        # A parallel turn gets the first free slot, never a directory owned by another process.
+        for index in range(SESSION_LIMIT):
+            slot = path if not index else path.with_name(f"{path.name}-{index}")
+            try:
+                slot.mkdir(mode=0o700)
+            except FileExistsError:
+                continue
+            self._network.callback(shutil.rmtree, slot)
+            return str(slot)
+        return self._tmp.name
 
     async def proxy_environment(self):
         return await self._network.enter_async_context(node_environment(self.execution_account))
@@ -331,8 +365,7 @@ class ClaudeBridgeSession:
             request_id = request["id"]
             method = request.get("method")
             if method == "tools/list":
-                result = {"tools": [{"name": name, "description": f'{tool["name"]}: ' + tool.get("description", ""),
-                          "inputSchema": tool["input_schema"]} for name, tool in self._names.items()]}
+                result = {"tools": self._native_tools()}
             elif method == "tools/call":
                 if self._failed:
                     raise ValueError("Model bridge aborted")
@@ -424,7 +457,7 @@ class ClaudeBridgeSession:
             raise ValueError("Tool result has no matching native call")
         content = _mcp_content(command.get("content", []))
         if self._continuation:
-            content.append({"type": "text", "text": "Ordered caller messages added after the tool results:\n" + prompt_json(self._continuation)})
+            content.append({"type": "text", "text": "Ordered caller messages added after the tool results:\n" + prompt_json(prompt_messages(self._continuation))})
             self._continuation = []
         future.set_result({"content": content, "isError": command.get("is_error", False)})
 

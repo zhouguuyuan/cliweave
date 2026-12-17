@@ -59,8 +59,7 @@ class CodexBridgeSession(RPCBridgeSession):
             config = await self.request("config/read", {"includeLayers": False})
             servers = config.get("config", {}).get("mcp_servers", {})
             overrides = {f"mcp_servers.{name}.enabled": False for name in servers}
-            tools = [{"type": "function", "name": name, "description": f'{tool["name"]}: ' + tool.get("description", ""),
-                      "inputSchema": tool["input_schema"]} for name, tool in self._names.items()]
+            tools = [{"type": "function", **tool} for tool in self._native_tools()]
             instructions = RELAY_PREAMBLE + "Use only the declared dynamic tools. Tool mappings: " + self._tool_mapping()
             # An empty environment list suppresses native environment tools, including model-provided apply_patch.
             thread = await self.request("thread/start", {"model": self.target.model, "cwd": self.cwd, "environments": [],
