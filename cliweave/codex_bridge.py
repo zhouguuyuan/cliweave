@@ -3,16 +3,44 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from dataclasses import replace
 
 from .agent_ir import resolve_tool
-from .bridge import RELAY_PREAMBLE, TOOL_PREFIX, _error, request_option_error
+from .bridge import RELAY_PREAMBLE, TOOL_PREFIX, _error, checked_image, request_option_error
 from .codex_session import prepare_codex_session
 from .rpc_bridge import RPCBridgeSession
 
 
 class CodexBridgeSession(RPCBridgeSession):
+    def _fail_codex_error(self, error):
+        info = error.get("codexErrorInfo") if isinstance(error, dict) else None
+        kind = status = None
+        if isinstance(info, dict) and info:
+            kind = next(iter(info))
+            detail = info.get(kind)
+            if isinstance(detail, dict):
+                status = detail.get("httpStatusCode")
+        elif isinstance(info, str):
+            kind = info
+        message = error.get("message") if isinstance(error, dict) else None
+        logging.getLogger(__name__).warning(
+            "codex_native_error kind=%s http_status=%s message=%s",
+            kind, status, str(message)[:200] if message is not None else "")
+        if kind == "contextWindowExceeded":
+            self.fail("context_length_exceeded", "Codex context window exceeded; compact history and retry")
+        elif kind == "usageLimitExceeded":
+            self.fail("rate_limit", "Codex usage limit reached; retry after quota reset", safe_fallback=True)
+        elif kind == "unauthorized":
+            self.fail("authentication_failed", "Codex authentication failed; inspect native login")
+        elif kind == "badRequest":
+            self.fail("invalid_request", "Codex rejected the request; no replay")
+        elif status == 429:
+            self.fail("rate_limit", "Codex upstream rate limited; retry shortly", safe_fallback=True)
+        else:
+            self.fail("native_failed", "Codex returned a native model error")
+
     def _take_usage(self):
         # Report only the increment since the last response on this thread.
         if hasattr(self, "_current_total"):
@@ -156,11 +184,14 @@ class CodexBridgeSession(RPCBridgeSession):
                 self.fail("native_tool_forbidden", "Codex started an unauthorized native business tool; aborted")
         elif method == "error":
             if params.get("willRetry") is not True:
-                self.fail("native_failed", "Codex returned a native model error")
+                self._fail_codex_error(params.get("error"))
         elif method == "turn/completed":
             turn = params.get("turn", {})
             if turn.get("status") != "completed" or turn.get("error") or self._waiters:
-                self.fail("native_failed", "Codex turn did not satisfy the success contract")
+                if isinstance(turn.get("error"), dict):
+                    self._fail_codex_error(turn["error"])
+                else:
+                    self.fail("native_failed", "Codex turn did not satisfy the success contract")
             elif not self._failed:
                 self._finished_turn = turn.get("id")
                 self._native_done = True
@@ -182,9 +213,13 @@ class CodexBridgeSession(RPCBridgeSession):
             result = await future
             content = []
             for block in result["content"]:
-                if block.get("type") != "text":
-                    raise ValueError("Codex tool results currently support text only")
-                content.append({"type": "inputText", "text": block["text"]})
+                if block.get("type") == "text":
+                    content.append({"type": "inputText", "text": block["text"]})
+                elif block.get("type") == "image":
+                    media_type, data = checked_image(block.get("mimeType"), block.get("data"))
+                    content.append({"type": "inputImage", "imageUrl": f"data:{media_type};base64,{data}"})
+                else:
+                    raise ValueError("Codex dynamic tool results support text and inline images only")
             await self.write_rpc({"id": request_id, "result": {"contentItems": content, "success": not result.get("isError", False)}})
         except (ValueError, KeyError, TypeError, OSError):
             self.fail("native_tool_failed", "Codex tool relay failed; no replay")

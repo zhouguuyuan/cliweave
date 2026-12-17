@@ -97,6 +97,10 @@ for line in sys.stdin:
    for text in ('\n⚠ ', 'Individual quota reached. Please upgrade your subscription to increase your limits.'):
     send({'method':'session/update','params':{'sessionId':session_id,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text}}}})
    reply(prompt_id,{'stopReason':'end_turn'})
+  elif mode=='context_error':
+   send({'method':'error','params':{'error':{'message':'input exceeds context window','codexErrorInfo':'contextWindowExceeded'},'willRetry':False}})
+  elif mode=='usage_limit':
+   send({'method':'error','params':{'error':{'message':'usage limit exceeded','codexErrorInfo':'usageLimitExceeded'},'willRetry':False}})
   elif mode=='closed': sys.exit(0)
   else: done()
  elif mode=='parallel' and i in ('first','second'):
@@ -192,6 +196,30 @@ def test_eight_concurrent_tool_sessions_do_not_repeat_cached_hooks(backend, monk
             answers = await asyncio.wait_for(asyncio.gather(*(worker(i) for i in range(8))), 20)
             assert len(calls) == 16 and not app.state.sessions
             assert answers == [f'client-{i}:1' for i in range(8)]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode,status,code", [
+    ("context_error", 400, "context_length_exceeded"),
+    ("usage_limit", 429, "rate_limit_error"),
+])
+def test_codex_structured_errors_preserve_client_recovery_semantics(backend, monkeypatch, mode, status, code):
+    import httpx
+
+    from cliweave import server
+
+    monkeypatch.setenv("FIXTURE_MODE", mode)
+    monkeypatch.setattr(server, "ClaudeBridgeSession", CodexBridgeSession)
+
+    async def run():
+        app = server.create_app(model="fixture", timeout=10)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://127.0.0.1") as client:
+            response = await client.post("/v1/messages", json={
+                "model": "fixture", "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hello"}]})
+            assert response.status_code == status, response.text
+            assert response.json()["error"]["type"] == code
     asyncio.run(run())
 
 

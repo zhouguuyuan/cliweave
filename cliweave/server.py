@@ -24,6 +24,7 @@ from .accounts import PluginDenied, UnsupportedRouteOption
 from .bridge import (
     LIMIT,
     ClaudeBridgeSession,
+    checked_image,
     prompt_content,
     recoverable_history,
     readonly_snapshot,
@@ -43,7 +44,8 @@ class RequestError(ValueError):
 def _error(event):
     error = event.get("error", {})
     safe = event.get("safe_fallback") is True
-    return RequestError(429 if safe else 400 if error.get("code") == "unsupported_request_option" else 502,
+    return RequestError(429 if safe else 400 if error.get("code") in {
+                            "unsupported_request_option", "context_length_exceeded", "invalid_request"} else 502,
                         "rate_limit_error" if safe else error.get("code", "native_failed"),
                         error.get("message", "Native model did not complete; no replay"))
 
@@ -183,6 +185,8 @@ def _validate(body, validated=None):
         raise RequestError(400, "invalid_request_error", "tool_choice=any requires at least one tool; model not started")
     if choice["type"] == "tool" and choice.get("name") not in names:
         raise ValueError("tool_choice refers to an unknown tool")
+    if choice.get("disable_parallel_tool_use") is not None and type(choice["disable_parallel_tool_use"]) is not bool:
+        raise ValueError("tool_choice.disable_parallel_tool_use must be a boolean")
     metadata = body.get("metadata", {})
     if not isinstance(metadata, dict) or metadata.get("user_id") is not None and not isinstance(metadata["user_id"], str):
         raise ValueError("metadata.user_id must be a string")
@@ -197,6 +201,13 @@ def _validate(body, validated=None):
         content = result.get("content", "")
         if not isinstance(content, (str, list)) or isinstance(content, list) and any(not isinstance(b, dict) for b in content):
             raise ValueError("Invalid tool result content")
+        if isinstance(content, list):
+            for block in content:
+                if block.get("type") == "image":
+                    source = block.get("source")
+                    if not isinstance(source, dict) or source.get("type") != "base64":
+                        raise ValueError("Tool images require inline base64 image data; image URLs are not fetched")
+                    checked_image(source.get("media_type"), source.get("data"))
         if type(result.get("is_error", False)) is not bool:
             raise ValueError("is_error must be a boolean")
     return tools, choice, results
