@@ -198,7 +198,8 @@ def test_lost_bridge_tool_round_recovers_with_tools_and_history():
     asyncio.run(run())
 
 
-def test_lost_bridge_tool_round_can_resume_on_another_provider(tmp_path, monkeypatch):
+@pytest.mark.parametrize("limited,expected", [(False, "claude"), (True, "codex")])
+def test_lost_bridge_tool_round_keeps_eligible_provider_or_rebinds(tmp_path, monkeypatch, limited, expected):
     from cliweave.accounts import Store
     import cliweave.codex_bridge as codex_bridge
 
@@ -226,12 +227,14 @@ def test_lost_bridge_tool_round_can_resume_on_another_provider(tmp_path, monkeyp
                 old.timer.cancel()
             await old.close()
             app.state.sessions.clear()
+            if limited:
+                store.note_result(old.target, error={"error": {"code": "rate_limit"}})
             follow = continued(request, first.json())
             recovered = await c.post("/v1/messages", json=follow)
             assert recovered.status_code == 200, recovered.text
             assert len(FakeSession.instances) == 2
             new = FakeSession.instances[1]
-            assert new.target.account.provider == "codex"
+            assert new.target.account.provider == expected
             assert new.started["tools"] == request["tools"]
             assert new.started["messages"] == follow["messages"]
     asyncio.run(run())

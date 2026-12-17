@@ -1,5 +1,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -110,8 +111,86 @@ def test_codex_tool_usage_is_settled_only_once():
     asyncio.run(run())
 
 
-def test_codex_catalog_order_is_stable_without_mutating_caller():
-    session = codex_bridge.CodexBridgeSession(SimpleNamespace(model='m'))
+def test_claude_session_affinity_without_pinning_an_entire_user(tmp_path, monkeypatch):
+    store = pool(tmp_path, 2)
+    monkeypatch.setattr(codex_bridge, 'CodexBridgeSession', FakeSession)
+    app = server.create_app(store=store, api_key='client', management_key='admin')
+
+    async def run():
+        async with app.router.lifespan_context(app), client(app, {'x-api-key': 'client'}) as c:
+            async def post(user, **headers):
+                payload = {**body(), 'metadata': {'user_id': user}}
+                response = await c.post('/v1/messages', json=payload, headers=headers)
+                assert response.status_code == 200, response.text
+                return response.headers['x-cliweave-account']
+
+            a = await post('user', **{'X-Claude-Code-Session-Id': 'one'})
+            assert await post('{"device_id":"d","session_id":"one"}') == a
+            b = await post('{"session_id":"two"}')
+            assert a != b
+            assert await post('{"session_id":"two"}', **{'x-claude-code-session-id': 'one'}) == a
+            assert await post('user', **{'x-session-id': 'two', 'x-claude-code-session-id': 'one'}) == b
+            for user in ('user', '{broken', '{"session_id":42}', '{"session_id":""}'):
+                await post(user)
+            with store.db() as db:
+                assert db.execute('SELECT count(*) FROM route_bindings').fetchone()[0] == 2
+    asyncio.run(run())
+
+
+def test_native_cwd_reuses_only_the_path_and_isolates_parallel_turns(tmp_path, monkeypatch):
+    store = pool(tmp_path, 1)
+    observed = []
+    barrier = asyncio.Barrier(2)
+
+    class Probe(codex_bridge.CodexBridgeSession):
+        async def start(self, request):
+            self.setup(request)
+            path = Path(self.cwd)
+            assert not list(path.iterdir())
+            assert 'private-session' not in self.cwd
+            (path / 'marker').write_text('private')
+            observed.append((path, self._tmp.name))
+            if request['stream']:
+                await asyncio.wait_for(barrier.wait(), 3)
+            return {'type': 'error', 'error': {'code': 'probe', 'message': 'no inference'}}
+
+    monkeypatch.setattr(codex_bridge, 'CodexBridgeSession', Probe)
+    app = server.create_app(store=store, api_key='client', management_key='admin')
+
+    async def run():
+        async with app.router.lifespan_context(app), client(app, {'x-api-key': 'client'}) as c:
+            async def post(sid, parallel=False):
+                res = await c.post('/v1/messages', json=body(parallel), headers={'x-session-id': sid})
+                assert res.status_code == 502 and res.json()['error']['type'] == 'probe', res.text
+            await post('private-session')
+            await post('private-session')
+            await post('other')
+            await asyncio.gather(post('private-session', True), post('private-session', True))
+            paths, relays = zip(*observed)
+            assert paths[0] == paths[1] != paths[2]
+            assert paths[3] != paths[4] and paths[0] in paths[3:]
+            assert len(set(relays)) == 5
+            assert not any(path.exists() for path in paths)
+    asyncio.run(run())
+
+
+def test_nested_breakpoints_preserve_tool_payloads():
+    args = {'cache_control': 'business data', 'z': 2, 'a': 1}
+    def prompt(text):
+        return history_prompt({'messages': [
+            {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 'x', 'name': 'T', 'input': args}]},
+            {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'x', 'content': [text]}]},
+        ]})
+    marked = {'type': 'text', 'text': 'result', 'cache_control': {'type': 'ephemeral'}}
+    actual = prompt(marked)
+    assert actual == prompt({'text': 'result', 'type': 'text'})
+    assert '"cache_control":"business data","z":2,"a":1' in actual
+    assert 'cache_control' in marked
+
+
+@pytest.mark.parametrize('bridge', [server.ClaudeBridgeSession, codex_bridge.CodexBridgeSession])
+def test_catalog_order_is_stable_without_mutating_caller(bridge):
+    session = bridge(SimpleNamespace(model='m'))
     tools = [{'name': name, 'input_schema': {'type': 'object'}} for name in ('Z', 'A')]
     session._configure_tools({'tools': tools})
     first = session._tool_mapping()

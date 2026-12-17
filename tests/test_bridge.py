@@ -57,7 +57,8 @@ def test_model_mapping_filters_tools_before_adapting_without_renumbering(kind, k
     assert session.tools == tools and session.choice == choice
     assert list(session._names) == keys
     assert adapted == list(session._names.values())
-    assert json.loads(session._tool_mapping()) == {key: tools[int(key[1:])]['name'] for key in keys}
+    catalog = sorted(tools, key=lambda t: t['name']) if kind == 'auto' else tools
+    assert json.loads(session._tool_mapping()) == {key: catalog[int(key[1:])]['name'] for key in keys}
 
 
 @pytest.mark.parametrize('kind', ['none', 'tool'])

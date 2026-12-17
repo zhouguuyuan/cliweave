@@ -6,10 +6,12 @@ import hashlib
 import json
 import logging
 import secrets
+import tempfile
 import time
 import uuid
 from collections import Counter, OrderedDict
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 from fastapi import FastAPI, Request
@@ -40,6 +42,25 @@ def _error(event):
     return RequestError(429 if safe else 400 if error.get("code") == "unsupported_request_option" else 502,
                         "rate_limit_error" if safe else error.get("code", "native_failed"),
                         error.get("message", "Native model did not complete; no replay"))
+
+
+def _routing_session(headers, body):
+    # 仅用于账号亲和性，不改变工具结果和存储历史的所有权判定。
+    session = headers.get("x-session-id") or headers.get("x-claude-code-session-id")
+    if session:
+        return session
+    user = body.get("metadata", {}).get("user_id")
+    if not user or not user.lstrip().startswith("{"):
+        return None
+    try:
+        metadata = json.loads(user)
+        session = metadata.get("session_id")
+        if isinstance(session, str) and session.strip():
+            session.encode("utf-8")
+            return session
+    except (ValueError, RecursionError):
+        pass
+    return None
 
 
 def _catalog(tools):
@@ -212,19 +233,26 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             sessions.pop(key)
             asyncio.create_task(session.close())
 
+    workspace_root = None
+    workspace_key = secrets.token_bytes(16)
+
     @asynccontextmanager
     async def lifespan(app):
-        if store is not None:
-            from .account_policy import monitor
-            policy_task = asyncio.create_task(monitor(store, app.state.policy_busy))
-        try:
-            yield
-        finally:
+        nonlocal workspace_root
+        with tempfile.TemporaryDirectory(prefix="cw-") as root:
+            workspace_root = Path(root)
             if store is not None:
-                policy_task.cancel()
-                await asyncio.gather(policy_task, return_exceptions=True)
-                await app.state.codex_signin.close()
-            await asyncio.gather(*(remove(k, s) for k, (s, _) in list(sessions.items())))
+                from .account_policy import monitor
+                policy_task = asyncio.create_task(monitor(store, app.state.policy_busy))
+            try:
+                yield
+            finally:
+                workspace_root = None
+                if store is not None:
+                    policy_task.cancel()
+                    await asyncio.gather(policy_task, return_exceptions=True)
+                    await app.state.codex_signin.close()
+                await asyncio.gather(*(remove(k, s) for k, (s, _) in list(sessions.items())))
 
     app = FastAPI(title="CliWeave", lifespan=lifespan)
     app.state.sessions = sessions
@@ -319,6 +347,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             if previous is None and len(sessions) >= max_sessions:
                 raise RequestError(503, "session_capacity", "Active session limit reached; model not started")
             key = previous_key if previous is not None else uuid.uuid4().hex
+            routing_session = _routing_session(request.headers, body)
             target = SimpleNamespace(model=model)
             factory = ClaudeBridgeSession
             if store is not None:
@@ -326,7 +355,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                     target = store.select(body["model"], required=required, request_meta={
                         "max_tokens": body["max_tokens"], "message_count": len(body["messages"]),
                         "tool_count": len(tools), "stream": body.get("stream", False),
-                    }, session_id=request.headers.get("x-session-id"),
+                    }, session_id=routing_session,
                         provider_error=lambda provider: request_option_error(body, provider))
                 except UnsupportedRouteOption as exc:
                     raise RequestError(400, "unsupported_request_option", str(exc)) from exc
@@ -343,6 +372,12 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                     from .agy_bridge import AgyBridgeSession
                     factory = AgyBridgeSession
             session = factory(target, timeout=timeout)
+            if workspace_root is not None and routing_session:
+                identity = [body["model"], routing_session, target.model]
+                if store is not None:
+                    identity.extend([target.account.id, target.registered_at])
+                slot = hashlib.blake2b(json.dumps(identity).encode(), key=workspace_key, digest_size=16)
+                session.workspace_path = workspace_root / slot.hexdigest()
             # Reserve both the slot and IDs before awaiting shutdown, startup or model output.
             session.pending.update(ids)
             sessions[key] = (session, scope)

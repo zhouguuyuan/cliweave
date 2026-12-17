@@ -6,6 +6,7 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import signal
 import sys
 import tempfile
@@ -38,8 +39,16 @@ def prompt_blocks(content):
     # 只规范协议外壳，保留工具参数、文本和块顺序；缓存断点不属于模型可见历史。
     if not isinstance(content, list):
         return content
-    return [{k: block[k] for k in sorted(block) if k != "cache_control"}
-            if isinstance(block, dict) else block for block in content]
+    def clean(block):
+        if not isinstance(block, dict):
+            return block
+        return {k: block[k] for k in sorted(block) if k != "cache_control"}
+
+    blocks = [clean(block) for block in content]
+    for block in blocks:
+        if isinstance(block, dict) and block.get("type") == "tool_result" and isinstance(block.get("content"), list):
+            block["content"] = [clean(item) for item in block["content"]]
+    return blocks
 
 
 def prompt_messages(messages):
@@ -183,6 +192,7 @@ class ClaudeBridgeSession:
         self._tasks = set()
         self._server = None
         self._tmp = None
+        self.workspace_path = None
         self._closed = False
         self._close_task = None
         self._visible = False
@@ -190,15 +200,29 @@ class ClaudeBridgeSession:
         self._continuation = []
 
     def _configure_tools(self, body):
-        # Keep the complete catalog for continuation checks; expose only this turn’s tools and preserve existing tN identifiers.
         self.tools = body.get("tools", [])
         self.choice = body.get("tool_choice", {"type": "auto"})
         kind = self.choice["type"]
-        self._names = {f"t{i}": self.tool_adapter(tool) for i, tool in enumerate(self.tools)
+        # 全量工具按名称稳定编号；强制选择单个工具时保留调用方原有 tN。
+        catalog = sorted(self.tools, key=lambda tool: tool["name"]) if kind in {"auto", "any"} else self.tools
+        self._names = {f"t{i}": self.tool_adapter(tool) for i, tool in enumerate(catalog)
                        if kind != "none" and (kind != "tool" or tool["name"] == self.choice.get("name"))}
 
     def _tool_mapping(self):
         return prompt_json({key: tool["name"] for key, tool in self._names.items()})
+
+    def _prepare_cwd(self):
+        # 原生客户端可能把 cwd 写入首条消息。只复用路径，每次创建空目录，通信文件仍隔离。
+        path = self.workspace_path
+        if path is None:
+            return self._tmp.name
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            # 并行分支或上个进程尚在退出，绝不进入已有目录。
+            return self._tmp.name
+        self._network.callback(shutil.rmtree, path)
+        return str(path)
 
     async def proxy_environment(self):
         return await self._network.enter_async_context(node_environment(self.execution_account))
@@ -219,7 +243,7 @@ class ClaudeBridgeSession:
         self._tmp = tempfile.TemporaryDirectory(prefix="cliweave-claude-")
         root = Path(self._tmp.name)
         try:
-            session = prepare_session("claude-official", str(root), self.target.model)
+            session = prepare_session("claude-official", self._prepare_cwd(), self.target.model)
             if self.execution_account:
                 session.environment.update(await self.proxy_environment())
             _, code = await asyncio.to_thread(session_status, session)

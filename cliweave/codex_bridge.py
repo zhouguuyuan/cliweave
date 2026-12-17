@@ -16,12 +16,6 @@ from .rpc_bridge import RPCBridgeSession
 
 
 class CodexBridgeSession(RPCBridgeSession):
-    def _configure_tools(self, body):
-        # 全量工具按名称稳定编号；强制选择单个工具时保留调用方原有 tN。
-        if body.get("tools") and body.get("tool_choice", {}).get("type", "auto") in {"auto", "any"}:
-            body = {**body, "tools": sorted(body["tools"], key=lambda tool: tool["name"])}
-        super()._configure_tools(body)
-
     def _take_usage(self):
         # 原生线程跨多个工具请求；只结算上次出站后新增的用量。
         if hasattr(self, "_current_total"):
@@ -35,7 +29,7 @@ class CodexBridgeSession(RPCBridgeSession):
         try:
             prompt = self.setup(body)
             prepare = self.host_connection.prepare_session if self.host_connection else prepare_codex_session
-            session = prepare("codex-official", self._tmp.name, self.target.model)
+            session = prepare("codex-official", self.cwd, self.target.model)
             account = self.execution_account
             if account:
                 session = replace(session, environment={**session.environment, **account.environment})
@@ -69,7 +63,7 @@ class CodexBridgeSession(RPCBridgeSession):
                       "inputSchema": tool["input_schema"]} for name, tool in self._names.items()]
             instructions = RELAY_PREAMBLE + "Use only the declared dynamic tools. Tool mappings: " + self._tool_mapping()
             # An empty environment list suppresses native environment tools, including model-provided apply_patch.
-            thread = await self.request("thread/start", {"model": self.target.model, "cwd": self._tmp.name, "environments": [],
+            thread = await self.request("thread/start", {"model": self.target.model, "cwd": self.cwd, "environments": [],
                 "ephemeral": True, "sandbox": "workspace-write", "approvalPolicy": "never", "config": overrides,
                 "baseInstructions": instructions, "dynamicTools": tools})
             self.served_model = thread.get("model")

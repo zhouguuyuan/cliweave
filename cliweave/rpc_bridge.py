@@ -34,7 +34,7 @@ class RPCBridgeSession(ClaudeBridgeSession):
 
     async def launch(self, command, environment):
         environment = {**environment, **await self.proxy_environment()}
-        self.process = await asyncio.create_subprocess_exec(*command, cwd=self._tmp.name, env=environment,
+        self.process = await asyncio.create_subprocess_exec(*command, cwd=self.cwd, env=environment,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             start_new_session=True, limit=LIMIT)
         self._spawn(self._read_rpc())
@@ -44,6 +44,7 @@ class RPCBridgeSession(ClaudeBridgeSession):
         prompt = history_prompt(body)
         self._configure_tools(body)
         self._tmp = tempfile.TemporaryDirectory(prefix="cliweave-rpc-")
+        self.cwd = self._prepare_cwd()
         return prompt
 
     async def write_rpc(self, row):
