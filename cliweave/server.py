@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
 from . import DEFAULT_MAX_SESSIONS, SESSION_LIMIT
+from .agent_ir import AgentContext
 from .accounts import PluginDenied, UnsupportedRouteOption
 from .bridge import (
     LIMIT,
@@ -30,6 +31,7 @@ from .bridge import (
 )
 from .protocols import coalesce_messages
 from .turn_cache import TurnPrefix
+from .turn_stream import Ping, Stop, Text, ToolCall, TurnStream
 
 
 class RequestError(ValueError):
@@ -75,8 +77,8 @@ def _catalog(tools):
 def _process_controls(body):
     system = body.get("system", "")
     text = system if isinstance(system, str) else "\n\n".join(block["text"] for block in system)
-    inline = [(i, message.get("cliweave_original_role", "system"), prompt_content(message["content"]))
-              for i, message in enumerate(body["messages"]) if message["role"] == "system"]
+    inline = [(i, message["role"], prompt_content(message["content"]))
+              for i, message in enumerate(body["messages"]) if message["role"] in {"system", "developer"}]
     return text, inline, body["max_tokens"], body.get("output_config", {}).get("effort")
 
 
@@ -108,11 +110,7 @@ def _system_context_updates(previous, current, messages):
             remaining[value] -= 1
             continue
         if index <= last:
-            updates.append({"role": "system", "content": [{
-                "type": "text",
-                "text": "Updated caller context:\n" + json.dumps(
-                    {"role": role, "content": content}, ensure_ascii=False, separators=(",", ":")),
-            }]})
+            updates.append({"role": role, "content": content, "caller_scope": "context_update"})
     return updates
 
 
@@ -298,9 +296,12 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
     @app.post("/v1/messages")
     async def messages(request: Request):
         response, _ = await handle_messages(request)
-        return response
+        if isinstance(response, TurnStream):
+            return StreamingResponse(response.sse(), media_type="text/event-stream", headers=response.headers)
+        payload, headers = response
+        return JSONResponse(payload, headers=headers)
 
-    async def handle_messages(request, body=None, *, required=None, implicit_limit=False, cache_key=None):
+    async def handle_messages(request, body=None, *, required=None, implicit_limit=False, cache_key=None, frontend="messages"):
         try:
             if body is None:
                 raw = bytearray()
@@ -310,6 +311,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                     raw.extend(chunk)
                 body = json.loads(raw)
             tools, choice, results = _validate(body, validated)
+            body = AgentContext.decode(body, frontend).project(body)
         except RequestError:
             raise
         except (ValueError, TypeError, KeyError, SchemaError) as exc:
@@ -467,39 +469,28 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         async def events():
             nonlocal parked
             outcome, measured_usage = "failed", None
-            index, opened = 0, False
             answer = []
             keep = False
             deadline = time.monotonic() + timeout
-            yield {"type": "message_start", "message": base}
             try:
+                # Enter the cleanup scope before sending the first byte.
+                yield base
                 while time.monotonic() < deadline:
                     event = await session.event(deadline)
                     kind = event.get("type")
                     if kind == "alive":
-                        yield {"type": "ping"}
+                        yield Ping()
                     elif kind == "text":
                         if prefix is not None:
                             answer.append(event["text"])
-                        if not opened:
-                            yield {"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}}
-                            opened = True
-                        yield {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": event["text"]}}
+                        yield Text(event["text"])
                     elif kind in {"tool", "done"}:
-                        if opened:
-                            yield {"type": "content_block_stop", "index": index}
-                            index += 1
-                            opened = False
                         if kind == "tool":
                             if event.get("name") not in {t["name"] for t in tools} or choice["type"] == "none" or (
                                     choice["type"] == "tool" and choice["name"] != event.get("name")):
                                 raise ValueError("Undeclared or forbidden tool")
                             session.tool_seen = True
-                            yield {"type": "content_block_start", "index": index, "content_block": {
-                                "type": "tool_use", "id": event["id"], "name": event["name"], "input": {}}}
-                            yield {"type": "content_block_delta", "index": index, "delta": {
-                                "type": "input_json_delta", "partial_json": json.dumps(event["input"], ensure_ascii=False)}}
-                            yield {"type": "content_block_stop", "index": index}
+                            yield ToolCall(event["id"], event["name"], event["input"])
                             if prefix is not None:
                                 session.answer_digest = prefix.answered(answer, event)
                             session.pending = {event["id"]}
@@ -518,8 +509,6 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                             stop = event.get("stop_reason") or "end_turn"
                         outcome = "tool_use" if kind == "tool" else "success"
                         measured_usage = event.get("usage")
-                        yield {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
-                               "usage": _usage(measured_usage)}
                         if (keep and owner not in idle and len(idle) < min(4, max_sessions)
                                 and session.reusable() and key in sessions):
                             session.answer_digest = prefix.answered(answer, event)
@@ -529,7 +518,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                             idle[owner] = session
                             session.timer = asyncio.get_running_loop().call_later(min(timeout, 120), retire, owner)
                             parked = True
-                        yield {"type": "message_stop"}
+                        yield Stop(stop, _usage(measured_usage))
                         return
                     elif kind == "error":
                         if store is not None:
@@ -559,44 +548,15 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             headers["x-cliweave-thread"] = "continued" if continuing else "reused" if reused else "fresh"
         if session.served_model:
             headers["x-cliweave-model"] = session.served_model
+        turn = TurnStream(await anext(iterator), headers, iterator)
         if body.get("stream"):
-            async def stream():
-                try:
-                    async for event in iterator:
-                        yield "event: " + event["type"] + "\ndata: " + json.dumps(event, ensure_ascii=False) + "\n\n"
-                except (ValueError, OSError, TimeoutError):
-                    error = {"type": "error", "error": {"type": "native_stream_error", "message": "Native output failed; no cross-target replay"}}
-                    yield "event: error\ndata: " + json.dumps(error, ensure_ascii=False) + "\n\n"
-                finally:
-                    await iterator.aclose()
-                    if not parked:
-                        await remove(key, session)
-            return StreamingResponse(stream(), media_type="text/event-stream", headers=headers), selected
-        payload = {**base, "content": []}
-        fragments = {}
+            return turn, selected
         try:
-            async for event in iterator:
-                kind = event["type"]
-                if kind == "content_block_start":
-                    payload["content"].append(dict(event["content_block"]))
-                elif kind == "content_block_delta":
-                    block, delta = payload["content"][event["index"]], event["delta"]
-                    if delta["type"] == "text_delta":
-                        block["text"] += delta["text"]
-                    else:
-                        fragments[event["index"]] = fragments.get(event["index"], "") + delta["partial_json"]
-                elif kind == "message_delta":
-                    payload.update(event["delta"])
-                    payload["usage"] = event["usage"]
-            for index, text in fragments.items():
-                payload["content"][index]["input"] = json.loads(text)
-            return JSONResponse(payload, headers=headers), selected
+            return (await turn.collect(), headers), selected
         except (ValueError, OSError, TimeoutError) as exc:
             if isinstance(exc, RequestError):
                 raise
             raise RequestError(502, "native_failed", "Native output did not complete; no replay") from exc
-        finally:
-            await iterator.aclose()
 
     from .protocols import install_protocols
     install_protocols(app, handle_messages, RequestError)

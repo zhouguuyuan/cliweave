@@ -29,7 +29,7 @@ def done():
   reply(prompt_id,{'stopReason':'cancelled' if mode=='failure' else 'end_turn'})
 def relay_call():
  c=socket.socket(socket.AF_UNIX); c.connect(relay)
- c.sendall((json.dumps({'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'t0','arguments':{'path':'fixture'}}})+'\n').encode())
+ c.sendall((json.dumps({'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'cw_Read','arguments':{'path':'fixture'}}})+'\n').encode())
  result=json.loads(c.makefile().readline()); c.close()
  assert result['result']['content'][0]['text']=='External result'
  done()
@@ -48,6 +48,10 @@ for line in sys.stdin:
   assert p['model']=='fixture'
   assert p['ephemeral'] is True and p['approvalPolicy']=='never' and p['sandbox']=='workspace-write'
   assert p['environments']==[] and 'never replay' in p['baseInstructions'] and 'Never claim' in p['baseInstructions']
+  if mode=='projection':
+   assert p['developerInstructions']=='project-rule'
+   assert 'project-rule' not in p['baseInstructions'] and 'Tool mappings' not in p['baseInstructions']
+   assert [tool['name'] for tool in p['dynamicTools']]==['cw_Read']
   if mode=='tool': assert p['dynamicTools'][0]['type']=='function'
   reply(i,{'thread':{'id':session_id},'model':'served-fixture'})
  elif m=='authenticate': assert p['methodId']=='oauth-personal'; reply(i,{})
@@ -61,7 +65,16 @@ for line in sys.stdin:
   else:
    prompt_id=i
    assert 'never replay' in p['prompt'][0]['text'] and 'Never claim' in p['prompt'][0]['text']
-  if mode=='recovered':
+  if mode=='projection':
+   text=p['input' if provider=='codex' else 'prompt'][0]['text']
+   doc=json.loads(text[text.index('{'):])
+   assert doc['system']==('' if provider=='codex' else 'project-rule')
+   assert 'cc_version' not in text and 'You are Codex' not in text
+   assert doc['messages'][-1]['content']=='question'
+   if len(doc['messages'])==2:
+    assert doc['messages'][0]['role']=='developer' and doc['messages'][0]['caller_scope']=='policy'
+   done()
+  elif mode=='recovered':
    text=p['input' if provider=='codex' else 'prompt'][0]['text']
    messages=json.loads(text[text.index('{'):])['messages']
    assert [msg['role'] for msg in messages]==['user','assistant','user']
@@ -72,11 +85,11 @@ for line in sys.stdin:
   elif mode=='parallel':
    tag=json.loads(p['input'][0]['text'])['messages'][0]['content']
    def ask(step):
-    send({'id':step,'method':'item/tool/call','params':{'tool':'t0','arguments':{'path':tag}}})
+    send({'id':step,'method':'item/tool/call','params':{'tool':'cw_Read','arguments':{'path':tag}}})
    ask('first')
   elif mode=='tool':
-   if provider=='codex': send({'id':'dynamic-fixture','method':'item/tool/call','params':{'tool':'t0','arguments':{'path':'fixture'}}})
-   else: send({'id':'permission-fixture','method':'session/request_permission','params':{'sessionId':session_id,'toolCall':{'name':'mcp_cliweave_t0'},'options':[{'kind':'allow_once','optionId':'allow'}]}})
+   if provider=='codex': send({'id':'dynamic-fixture','method':'item/tool/call','params':{'tool':'cw_Read','arguments':{'path':'fixture'}}})
+   else: send({'id':'permission-fixture','method':'session/request_permission','params':{'sessionId':session_id,'toolCall':{'name':'mcp_cliweave_cw_Read'},'options':[{'kind':'allow_once','optionId':'allow'}]}})
   elif mode=='denied':
    if provider=='codex': send({'id':'native-denied','method':'item/commandExecution/requestApproval','params':{}})
    else: send({'id':'native-denied','method':'session/request_permission','params':{'sessionId':session_id,'toolCall':{'name':'run_command'},'options':[{'kind':'allow_once','optionId':'allow'}]}})

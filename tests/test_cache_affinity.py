@@ -172,7 +172,7 @@ def test_codex_tool_usage_is_settled_only_once():
             await session.native_event({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {
                 'total': {'inputTokens': total, 'cachedInputTokens': cached, 'outputTokens': output}}}})
         await update(120, 100, 7)
-        task = asyncio.create_task(session._tool('req', {'tool': 't0', 'arguments': {}}))
+        task = asyncio.create_task(session._tool('req', {'tool': 'cw_Lookup', 'arguments': {}}))
         event = await asyncio.wait_for(session._queue.get(), 2)
         assert event['usage'] == {'input_tokens': 20, 'cache_read_input_tokens': 100, 'output_tokens': 7}
         task.cancel()
@@ -273,9 +273,9 @@ def test_catalog_order_is_stable_without_mutating_caller(bridge):
     session = bridge(SimpleNamespace(model='m'))
     tools = [{'name': name, 'input_schema': {'type': 'object'}} for name in ('Z', 'A')]
     session._configure_tools({'tools': tools})
-    first = session._tool_mapping()
+    first = session._native_tools()
     session._configure_tools({'tools': tools[::-1]})
-    assert first == session._tool_mapping()
+    assert first == session._native_tools()
     assert [tool['name'] for tool in tools] == ['Z', 'A']
     session._configure_tools({'tools': tools, 'tool_choice': {'type': 'tool', 'name': 'A'}})
-    assert list(session._names) == ['t1']
+    assert list(session._names) == ['cw_A']

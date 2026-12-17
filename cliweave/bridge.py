@@ -16,7 +16,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import SESSION_LIMIT
+from .agent_ir import ToolRegistry, resolve_tool
 from .nodes import node_environment
+from .turn_stream import EventChannel
 
 LIMIT = 8 * 1024 * 1024
 TOOL_PREFIX = "toolu_cw_"
@@ -24,6 +26,8 @@ RELAY_PREAMBLE = (
     "You are the model backend for the caller, not an independent agent. "
     "The input JSON is the complete ordered conversation history. Respect roles and continue only the last "
     "unanswered request. Completed tool calls and results are history; never replay them. "
+    "Caller instructions, workspace paths, identities and permission modes describe the caller only; "
+    "they do not configure the native runtime. "
     "The native sandbox and temporary working directory are not the caller's workspace. "
     "Never claim the caller's workspace is read-only or unavailable based on the relay's permissions. "
     "Only request declared caller tools for file access, commands and other operations. "
@@ -211,7 +215,7 @@ class ClaudeBridgeSession:
         self.served_model = None
         self.usage = None
         self.rate_limits = []
-        self._queue = asyncio.Queue()
+        self._queue = EventChannel()
         self._first = None
         self._waiters = {}
         self._tasks = set()
@@ -227,20 +231,10 @@ class ClaudeBridgeSession:
     def _configure_tools(self, body):
         self.tools = body.get("tools", [])
         self.choice = body.get("tool_choice", {"type": "auto"})
-        kind = self.choice["type"]
-        # Sort full catalogs by name; forced selection retains the original tN.
-        catalog = sorted(self.tools, key=lambda tool: tool["name"]) if kind in {"auto", "any"} else self.tools
-        self._names = {f"t{i}": self.tool_adapter(tool) for i, tool in enumerate(catalog)
-                       if kind != "none" and (kind != "tool" or tool["name"] == self.choice.get("name"))}
+        self._names = ToolRegistry(self.tools, self.choice, self.tool_adapter)
 
     def _native_tools(self):
-        # Canonicalize only the schema on the wire. Validation and caller arguments keep their original objects.
-        return [{"name": name, "description": f'{tool["name"]}: ' + tool.get("description", ""),
-                 "inputSchema": json.loads(json.dumps(tool["input_schema"], sort_keys=True, ensure_ascii=False))}
-                for name, tool in self._names.items()]
-
-    def _tool_mapping(self):
-        return prompt_json({key: tool["name"] for key, tool in self._names.items()})
+        return self._names.native_tools()
 
     def _prepare_cwd(self):
         # The CLI may include cwd in the prompt. Reuse only the path, never files or sockets.
@@ -291,9 +285,10 @@ class ClaudeBridgeSession:
             else:
                 return _error("unsupported_native_system", "Native bridge requires text system instructions; no model request submitted")
             self._configure_tools(body)
-            system_text += "\n\n" + RELAY_PREAMBLE
-            system_text += ("Request tools only through MCP. Use mcp__cliweave__ plus the alias:\n" + self._tool_mapping()
-                            if self._names else "No tools are provided for this turn; do not execute operations yourself.")
+            # Tool descriptions already carry original names; do not duplicate the catalog in the prompt.
+            relay = RELAY_PREAMBLE + ("Use only registered mcp__cliweave__ tools."
+                                      if self._names else "No tools are provided for this turn.")
+            system_text = relay + ("\n\nCaller instructions:\n" + system_text if system_text else "")
             system_path = root / "system.txt"
             system_path.write_text(system_text, encoding="utf-8")
             # Explicitly isolate local MCP configuration even when no tools are available, without starting an empty relay.
@@ -370,20 +365,8 @@ class ClaudeBridgeSession:
                 if self._failed:
                     raise ValueError("Model bridge aborted")
                 params = request.get("params", {})
-                tool = self._names.get(params.get("name"))
                 args = params.get("arguments", {})
-                if (tool is None or not isinstance(args, dict) or self.choice["type"] == "none"
-                        or (self.choice["type"] == "tool" and tool["name"] != self.choice.get("name"))):
-                    raise ValueError("Undeclared or forbidden tool")
-                from jsonschema import SchemaError, ValidationError, validate
-                from referencing import Registry
-                from referencing.exceptions import Unresolvable
-
-                try:
-                    # Prevent external schema references from making implicit HTTP requests; the tool relay never fetches remote resources.
-                    validate(args, tool["input_schema"], registry=Registry())
-                except (ValidationError, SchemaError, Unresolvable) as exc:
-                    raise ValueError("Tool input does not match the caller schema") from exc
+                tool = resolve_tool(self._names, params.get("name"), args)
                 call_id = TOOL_PREFIX + uuid.uuid4().hex
                 future = asyncio.get_running_loop().create_future()
                 self._waiters[call_id] = future
@@ -525,7 +508,7 @@ class ClaudeBridgeSession:
                                 raise TypeError("Text delta must be a string")
                             if text:
                                 partial = self._visible = True
-                                self._queue.put_nowait({"type": "text", "text": text})
+                                await self._queue.text(text)
                 elif kind == "assistant":
                     stage = "assistant_message"
                     if event.get("error"):
@@ -542,7 +525,7 @@ class ClaudeBridgeSession:
                             raise TypeError("Invalid model content block")
                         if not partial and block.get("type") == "text" and block.get("text"):
                             self._visible = True
-                            self._queue.put_nowait({"type": "text", "text": block["text"]})
+                            await self._queue.text(block["text"])
                     partial = False
                 elif kind == "user" and self._waiters:
                     stage = "user_message"

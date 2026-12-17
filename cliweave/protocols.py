@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .bridge import LIMIT, request_option_error
 from .response_history import visible_items
+from .turn_stream import TurnStream
 
 
 class ProtocolError(ValueError):
@@ -107,10 +108,10 @@ def normalize(body, protocol):
             for nested in tool["tools"]:
                 if not isinstance(nested, dict):
                     raise ProtocolError("Invalid namespace tool definition")
-                expanded.append({**nested, "_namespace": namespace})
+                expanded.append((namespace, nested))
         else:
-            expanded.append(tool)
-    for tool in expanded:
+            expanded.append((None, tool))
+    for namespace, tool in expanded:
         if not isinstance(tool, dict):
             raise ProtocolError("Invalid tool definition")
         kind = tool.get("type", "function")
@@ -119,8 +120,9 @@ def normalize(body, protocol):
             raise ProtocolError("Only function/custom client tools are supported; namespace/server tools require explicit adaptation")
         if spec.get("strict") is not None and (type(spec["strict"]) is not bool or spec["strict"]):
             raise ProtocolError("Native strict tool generation guarantees are unsupported; post-hoc validation is not a substitute")
-        namespace = tool.get("_namespace")
         name = namespace + "/" + spec["name"] if namespace else spec["name"]
+        if name in mapping:
+            raise ProtocolError("Duplicate or ambiguous tool name; no tools registered")
         mapping[name] = {"type": kind, "namespace": namespace, "name": spec["name"]} if namespace else kind
         schema = ({"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"], "additionalProperties": False}
                   if kind == "custom" else spec.get("parameters", {"type": "object", "properties": {}}))
@@ -138,8 +140,12 @@ def normalize(body, protocol):
     elif isinstance(choice, dict):
         spec = choice.get("function", choice)
         name = spec.get("name")
-        if spec.get("namespace"):
-            name = spec["namespace"] + "/" + name
+        namespace = spec.get("namespace")
+        if namespace:
+            name = namespace + "/" + name
+        metadata = mapping.get(name)
+        if (metadata.get("namespace") if isinstance(metadata, dict) else None) != namespace:
+            raise ProtocolError("Tool choice does not match the declared namespace")
         result["tool_choice"] = {"type": "tool", "name": name}
     else:
         raise ProtocolError("tool_choice is invalid")
@@ -302,6 +308,8 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
     opened, call_ids = set(), set()
     started = False
     sequence = 0
+    native = isinstance(response, TurnStream)
+    source = response.frames() if native else message_events(response)
     def encode(kind, **fields):
         nonlocal sequence
         row = {"type": kind, "sequence_number": sequence, **fields}
@@ -321,7 +329,7 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
             yield encode("response.in_progress", response=dict(base))
         else:
             yield chat({"role": "assistant"})
-        async for event in message_events(response):
+        async for event in source:
             kind = event["type"]
             if kind == "error":
                 if protocol == "responses":
@@ -456,7 +464,11 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
         else:
             yield "data: " + json.dumps({"error": error}, ensure_ascii=False) + "\n\n"
     finally:
-        await response.body_iterator.aclose()
+        await source.aclose()
+        if native:
+            await response.events.aclose()
+        else:
+            await response.body_iterator.aclose()
 
 
 def install_protocols(app, execute, request_error):
@@ -497,21 +509,21 @@ def install_protocols(app, execute, request_error):
         # Account binding stays process-local and is never accepted from request bodies or client headers.
         implicit_limit = not any(key in body for key in ("max_output_tokens", "max_completion_tokens", "max_tokens"))
         response, target = await execute(request, normalized, required=required, implicit_limit=implicit_limit,
-                                         cache_key=cache_key)
+                                         cache_key=cache_key, frontend=protocol)
         def completed(output):
             output["store"] = bool(history.save(body, output, owner, target=target))
             if body.get("store") is True:
                 output["metadata"] = {"cliweave_history": "memory-visible-only", "cliweave_history_ttl_seconds": "900"}
-        if isinstance(response, StreamingResponse):
+        if isinstance(response, TurnStream):
             return StreamingResponse(translate_stream(response, protocol, normalized["model"], custom, base=base,
                 on_complete=completed if protocol == "responses" else None,
                 include_usage=body.get("stream_options", {}).get("include_usage", False)),
                 media_type="text/event-stream", headers=dict(response.headers))
-        payload = json.loads(response.body)
+        payload, headers = response
         output = finish_response(base, payload, custom) if protocol == "responses" else finish_chat(payload)
         if protocol == "responses":
             completed(output)
-        return JSONResponse(output, headers={k: v for k, v in response.headers.items() if k.lower() not in {"content-length", "content-type"}})
+        return JSONResponse(output, headers=headers)
 
     @app.post("/v1/responses")
     async def responses(request: Request):

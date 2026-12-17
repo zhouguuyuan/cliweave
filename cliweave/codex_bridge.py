@@ -6,10 +6,7 @@ import json
 import uuid
 from dataclasses import replace
 
-from jsonschema import SchemaError, ValidationError, validate
-from referencing import Registry
-from referencing.exceptions import Unresolvable
-
+from .agent_ir import resolve_tool
 from .bridge import RELAY_PREAMBLE, TOOL_PREFIX, _error, request_option_error
 from .codex_session import prepare_codex_session
 from .rpc_bridge import RPCBridgeSession
@@ -27,7 +24,11 @@ class CodexBridgeSession(RPCBridgeSession):
         if error := request_option_error(body, "codex"):
             return _error("unsupported_request_option", error)
         try:
-            prompt = self.setup(body)
+            # Use a native instruction slot instead of repeating policy in user history.
+            system = body.get("system", "")
+            if isinstance(system, list):
+                system = "\n\n".join(block["text"] for block in system)
+            prompt = self.setup({**body, "system": ""})
             prepare = self.host_connection.prepare_session if self.host_connection else prepare_codex_session
             session = prepare("codex-official", self.cwd, self.target.model)
             account = self.execution_account
@@ -64,11 +65,12 @@ class CodexBridgeSession(RPCBridgeSession):
             if getattr(self, "turn_owner", None):
                 instructions += ("The first input contains the complete history. Later turns in this thread contain "
                                  "only new ordered messages. Continue from the existing conversation.\n")
-            instructions += "Use only the declared dynamic tools. Tool mappings: " + self._tool_mapping()
+            instructions += "Use only the declared dynamic tools."
             # An empty environment list suppresses native environment tools, including model-provided apply_patch.
             thread = await self.request("thread/start", {"model": self.target.model, "cwd": self.cwd, "environments": [],
                 "ephemeral": True, "sandbox": "workspace-write", "approvalPolicy": "never", "config": overrides,
-                "baseInstructions": instructions, "dynamicTools": tools})
+                "baseInstructions": instructions, "dynamicTools": tools,
+                **({"developerInstructions": system} if system else {})})
             self.served_model = thread.get("model")
             self._thread = thread["thread"]["id"]
             return await self._start_turn(prompt, body)
@@ -128,7 +130,7 @@ class CodexBridgeSession(RPCBridgeSession):
             text = params.get("delta")
             if isinstance(text, str) and text:
                 self._visible = True
-                self._queue.put_nowait({"type": "text", "text": text})
+                await self._queue.text(text)
         elif method == "thread/tokenUsage/updated":
             counters = params.get("tokenUsage", {})
             usage = counters.get("last", {})
@@ -168,11 +170,10 @@ class CodexBridgeSession(RPCBridgeSession):
         call_id = TOOL_PREFIX + uuid.uuid4().hex
         future = None
         try:
-            tool = self._names.get(params.get("tool"))
+            if self._failed:
+                raise ValueError("Model bridge aborted")
             args = params.get("arguments")
-            if self._failed or tool is None or not isinstance(args, dict):
-                raise ValueError("Unknown dynamic tool")
-            validate(args, tool["input_schema"], registry=Registry())
+            tool = resolve_tool(self._names, params.get("tool"), args)
             future = asyncio.get_running_loop().create_future()
             self._waiters[call_id] = future
             self._visible = True
@@ -185,7 +186,7 @@ class CodexBridgeSession(RPCBridgeSession):
                     raise ValueError("Codex tool results currently support text only")
                 content.append({"type": "inputText", "text": block["text"]})
             await self.write_rpc({"id": request_id, "result": {"contentItems": content, "success": not result.get("isError", False)}})
-        except (ValueError, KeyError, TypeError, OSError, ValidationError, SchemaError, Unresolvable):
+        except (ValueError, KeyError, TypeError, OSError):
             self.fail("native_tool_failed", "Codex tool relay failed; no replay")
         finally:
             self._waiters.pop(call_id, None)
