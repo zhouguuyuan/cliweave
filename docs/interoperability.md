@@ -42,6 +42,22 @@ Regression entry point: `python -m pytest tests/test_native_stream_contract.py t
 
 Native CLI events currently expose only text and client tools. Hidden reasoning/signatures, native parallel batches, asynchronous running tools, and multimodal content lack end-to-end lossless mapping. Handling multiple tool blocks in one upstream message does not establish native parallel-batch exposure in every backend. Unknown stop reasons, including unsupported pause_turn, are never silently treated as completed.
 
+## Switching frontend protocols during a tool turn
+
+Keep the same model alias, `x-session-id` (or equivalent owner), tool schema, selection policy and system/effort controls. Translate the same call, not the enclosing message or output item ID:
+
+| Wire format | Assistant call ID | Completed result |
+| --- | --- | --- |
+| Messages | `tool_use.id` | `tool_result.tool_use_id` + `content` |
+| Responses | `function_call.call_id` | `function_call_output.call_id` + `output` |
+| Chat Completions | `tool_calls[].id` | `role: tool` + `tool_call_id` + `content` |
+
+A live continuation keeps its original token budget if the OpenAI request omits the limit. Explicit changes still fail; Messages still requires `max_tokens`. An omitted description and an empty description are equivalent. If assistant history is present, send the complete latest batch even for a live session. An unfinished result must not wake a waiter. After loss of the process, send the full visible history as described above.
+
+The [Responses item format](https://developers.openai.com/api/docs/guides/migrate-to-responses) and [Messages tool format](https://platform.claude.com/docs/en/agents-and-tools/tool-use/parallel-tool-use) are protocol references. We reuse the existing converter rather than adding a provider SDK or a second inference path. Imported Responses `reasoning` items contribute only public `summary_text` as assistant text; private content, encrypted fields and reasoning IDs are neither passed to native CLIs nor stored in the visible history cache. This is not a native reasoning-state round trip.
+
+For mixed aliases the router skips providers that cannot enforce the requested effort **before** increasing usage counters or starting a client. If no eligible provider supports it, the request fails with `400 unsupported_request_option`. An explicit stored-history binding never switches accounts. Run `python -m pytest tests/test_protocol_handoff.py` to exercise all six directed handoffs in JSON and SSE.
+
 ## Input controls and merged side questions (0.3.2)
 
 - New top-level text after tool results may share user content with tool_result. Read-only snapshots still require empty tools or choice none, fully paired latest tool calls, and a non-empty top-level new question. Text inside result blocks is not a side question. A separate read-only execution preserves main-session pending calls, waiters, process, and lock. This aligns with Orchestra's merged-message fix in both the standalone service and plugin helpers.

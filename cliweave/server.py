@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
 from . import DEFAULT_MAX_SESSIONS, SESSION_LIMIT
-from .accounts import PluginDenied
+from .accounts import PluginDenied, UnsupportedRouteOption
 from .bridge import (
     LIMIT,
     ClaudeBridgeSession,
@@ -43,8 +43,9 @@ def _error(event):
 
 
 def _catalog(tools):
-    return sorted(({k: v for k, v in tool.items() if k not in {"cache_control", "defer_loading"}} for tool in tools),
-                  key=lambda tool: tool["name"])
+    # Messages may omit the empty description and custom type that other wire formats make explicit.
+    return sorted(({"type": "custom", "description": "", **{k: v for k, v in tool.items()
+                   if k not in {"cache_control", "defer_loading"}}} for tool in tools), key=lambda tool: tool["name"])
 
 
 def _process_controls(body):
@@ -256,7 +257,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         response, _ = await handle_messages(request)
         return response
 
-    async def handle_messages(request, body=None, *, required=None):
+    async def handle_messages(request, body=None, *, required=None, implicit_limit=False):
         try:
             if body is None:
                 raw = bytearray()
@@ -273,7 +274,6 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         scope = (body["model"], request.headers.get("x-session-id") or body.get("metadata", {}).get("user_id"))
         snapshot = readonly_snapshot(body, results, tools, choice)
         ids = set() if snapshot else {b["tool_use_id"] for b in results}
-        controls = _process_controls(body)
         previous = None
         if ids:
             for key, (candidate, owner) in sessions.items():
@@ -282,6 +282,10 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                 if previous is not None or owner != scope or candidate.pending != ids:
                     raise RequestError(409, "invalid_tool_result", "Tool IDs conflict with another pending request; no results sent")
                 previous_key, previous = key, candidate
+        # OpenAI's fallback budget is for new turns, not an explicit override of a live Messages turn.
+        if implicit_limit and previous is not None:
+            body["max_tokens"] = previous.http_controls[2]
+        controls = _process_controls(body)
         continuing = False
         if previous is not None:
             if required is not None and previous.target != required:
@@ -297,12 +301,13 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                 if not continuing and store is not None:
                     # Changing the catalog is not permission to switch providers. Recheck the route and plugin rules.
                     required = previous.target
+        # An ID-only result can resume its live waiter. Supplied assistant history must never be partial.
+        if ids and (not continuing or any(m["role"] == "assistant" for m in body["messages"])) and not recoverable_history(body, results):
+            raise RequestError(409, "invalid_tool_result", "Latest assistant tool calls and completed results must match one-to-one")
         if continuing:
             key, session = previous_key, previous
             updates = _system_context_updates(before, controls, body["messages"]) if controls != before else []
         else:
-            if ids and not recoverable_history(body, results):
-                raise RequestError(409, "invalid_tool_result", "Starting a new process requires exactly paired latest tool calls and results")
             if previous is None and len(sessions) >= max_sessions:
                 raise RequestError(503, "session_capacity", "Active session limit reached; model not started")
             key = previous_key if previous is not None else uuid.uuid4().hex
@@ -313,7 +318,9 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                     target = store.select(body["model"], required=required, request_meta={
                         "max_tokens": body["max_tokens"], "message_count": len(body["messages"]),
                         "tool_count": len(tools), "stream": body.get("stream", False),
-                    })
+                    }, provider_error=lambda provider: request_option_error(body, provider))
+                except UnsupportedRouteOption as exc:
+                    raise RequestError(400, "unsupported_request_option", str(exc)) from exc
                 except PluginDenied as exc:
                     raise RequestError(403, "plugin_denied", f"Blocked by plugin {exc}; model not started") from exc
                 except ValueError as exc:

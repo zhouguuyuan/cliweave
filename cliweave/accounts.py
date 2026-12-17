@@ -58,6 +58,10 @@ class PluginDenied(Exception):
     pass
 
 
+class UnsupportedRouteOption(ValueError):
+    """Otherwise eligible routes cannot enforce the requested native controls."""
+
+
 class Store:
     def __init__(self, home=None):
         self.home = Path(home or state_home()).expanduser().absolute()
@@ -256,7 +260,7 @@ class Store:
         with self.db() as db:
             db.execute("DELETE FROM routes WHERE alias=? AND account_id=?", (alias, account_id))
 
-    def select(self, alias, *, required: Target | None = None, request_meta=None):
+    def select(self, alias, *, required: Target | None = None, request_meta=None, provider_error=None):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             if request_meta is not None:
@@ -268,15 +272,22 @@ class Store:
                 LEFT JOIN account_nodes b ON b.account_id=a.id LEFT JOIN nodes n ON n.id=b.node_id
                 LEFT JOIN account_state t ON t.account_id=a.id WHERE r.alias=? AND r.enabled=1 AND a.enabled=1
                 ORDER BY COALESCE(s.priority,0) DESC,CAST(r.uses AS REAL)/COALESCE(s.weight,1),a.id""", (alias,))
+            incompatible = {}
             for row in candidates:
                 account = Account(row["account_id"], row["provider"], row["directory"], node_config=row["config"])
                 target = Target(row["model"], account, alias, row["created"])
                 # Rebuilding under the same name is not the original registration; verify within the same transaction before accounting.
                 if required is not None and target != required:
                     continue
-                if self._eligible(row):
-                    db.execute("UPDATE routes SET uses=uses+1 WHERE alias=? AND account_id=?", (alias, account.id))
-                    return target
+                if not self._eligible(row):
+                    continue
+                if provider_error and (reason := provider_error(account.provider)):
+                    incompatible[account.provider] = reason
+                    continue
+                db.execute("UPDATE routes SET uses=uses+1 WHERE alias=? AND account_id=?", (alias, account.id))
+                return target
+            if incompatible:
+                raise UnsupportedRouteOption("; ".join(incompatible.values()))
             raise ValueError("Model alias does not exist, or its account is disabled, cooling down locally, or restricted by native quota")
 
     def models(self):

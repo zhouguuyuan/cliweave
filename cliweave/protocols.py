@@ -12,6 +12,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .bridge import LIMIT, request_option_error
+from .response_history import visible_items
 
 
 class ProtocolError(ValueError):
@@ -151,6 +152,8 @@ def normalize(body, protocol):
         inputs = body.get("input")
         if isinstance(inputs, str):
             inputs = [{"role": "user", "content": inputs}]
+        elif isinstance(inputs, list):
+            inputs = list(visible_items(inputs))
     else:
         inputs = body.get("messages")
     if not isinstance(inputs, list) or not inputs:
@@ -159,6 +162,9 @@ def normalize(body, protocol):
         if not isinstance(item, dict):
             raise ProtocolError("Invalid history item")
         kind, role = item.get("type", "message"), item.get("role")
+        if kind in {"function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"} or role == "tool":
+            if item.get("status") not in (None, "completed"):
+                raise ProtocolError("Only completed client tool calls and outputs can be continued")
         if kind in {"function_call", "custom_tool_call"}:
             args = {"input": item.get("input")} if kind == "custom_tool_call" else parse_arguments(item.get("arguments"))
             tool_name = item.get("name")
@@ -166,8 +172,11 @@ def normalize(body, protocol):
                 tool_name = item["namespace"] + "/" + tool_name
             result["messages"].append({"role": "assistant", "content": [{"type": "tool_use", "id": item.get("call_id"), "name": tool_name, "input": args}]})
         elif kind in {"function_call_output", "custom_tool_call_output"} or role == "tool":
-            result["messages"].append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": item.get("call_id", item.get("tool_call_id")),
-                                                                            "content": text_content(item.get("output", item.get("content", ""))), "is_error": item.get("is_error", False)}]})
+            chat_result = kind == "message" and role == "tool"
+            output = item.get("content" if chat_result else "output")
+            call_id = item.get("tool_call_id" if chat_result else "call_id")
+            result["messages"].append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id,
+                    "content": text_content(output), "is_error": item.get("is_error", False)}]})
         elif kind == "message" and role in {"user", "assistant", "system", "developer"}:
             raw_content = item.get("content", "")
             if raw_content is None and role == "assistant" and item.get("tool_calls"):
@@ -481,7 +490,8 @@ def install_protocols(app, execute, request_error):
         base = response_base(normalized["model"])
         base["store"] = protocol == "responses" and body.get("store") is True
         # Account binding stays process-local and is never accepted from request bodies or client headers.
-        response, target = await execute(request, normalized, required=required)
+        implicit_limit = not any(key in body for key in ("max_output_tokens", "max_completion_tokens", "max_tokens"))
+        response, target = await execute(request, normalized, required=required, implicit_limit=implicit_limit)
         def completed(output):
             output["store"] = bool(history.save(body, output, owner, target=target))
             if body.get("store") is True:

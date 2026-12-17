@@ -11,6 +11,20 @@ class HistoryError(ValueError):
     pass
 
 
+def visible_items(items):
+    """Project Responses reasoning onto its public summary before either prompting or storage."""
+    for item in items:
+        if not isinstance(item, dict) or item.get("type") != "reasoning":
+            yield item
+            continue
+        summary = item.get("summary", [])
+        if not isinstance(summary, list) or any(not isinstance(block, dict) or block.get("type") != "summary_text"
+                or not isinstance(block.get("text"), str) for block in summary):
+            raise ValueError("Invalid reasoning summary")
+        if summary:
+            yield {"role": "assistant", "content": [{"type": "output_text", "text": block["text"]} for block in summary]}
+
+
 class ResponseHistory:
     def __init__(self, ttl=900, max_entries=128, max_bytes=32 * 1024 * 1024):
         self.ttl, self.max_entries, self.max_bytes = ttl, max_entries, max_bytes
@@ -62,7 +76,7 @@ class ResponseHistory:
         if body.get("store") is not True or response.get("status") not in {"completed", "incomplete"}:
             return
         # Reuse the immutable metering snapshot; do not store a mutable object tree; decode each continuation separately.
-        items = self.items(body.get("input", [])) + response["output"]
+        items = list(visible_items(self.items(body.get("input", [])))) + response["output"]
         history = json.dumps(items, ensure_ascii=False).encode()
         if len(history) > self.max_bytes:
             return
