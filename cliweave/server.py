@@ -472,6 +472,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             if isinstance(exc, (OSError, ValueError, TypeError, TimeoutError)) and not isinstance(exc, RequestError):
                 raise RequestError(502, "native_failed", "Native session cannot start or continue; no replay") from exc
             raise
+        allowed_tool_names = {tool["name"] for tool in tools}
         response_id = "msg_" + uuid.uuid4().hex
         base = {"id": response_id, "type": "message", "role": "assistant", "model": body["model"],
                 "content": [], "stop_reason": None, "stop_sequence": None, "usage": _usage(None)}
@@ -497,7 +498,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                         yield Text(event["text"])
                     elif kind in {"tool", "done"}:
                         if kind == "tool":
-                            if event.get("name") not in {t["name"] for t in tools} or choice["type"] == "none" or (
+                            if event.get("name") not in allowed_tool_names or choice["type"] == "none" or (
                                     choice["type"] == "tool" and choice["name"] != event.get("name")):
                                 raise ValueError("Undeclared or forbidden tool")
                             session.tool_seen = True

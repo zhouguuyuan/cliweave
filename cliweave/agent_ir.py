@@ -2,10 +2,16 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, cast
+
+from jsonschema import SchemaError, ValidationError, validate
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+
+Scope = Literal["conversation", "policy", "workspace", "runtime", "instruction"]
+_SCHEMA_REGISTRY = Registry()
 
 Frontend = Literal["messages", "responses", "chat"]
 _CC_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
@@ -38,7 +44,7 @@ def _session_blocks(system, frontend):
 class ContextItem:
     role: str
     content: str | list
-    scope: Literal["conversation", "policy", "workspace", "runtime", "instruction"]
+    scope: Scope
 
     @classmethod
     def decode(cls, message, frontend):
@@ -56,7 +62,7 @@ class ContextItem:
             for tag, scope in (("permissions instructions", "policy"), ("environment_context", "runtime"),
                                ("instructions", "workspace")):
                 if text.startswith("<" + tag + ">") and text.endswith("</" + tag + ">"):
-                    return cls(role, content, scope)
+                    return cls(role, content, cast(Scope, scope))
         return cls(role, content, "instruction")
 
     def message(self):
@@ -111,21 +117,28 @@ class ToolRegistry(dict):
             self[alias] = tool
 
     def native_tools(self):
-        return [{"name": alias, "description": tool["name"] + ": " + tool.get("description", ""),
-                 "inputSchema": json.loads(json.dumps(tool["input_schema"], sort_keys=True, ensure_ascii=False))}
-                for alias, tool in self.items()]
+        result = []
+        for alias, raw_tool in self.items():
+            tool = cast(dict, raw_tool)
+            result.append({"name": alias, "description": tool["name"] + ": " + tool.get("description", ""),
+                           "inputSchema": _stable_schema(tool["input_schema"])})
+        return result
+
+
+def _stable_schema(value):
+    if isinstance(value, dict):
+        return {key: _stable_schema(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        return [_stable_schema(item) for item in value]
+    return value
 
 
 def resolve_tool(registry, alias, arguments):
-    from jsonschema import SchemaError, ValidationError, validate
-    from referencing import Registry
-    from referencing.exceptions import Unresolvable
-
     if not isinstance(alias, str) or alias not in registry or not isinstance(arguments, dict):
         raise ValueError("Undeclared or forbidden tool")
     tool = registry[alias]
     try:
-        validate(arguments, tool["input_schema"], registry=Registry())
+        validate(arguments, tool["input_schema"], registry=_SCHEMA_REGISTRY)
     except (ValidationError, SchemaError, Unresolvable) as exc:
         raise ValueError("Tool input does not match the caller schema") from exc
     return tool
