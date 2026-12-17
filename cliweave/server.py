@@ -9,7 +9,7 @@ import secrets
 import time
 import uuid
 from collections import Counter, OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from types import SimpleNamespace
 
 from fastapi import FastAPI, Request
@@ -214,9 +214,19 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
 
     @asynccontextmanager
     async def lifespan(app):
+        policy_task = policy_stop = None
+        if store is not None:
+            from .policies import policy_interval, policy_scheduler
+            policy_stop = asyncio.Event()
+            policy_task = asyncio.create_task(policy_scheduler(store, policy_interval(), policy_stop))
         try:
             yield
         finally:
+            if policy_task is not None:
+                policy_stop.set()
+                policy_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await policy_task
             if store is not None:
                 await app.state.codex_signin.close()
             await asyncio.gather(*(remove(k, s) for k, (s, _) in list(sessions.items())))

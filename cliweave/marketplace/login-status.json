@@ -1,0 +1,10 @@
+{
+  "api_version": "1",
+  "id": "login-status",
+  "version": "1.0.0",
+  "name": "GPT login status",
+  "author": "CliWeave contributors",
+  "license": "MIT",
+  "description": "Read sanitized status from the local login machine. Does not submit credentials or start jobs.",
+  "hook": "onboarding"
+}

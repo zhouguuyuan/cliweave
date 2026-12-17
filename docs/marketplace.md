@@ -1,6 +1,32 @@
 # Build and publish a plugin
 
-A plugin is one readable JSON file. CliWeave evaluates its conditions locally. A `request` rule can reject a new session; a `usage` report selects aggregate records on demand. No third-party script, Python package, HTML, URL fetch or native command is involved. To embed a model backend in another application, see the separate [backend API](plugins.md).
+A plugin is one readable JSON file. CliWeave evaluates its conditions locally. A `request` rule can reject a new session; a `usage` report selects aggregate records on demand. Manifests cannot supply scripts, Python packages, HTML, URLs or native commands. Capability hooks enable specific built-in operations instead of evaluating conditions.
+
+## Capability plugins
+
+Install by catalog ID, then enable. Only one provider of each capability can be enabled. These manifests omit `when`; use `run`, not `test`.
+
+```sh
+cliweave plugin install egress-nodes
+cliweave plugin enable egress-nodes
+cliweave plugin run egress-nodes
+cliweave plugin install login-status
+cliweave plugin enable login-status
+cliweave plugin run login-status
+cliweave plugin install weekly-guard
+cliweave plugin enable weekly-guard
+cliweave plugin deploy weekly-guard ACCOUNT --features auth_review
+cliweave plugin deployments weekly-guard
+cliweave plugin undeploy weekly-guard ACCOUNT
+```
+
+- Network: manage nodes in Accounts. Disabling management preserves existing routing.
+- Onboarding: read only aggregate status from the local loopback service (default port 18765). Use official interactive sign-in separately.
+- Account policy: replace ACCOUNT with a registered Codex ID. Assign `auth_review` to flag an unconfirmed sign-in without deleting anything. Assign `auto_reset` alone or comma-separated with `auth_review` **only if you authorize irreversible credit use**. The server checks every 300 seconds by default. Running the plugin manually also executes the policy. Only known account-wide 10,080-minute windows strictly below 50% with a verified available credit qualify. A pending redemption blocks repeat automated attempts for that window; check native status after an interrupted request. After a successful managed Codex sign-in, an enabled account-policy plugin assigns both features to that account; failed, cancelled, expired, or unconfirmed sign-ins never do. Disable the plugin to pause all assignments; uninstall to remove them.
+
+## Rule plugins
+
+ To embed a model backend in another application, see the separate [backend API](plugins.md).
 
 ## Try the marketplace
 
@@ -73,7 +99,7 @@ Usage is grouped by account, alias and outcome (`success`, `failed`, `start_fail
 
 ## Management API
 
-Use the existing management key, never an inference key. Under `/v0/management/plugins`, `GET` lists bundled and installed manifests; `POST` accepts `{"id":"failed-turns"}` or `{"manifest":{...}}`. `PATCH /{id}` accepts `{"enabled":true,"version":"1.0.0"}` using the installed version. `POST /{id}/run` runs an enabled usage report. `DELETE /{id}` removes the installed snapshot. Requests cannot specify package URLs, commands or server file paths.
+Use the existing management key, never an inference key. Under `/v0/management/plugins`, `GET` lists bundled and installed manifests; `POST` accepts `{"id":"failed-turns"}` or `{"manifest":{...}}`. `PATCH /{id}` accepts `{"enabled":true,"version":"1.0.0"}` using the installed version. `POST /{id}/run` runs an enabled usage or account-policy action. `GET /{id}/report` reads the last account-policy report without running checks or consuming reset credits; before the first run it returns `{"ran":false,"report":null}`. `DELETE /{id}` removes the installed snapshot. Requests cannot specify package URLs, commands or server file paths. A successful managed Codex sign-in reports a separate `policy_deployment` result; authentication remains successful if policy assignment fails or the plugin is disabled.
 
 ## Design references
 

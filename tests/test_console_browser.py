@@ -61,12 +61,18 @@ def test_account_node_import_select_and_clear(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from playwright.sync_api import sync_playwright
 
+    from cliweave import market
     from cliweave.accounts import Store
     from cliweave.server import create_app
 
     monkeypatch.setattr('cliweave.management.subscription', lambda url: [
         {'name': label, 'type': 'http', 'server': 'example.invalid', 'port': 1234} for label in ('East', 'West')])
     store = Store(tmp_path)
+    market.install(store, {'manifest': {
+        'api_version': '1', 'id': 'browser-egress', 'version': '1.0.0', 'name': 'Browser egress',
+        'author': 'tests', 'license': 'MIT', 'description': 'Synthetic egress capability fixture.',
+        'hook': 'network'}})
+    market.configure(store, 'browser-egress', True)
     app = create_app(store=store, api_key='client', management_key='admin')
     with TestClient(app) as api, sync_playwright() as playwright:
         def respond(route):

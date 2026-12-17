@@ -17,6 +17,7 @@ def test_marketplace_browser(tmp_path):
 
     store = Store(tmp_path)
     store.add_account('synthetic', 'claude')
+    store.add_account('review-only', 'codex', str(tmp_path))
     store.route('example', 'synthetic', 'demo')
     store.record(store.select('example'), 'failed')
     app = create_app(store=store, api_key='client', management_key='admin')
@@ -40,6 +41,20 @@ def test_marketplace_browser(tmp_path):
         page.click('#tab-plugins')
         failed = page.locator('[data-plugin="failed-turns"]')
         failed.wait_for()
+        guard = page.locator('[data-plugin="weekly-guard"]')
+        guard.get_by_text('Install', exact=True).click()
+        guard.get_by_text('Enable', exact=True).click()
+        page.click('#confirm-submit')
+        guard.get_by_text('Assign accounts').click()
+        guard.get_by_text('review-only', exact=True).wait_for()
+        assert guard.locator('.plugin-deployment-row').count() == 1
+        guard.locator('input[value="auth_review"]').check()
+        guard.get_by_text('Save', exact=True).click()
+        page.get_by_text('review-only: policy deployment saved', exact=False).wait_for()
+        assert market.deployed(store, 'weekly-guard') == {'review-only': ['auth_review']}
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        guard.get_by_text('Disable', exact=True).click()
+        guard.get_by_text('Enable', exact=True).wait_for()
         page.fill('#plugin-search', 'failed turns')
         assert page.locator('.plugin-row').count() == 1
         failed.get_by_text('Install', exact=True).click()
