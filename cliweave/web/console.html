@@ -28,7 +28,8 @@ M1667 -210Q1648 -210 1633 -195Q1619 -180 1612 -153Q1636 -157 1651 -161Q1666 -165
         <button id="tab-accounts" aria-label="Accounts" title="Accounts" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="accounts" data-tab="accounts"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3a4 4 0 1 0 .01 0M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2"/></svg></span><span>Accounts</span></button>
         <button id="tab-routes" aria-label="Model routes" title="Model routes" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="routes" data-tab="routes"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 4v11q0 4 4 4h12m-4-4 4 4-4 4M4 10q0-4 5-4h11m-4-4 4 4-4 4"/></svg></span><span>Model routes</span></button>
         <button id="tab-usage" aria-label="Usage" title="Usage" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="usage" data-tab="usage"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 20V9m8 11V3m8 17v-7"/></svg></span><span>Usage</span></button>
-        <button id="tab-integrate" aria-label="Integration & plugins" title="Integration & plugins" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="integrate" data-tab="integrate"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 8 3 12l5 4m8-8 5 4-5 4m-3-11-2 14"/></svg></span><span>Integration & plugins</span></button>
+        <button id="tab-integrate" aria-label="Integration" title="Integration" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="integrate" data-tab="integrate"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 8 3 12l5 4m8-8 5 4-5 4m-3-11-2 14"/></svg></span><span>Integration</span></button>
+        <button id="tab-plugins" aria-label="Plugins" title="Plugin marketplace" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="plugins" data-tab="plugins"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M7 3v5m10-5v5M4 8h16v3a8 8 0 0 1-16 0zM12 19v4"/></svg></span><span>Plugins</span></button>
         <button id="tab-system" aria-label="System" title="System" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="system" data-tab="system"><span class="nav-icon" aria-hidden="true">⚙</span><span>System</span></button>
       </nav>
       <div class="topbar-actions">
@@ -178,6 +179,23 @@ cliweave front --client codex --model &lt;alias&gt; --cwd /path/to/project</pre>
             <article class="surface-panel integration-card"><h3>Plugins and standalone deployment</h3><div id="integration-capabilities" class="capability-list"><p class="empty-state">Connect to view backend details.</p></div></article>
             <article class="surface-panel integration-card boundary-card"><h3>Unsupported capabilities</h3><ul class="boundary-list"><li>WebSocket sessions</li><li>Multimodal input, including images, audio, and video</li><li>Provider password or token import</li><li>Hidden state migration across processes</li></ul></article>
           </div>
+        </section>
+
+        <section class="tab-panel" id="plugins" role="tabpanel" aria-labelledby="tab-plugins" hidden>
+          <div class="plugin-tools">
+            <input type="search" id="plugin-search" aria-label="Search plugins" placeholder="Search plugins, authors or aliases">
+            <select id="plugin-filter" aria-label="Filter plugins"><option value="all">All plugins</option><option value="installed">Installed</option><option value="request">Request rules</option><option value="usage">Usage reports</option></select>
+            <button type="button" class="button button-secondary" id="plugin-import" disabled>Import JSON</button>
+            <input type="file" id="plugin-file" accept=".json,application/json" hidden>
+          </div>
+          <div id="plugin-list"></div>
+          <details class="plugin-dev"><summary>Build and share a plugin</summary>
+            <p>Create a rule, edit its author and conditions, then test it offline. Import the JSON above to try it on this instance.</p>
+            <pre class="code-block">cliweave plugin init my-plugin
+cliweave plugin validate my-plugin.json
+cliweave plugin test my-plugin.json '{"max_tokens":9000}'</pre>
+            <p>Use <code>--hook usage</code> with <code>init</code> for a report. See <code>docs/marketplace.md</code> for the API and how to submit a plugin to the open-source catalog.</p>
+          </details>
         </section>
 
         <section class="tab-panel" id="system" role="tabpanel" aria-labelledby="tab-system" hidden>

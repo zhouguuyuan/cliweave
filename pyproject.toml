@@ -36,7 +36,7 @@ build-backend = "setuptools.build_meta"
 include = ["cliweave*"]
 
 [tool.setuptools.package-data]
-cliweave = ["web/*.html", "web/*.css", "web/*.js"]
+cliweave = ["web/*.html", "web/*.css", "web/*.js", "marketplace/*.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

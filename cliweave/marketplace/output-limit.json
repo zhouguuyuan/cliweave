@@ -1,0 +1,11 @@
+{
+  "api_version": "1",
+  "id": "output-limit",
+  "name": "Output request limit",
+  "version": "1.0.0",
+  "author": "CliWeave contributors",
+  "license": "MIT",
+  "description": "Reject new sessions requesting over 8,192 output tokens. This is not a spending cap.",
+  "hook": "request",
+  "when": {"max_tokens": {"exclusiveMinimum": 8192}}
+}

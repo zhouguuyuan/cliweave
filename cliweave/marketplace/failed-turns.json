@@ -1,0 +1,11 @@
+{
+  "api_version": "1",
+  "id": "failed-turns",
+  "name": "Failed turns",
+  "version": "1.0.0",
+  "author": "CliWeave contributors",
+  "license": "MIT",
+  "description": "Identify accounts and aliases with recorded startup or in-session failures.",
+  "hook": "usage",
+  "when": {"outcome": {"enum": ["start_failed", "failed"]}}
+}

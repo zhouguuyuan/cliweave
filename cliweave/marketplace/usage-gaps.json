@@ -1,0 +1,11 @@
+{
+  "api_version": "1",
+  "id": "usage-gaps",
+  "name": "Missing token reports",
+  "version": "1.0.0",
+  "author": "CliWeave contributors",
+  "license": "MIT",
+  "description": "Find successful calls grouped by account and alias where at least one token report is incomplete.",
+  "hook": "usage",
+  "when": {"outcome": {"const": "success"}, "incomplete_usage": {"const": true}}
+}

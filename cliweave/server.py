@@ -15,6 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
+from .accounts import PluginDenied
 from .bridge import (
     LIMIT,
     ClaudeBridgeSession,
@@ -243,7 +244,12 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
             factory = ClaudeBridgeSession
             if store is not None:
                 try:
-                    target = store.select(body["model"], required=required)
+                    target = store.select(body["model"], required=required, request_meta={
+                        "max_tokens": body["max_tokens"], "message_count": len(body["messages"]),
+                        "tool_count": len(tools), "stream": body.get("stream", False),
+                    })
+                except PluginDenied as exc:
+                    raise RequestError(403, "plugin_denied", f"Blocked by plugin {exc}; model not started") from exc
                 except ValueError as exc:
                     if required is not None:
                         raise RequestError(409, "history_target_unavailable", "原账号或模型已变更或不可用；历史未转发") from exc

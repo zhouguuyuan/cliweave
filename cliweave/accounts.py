@@ -54,6 +54,10 @@ class Target:
         return PROVIDERS[self.account.provider]
 
 
+class PluginDenied(Exception):
+    pass
+
+
 class Store:
     def __init__(self, home=None):
         self.home = Path(home or state_home()).expanduser().absolute()
@@ -90,6 +94,9 @@ class Store:
                     alias TEXT NOT NULL, account_id TEXT NOT NULL REFERENCES accounts(id),
                     model TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
                     uses INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(alias, account_id));
+                CREATE TABLE IF NOT EXISTS plugins(
+                    id TEXT PRIMARY KEY, source TEXT NOT NULL, manifest TEXT NOT NULL,
+                    hook TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS usage(
                     account_id TEXT NOT NULL, alias TEXT NOT NULL, outcome TEXT NOT NULL,
                     count INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -249,9 +256,13 @@ class Store:
         with self.db() as db:
             db.execute("DELETE FROM routes WHERE alias=? AND account_id=?", (alias, account_id))
 
-    def select(self, alias, *, required: Target | None = None):
+    def select(self, alias, *, required: Target | None = None, request_meta=None):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            if request_meta is not None:
+                from .market import blocked_by
+                if plugin_id := blocked_by(db, {'alias': alias, **request_meta}):
+                    raise PluginDenied(plugin_id)
             candidates = db.execute("""SELECT r.*,a.provider,a.directory,a.created,t.quota,t.cooldown_until,n.config FROM routes r
                 JOIN accounts a ON a.id=r.account_id LEFT JOIN account_settings s ON s.account_id=a.id
                 LEFT JOIN account_nodes b ON b.account_id=a.id LEFT JOIN nodes n ON n.id=b.node_id

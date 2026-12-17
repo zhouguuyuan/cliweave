@@ -62,8 +62,13 @@ def main(argv=None):
     add_commands(commands)
     from . import deploy
     deploy.add_commands(commands)
+    from . import plugin_cli
+    plugin_cli.add_commands(commands)
     args = parser.parse_args(arguments)
     try:
+        if args.command == 'plugin':
+            print(json.dumps(plugin_cli.run(args), ensure_ascii=False, indent=2))
+            return 0
         if args.command in {"account", "route", "front"}:
             from .account_cli import run
             return run(args)

@@ -7,7 +7,7 @@ A local protocol bridge for Claude Code, Codex, and Antigravity, with caller-own
 [![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 
-[Quick start](#quick-start) · [How it works](#how-it-works) · [Integration API](docs/plugins.md) · [Contributing](CONTRIBUTING.md)
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Plugin marketplace](docs/marketplace.md) · [Integration API](docs/plugins.md) · [Contributing](CONTRIBUTING.md)
 
 CliWeave connects compatible coding frontends and applications to locally installed, unmodified official CLIs. It exposes Anthropic Messages, OpenAI Responses, and Chat Completions interfaces for text and client-side tools, while the calling frontend continues to approve and execute its own tools.
 

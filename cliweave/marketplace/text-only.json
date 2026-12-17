@@ -1,0 +1,11 @@
+{
+  "api_version": "1",
+  "id": "text-only",
+  "name": "Text only",
+  "version": "1.0.0",
+  "author": "CliWeave contributors",
+  "license": "MIT",
+  "description": "Block new sessions declaring any tools, before a native client starts.",
+  "hook": "request",
+  "when": {"tool_count": {"minimum": 1}}
+}

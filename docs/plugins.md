@@ -1,5 +1,7 @@
 # Plugin integration
 
+To add behavior **to** CliWeave, use the [open-source plugin marketplace](marketplace.md). The API below is for embedding CliWeave **in another host**.
+
 CliWeave can run as a standalone loopback HTTP upstream or an in-process model backend. In-process use requires neither FastAPI, uvicorn, httpx, nor Orchestra. The base package depends only on protocol validation libraries and installed native clients.
 
 ## API 1 contract

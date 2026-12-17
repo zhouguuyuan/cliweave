@@ -9,6 +9,8 @@ const state = {
   usage: [],
   overview: null,
   capabilities: null,
+  plugins: [],
+  pluginGeneration: 0,
   activeTab: 'overview',
   accountFilters: { search: '', provider: 'all', status: 'all' },
   usageFilters: { search: '', outcome: 'all' },
@@ -713,6 +715,110 @@ function renderExample() {
   setText('#api-example', model ? `curl -sS '${$('#api-base').value}/responses' \\\n  -H "Authorization: Bearer $CLIWEAVE_KEY" \\\n  -H 'Content-Type: application/json' \\\n  -d '${payload}'` : 'Connect and add an enabled model route first.');
 }
 
+async function loadPlugins() {
+  const generation = ++state.pluginGeneration;
+  $('#plugin-import').disabled = !state.connected;
+  if (!state.connected) return renderPlugins();
+  const result = await api('/plugins');
+  if (generation !== state.pluginGeneration) return;
+  state.plugins = result.data;
+  renderPlugins();
+}
+
+async function changePlugin(path, method, body, message) {
+  await api(path, method, body);
+  statusMessage(message);
+  await loadPlugins();
+}
+
+async function importPlugin(file) {
+  if (!file) return;
+  if (file.size > 16384) throw new Error('Choose a JSON plugin file up to 16 KiB.');
+  const generation = state.connectionGeneration;
+  const manifest = JSON.parse(await file.text());
+  if (generation !== state.connectionGeneration) return;
+  if (!manifest?.id) throw new Error('Select a plugin manifest with an id.');
+  openConfirm({ title: 'Import local plugin?', label: 'Import',
+    message: `${manifest.id} from ${file.name}`,
+    warning: 'A newer version replaces a disabled local copy. Review the installed rule before enabling it.',
+    action: async () => {
+      $('#plugin-filter').value = 'installed';
+      $('#plugin-search').value = '';
+      await changePlugin('/plugins', 'POST', { manifest }, 'Imported. Review the rule before enabling it.');
+    },
+  });
+}
+
+function renderPlugins() {
+  const list = $('#plugin-list');
+  list.replaceChildren();
+  if (!state.connected) {
+    appendText(list, 'p', 'Connect with the management key to browse and manage plugins.', 'empty-state');
+    return;
+  }
+  const query = $('#plugin-search').value.trim().toLowerCase();
+  const filter = $('#plugin-filter').value;
+  for (const { manifest, source, installed, enabled, update } of state.plugins) {
+    const { id, name, description, author, license, hook, version } = manifest;
+    if (filter === 'installed' ? !installed : filter !== 'all' && filter !== hook) continue;
+    if (!JSON.stringify(manifest).toLowerCase().includes(query)) continue;
+    const path = `/plugins/${encodeURIComponent(id)}`;
+    const row = appendText(list, 'article', null, 'plugin-row');
+    row.dataset.plugin = id;
+    const info = appendText(row, 'div');
+    const title = appendText(info, 'div', null, 'plugin-title');
+    appendText(title, 'h3', name);
+    title.append(createTag(hook === 'request' ? 'Request rule' : 'Usage report'));
+    if (installed) title.append(createPill(enabled ? 'Enabled' : 'Disabled', enabled ? 'status-good' : ''));
+    appendText(info, 'p', description);
+    appendText(info, 'p', `${source === 'local' ? 'Local file' : 'Bundled'} · ${author} · v${version} · ${license}`, 'plugin-byline');
+    const details = appendText(info, 'details');
+    appendText(details, 'summary', 'View source');
+    appendText(details, 'pre', JSON.stringify(manifest, null, 2), 'code-block');
+    if (update) {
+      appendText(details, 'p', `Version ${update.version} available. Disable before updating.`);
+      appendText(details, 'pre', JSON.stringify(update, null, 2), 'code-block');
+    }
+    const actions = appendText(row, 'div', null, 'plugin-actions');
+    function action(label, callback, style = 'quiet') {
+      const button = appendText(actions, 'button', label, `button button-${style}`);
+      button.type = 'button';
+      button.addEventListener('click', () => run(callback, button));
+    }
+    if (!installed || update) {
+      if (enabled) appendText(actions, 'span', `Disable to update to ${update.version}`);
+      else action(installed ? `Update to ${update.version}` : 'Install', () =>
+        changePlugin('/plugins', 'POST', { id }, 'Installed. Review the rule before enabling it.'), 'secondary');
+    }
+    if (!installed) continue;
+    if (hook === 'usage' && enabled) {
+      action('Run report', async () => {
+        const { total, data } = await api(`${path}/run`, 'POST');
+        row.querySelector('.plugin-result')?.remove();
+        const result = appendText(row, 'div', null, 'plugin-result');
+        result.setAttribute('role', 'status');
+        appendText(result, 'strong', total ? `Showing ${data.length} of ${total} matching groups` : 'No matching usage records.');
+        if (total) {
+          const rows = appendText(result, 'ol');
+          data.forEach(r => appendText(rows, 'li', `${r.alias} via ${r.account_id}: ${r.outcome} × ${numberValue(r.count)}`));
+        }
+      }, 'primary');
+    }
+    const toggle = () => changePlugin(path, 'PATCH', { version, enabled: !enabled }, enabled ? 'Plugin disabled.' : 'Plugin enabled.');
+    action(enabled ? 'Disable' : 'Enable', () => {
+      if (enabled || hook === 'usage') return toggle();
+      openConfirm({ title: 'Enable request rule?', message: `${name} (${id})`,
+        warning: `New sessions matching all of these conditions will be rejected on every API: ${JSON.stringify(manifest.when)}`,
+        label: 'Enable', action: toggle });
+    }, enabled ? 'quiet' : 'primary');
+    action('Uninstall', () => openConfirm({ title: 'Uninstall plugin?', message: `${name} (${id})`,
+      warning: 'This removes the installed rule. Accounts, routes and usage records are kept.', label: 'Uninstall',
+      action: () => changePlugin(path, 'DELETE', undefined, 'Plugin uninstalled.'),
+    }), 'danger');
+  }
+  if (!list.children.length) appendText(list, 'p', 'No matches. Try another search or choose All plugins.', 'empty-state');
+}
+
 function renderAll() {
   renderOverview();
   renderAccounts();
@@ -721,6 +827,7 @@ function renderAll() {
   renderUsage();
   renderIntegration();
   if (state.activeTab === 'system') void loadSystem();
+  if (state.activeTab === 'plugins') void run(loadPlugins);
 }
 
 function updateOutcomeOptions() {
@@ -777,6 +884,13 @@ function clearLocalState() {
   $('#usage-outcome-filter').value = 'all';
   state.overview = null;
   state.capabilities = null;
+  state.plugins = [];
+  state.pendingConfirm = null;
+  closeModal('confirm-modal');
+  $('#plugin-search').value = '';
+  $('#plugin-filter').value = 'all';
+  $('#plugin-list').replaceChildren();
+  $('#plugin-import').disabled = true;
   state.selectedAccounts.clear();
   $('#management-key').value = '';
   setConnection(false);
@@ -1297,15 +1411,25 @@ function switchTab(tab) {
     accounts: ['Accounts', 'Register, check, and schedule native accounts without moving provider credentials.'],
     routes: ['Model routes', 'Connect stable aliases to registered accounts and native models.'],
     usage: ['Usage', 'View server-side aggregates of call outcomes and reported usage.'],
-    integrate: ['Integration & plugins', 'View protocol endpoints for this origin and standalone deployment boundaries.'],
+    integrate: ['Integration', 'View protocol endpoints for this origin and standalone deployment boundaries.'],
+    plugins: ['Plugin marketplace', 'Install open-source rules and reports locally. Plugins start disabled. No scripts run or data leaves this instance.'],
     system: ['System', 'Check service status and copy maintenance commands.'],
   };
   if (tab === 'system') void loadSystem();
+  if (tab === 'plugins') void run(loadPlugins);
   setText('#page-title', titles[tab][0]);
   setText('#page-description', titles[tab][1]);
 }
 
 function bindEvents() {
+  $('#plugin-search').addEventListener('input', renderPlugins);
+  $('#plugin-filter').addEventListener('change', renderPlugins);
+  $('#plugin-import').addEventListener('click', () => $('#plugin-file').click());
+  $('#plugin-file').addEventListener('change', event => {
+    const file = event.target.files[0];
+    event.target.value = '';
+    void run(() => importPlugin(file));
+  });
   $('.wordmark').addEventListener('click', event => {
     event.preventDefault();
     switchTab('overview');

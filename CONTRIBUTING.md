@@ -8,6 +8,8 @@ For a bug, include your OS, Python and official CLI versions, sanitized steps, e
 
 For a new backend or a protocol change, open an issue describing the consumer, the required behavior, and its permission boundary before implementing a large change. A suggested task in the [community guide](docs/community.md) is a starting point, not an assigned issue or a release commitment.
 
+For a marketplace plugin, start with [Build and publish a plugin](docs/marketplace.md). Submit the JSON source and synthetic matching and non-matching examples. No backend package or install script is needed.
+
 ## Local setup
 
 Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/):

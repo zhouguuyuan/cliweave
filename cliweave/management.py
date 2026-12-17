@@ -183,7 +183,7 @@ def install_management(app, store, error):
             if not isinstance(value, dict):
                 raise TypeError("Management request must be an object")
             return value
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, RecursionError) as exc:
             raise error(400, "invalid_request_error", "Management request must be a JSON object") from exc
 
     def mutate(function, *args):
@@ -355,6 +355,31 @@ def install_management(app, store, error):
     async def unroute(alias: str, account_id: str):
         mutate(store.unroute, alias, account_id)
         return {"removed": True}
+
+    from . import market
+
+    @app.get('/v0/management/plugins')
+    def plugin_list():
+        return {'data': mutate(market.listing, store)}
+
+    @app.post('/v0/management/plugins')
+    async def plugin_install(request: Request):
+        return mutate(market.install, store, await body(request))
+
+    @app.patch('/v0/management/plugins/{plugin_id}')
+    async def plugin_configure(plugin_id: str, request: Request):
+        row = await body(request)
+        if set(row) != {'enabled', 'version'} or not isinstance(row['version'], str):
+            raise error(400, 'invalid_request_error', 'Specify enabled and the installed version')
+        return mutate(market.configure, store, plugin_id, row['enabled'], row['version'])
+
+    @app.delete('/v0/management/plugins/{plugin_id}')
+    def plugin_remove(plugin_id: str):
+        return mutate(market.uninstall, store, plugin_id)
+
+    @app.post('/v0/management/plugins/{plugin_id}/run')
+    def plugin_run(plugin_id: str):
+        return mutate(market.report, store, plugin_id)
 
     @app.get("/v0/management/usage")
     async def usage():
