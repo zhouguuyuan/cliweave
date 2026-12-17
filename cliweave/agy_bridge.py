@@ -76,7 +76,7 @@ class AgyBridgeSession(RPCBridgeSession):
                 else:
                     servers = [{"name": "cliweave", "command": sys.executable,
                                 "args": ["-I", self.relay_script(), path], "env": []}]
-            session = await self.request("session/new", {"cwd": self._tmp.name, "mcpServers": servers})
+            session = await self.request("session/new", {"cwd": self.cwd, "mcpServers": servers})
             self._session = session["sessionId"]
             await self.select_model(session)
             self._spawn(self._prompt(prompt))
