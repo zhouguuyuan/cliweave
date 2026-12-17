@@ -29,6 +29,21 @@ def _public_status(result: dict) -> dict:
                 "message": "Native Codex ChatGPT authentication is unconfirmed; sign in explicitly. API keys will not be used as a fallback"}})}
 
 
+class DeactivatedAccount(ValueError):
+    """Only explicit native account deactivation, never a generic auth failure."""
+
+
+def _rpc_error(error):
+    if isinstance(error, dict):
+        data = error.get('data')
+        if isinstance(data, dict):
+            nested = data.get('error')
+            if data.get('code') == 'account_deactivated' or (
+                    isinstance(nested, dict) and nested.get('code') == 'account_deactivated'):
+                return DeactivatedAccount('account_deactivated')
+    return ValueError('Official client rejected the authentication request')
+
+
 class CodexRPC:
     """Private stdio connection consuming only this process protocol; arbitrary RPC and commands are not exposed to HTTP callers."""
     def __init__(self, session, account=None):
@@ -85,7 +100,7 @@ class CodexRPC:
                     if not future.done():
                         result = row.get("result")
                         if "error" in row or not isinstance(result, dict):
-                            future.set_exception(ValueError("Official client rejected the authentication request"))
+                            future.set_exception(_rpc_error(row.get("error")))
                         else:
                             future.set_result(result)
                 elif row.get("method") == "account/login/completed":
@@ -147,7 +162,8 @@ class _Login:
 
 
 class CodexAuth:
-    def __init__(self, timeout=300):
+    def __init__(self, timeout=300, on_authenticated=None):
+        self.on_authenticated = on_authenticated
         self.timeout = timeout
         self.sessions: dict[str, _Login] = {}
         self.lock = asyncio.Lock()
@@ -240,6 +256,8 @@ class CodexAuth:
                     return
                 row.authentication_status = status["authentication_status"]
                 row.phase = "authenticated" if status["status"] == "authenticated" else "failed"
+                if row.phase == "authenticated" and self.on_authenticated and row.rpc.account:
+                    self.on_authenticated(row.rpc.account)
                 if row.phase == "failed":
                     row.error = "Official client did not confirm native ChatGPT authentication"
                 return

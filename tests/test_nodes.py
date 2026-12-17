@@ -24,6 +24,9 @@ proxies:
 
 def test_node_import_and_binding(tmp_path, monkeypatch):
     store = Store(tmp_path)
+    from cliweave import market
+    market.install(store, {'id': 'clash-egress'})
+    market.configure(store, 'clash-egress', True)
     app = create_app(store=store, api_key='client', management_key='admin')
     monkeypatch.setattr(nodes, '_binary', lambda: 'mihomo')
     monkeypatch.setattr(nodes, '_download', lambda url: SAMPLE)
@@ -102,6 +105,9 @@ def test_fake_ip_uses_loopback_proxy_with_tls_hostname(monkeypatch):
 
 def test_unavailable_node_never_inherits_global_proxy(tmp_path, monkeypatch):
     store = Store(tmp_path)
+    from cliweave import market
+    market.install(store, {'id': 'clash-egress'})
+    market.configure(store, 'clash-egress', True)
     east, _ = store.import_nodes(nodes.parse_nodes(SAMPLE))
     account = store.add_account('one', 'agy', node_id=east['id'])
     default = store.add_account('two', 'claude')
@@ -139,6 +145,9 @@ conn.close()
     monkeypatch.setenv('NO_PROXY', '*')
     monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
     store = Store(tmp_path / 'registry')
+    from cliweave import market
+    market.install(store, {'id': 'clash-egress'})
+    market.configure(store, 'clash-egress', True)
     observations = []
 
     async def accept(provider, reader, writer):

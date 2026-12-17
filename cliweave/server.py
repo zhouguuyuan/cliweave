@@ -214,10 +214,15 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
 
     @asynccontextmanager
     async def lifespan(app):
+        if store is not None:
+            from .account_policy import monitor
+            policy_task = asyncio.create_task(monitor(store, app.state.policy_busy))
         try:
             yield
         finally:
             if store is not None:
+                policy_task.cancel()
+                await asyncio.gather(policy_task, return_exceptions=True)
                 await app.state.codex_signin.close()
             await asyncio.gather(*(remove(k, s) for k, (s, _) in list(sessions.items())))
 

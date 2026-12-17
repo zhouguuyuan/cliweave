@@ -107,7 +107,17 @@ def install_management(app, store, error):
     except PackageNotFoundError:
         plugins = []  # An uninstalled source tree has no entry point for host discovery.
     check_lock = asyncio.Semaphore(1)
-    signin = CodexAuth()
+    from . import account_policy, market
+
+    def enabled_plugins():
+        with store.db() as db:
+            return market.account_plugins(db)
+
+    def require_enabled(plugin):
+        if not enabled_plugins()[plugin]:
+            raise error(409, 'plugin_disabled', f'Install and enable {plugin} in Plugins first.')
+
+    signin = CodexAuth(on_authenticated=lambda account: account_policy.login_complete(store, account))
     app.state.codex_signin = signin
     owner = None
 
@@ -119,6 +129,8 @@ def install_management(app, store, error):
     def pending():
         return signin.lock.locked() or any(s.phase == 'waiting' for s in signin.sessions.values())
 
+    app.state.policy_busy = lambda account_id: owner == account_id and pending()
+
     def require_idle(ids):
         if owner in ids and pending():
             raise error(409, 'login_pending', 'Finish or cancel sign-in before changing this account.')
@@ -126,6 +138,7 @@ def install_management(app, store, error):
     @app.post('/v0/management/accounts/{account_id}/login')
     async def start_signin(account_id: str, request: Request):
         nonlocal owner
+        require_enabled("gpt-login")
         if await body(request):
             raise error(400, 'invalid_request_error', 'Send an empty JSON object. Credentials are not accepted.')
         account = mutate(store.account, account_id)
@@ -203,6 +216,7 @@ def install_management(app, store, error):
         row = await body(request)
         if set(row) != {"url"}:
             raise error(400, "invalid_request_error", "Supply only the HTTPS subscription URL")
+        require_enabled('clash-egress')
         if import_lock.locked():
             raise error(409, "import_pending", "A subscription import is already running")
         async with import_lock:
@@ -210,7 +224,7 @@ def install_management(app, store, error):
                 entries = await asyncio.to_thread(subscription, row["url"])
             except ValueError as exc:
                 raise error(400, "invalid_subscription", str(exc)) from exc
-            return {"data": store.import_nodes(entries)}
+            return {"data": mutate(store.import_nodes, entries)}
 
     @app.delete("/v0/management/nodes/{node_id}")
     async def remove_node(node_id: str):
@@ -220,11 +234,14 @@ def install_management(app, store, error):
     @app.get("/v0/management/accounts")
     async def accounts():
         data = store.accounts()
+        plugins = enabled_plugins()
         for row in data:
+            if row['provider'] == 'codex' and row['quota']:
+                row['quota']['provider_reset_supported'] = plugins['account-policy'] and row['enabled']
             row['managed_codex'] = managed_profile(row['provider'], row['id'], row['directory'])
             if row['id'] == owner:
                 row['pending_login'] = next((s.id for s in signin.sessions.values() if s.phase == 'waiting'), None)
-        return {"data": data}
+        return {"data": data, "account_plugins": plugins}
 
     @app.post("/v0/management/accounts")
     async def add(request: Request):
@@ -309,7 +326,26 @@ def install_management(app, store, error):
             value = snapshot("native", status="error", error=code,
                              message="Native client rejected the region/eligibility check for this account; the restriction was not bypassed" if code == "native_eligibility_denied"
                              else "Native quota query failed; no inference submitted, credentials read, or account switch performed")
-        return store.save_quota(account_id, value)
+        saved = store.save_quota(account_id, value, registered_at=account.registered_at)
+        if account.provider == 'codex':
+            saved['provider_reset_supported'] = enabled_plugins()['account-policy'] and account.enabled
+        return saved
+
+    @app.post("/v0/management/accounts/{account_id}/reset")
+    async def reset_credit(account_id: str, request: Request):
+        require_enabled('account-policy')
+        data = await body(request)
+        if set(data) != {'confirm'} or data['confirm'] is not True:
+            raise error(400, 'confirmation_required', 'Confirm using an earned reset credit.')
+        require_idle([account_id])
+        account = mutate(store.account, account_id)
+        try:
+            async with asyncio.timeout(75):
+                return await account_policy.refresh(store, account, manual=True)
+        except TimeoutError as exc:
+            raise error(504, 'outcome_unknown', 'Check current credits before trying again.') from exc
+        except ValueError as exc:
+            raise error(409, 'reset_unavailable', str(exc)) from exc
 
     @app.get("/v0/management/overview")
     async def overview():
@@ -322,7 +358,7 @@ def install_management(app, store, error):
                 "failed_rounds": sum(r["count"] for r in records if r["outcome"] not in {"success", "tool_use"}),
                 "usage_known_rounds": sum(r["known_usage_count"] for r in records),
                 "input_tokens": sum(r["input_tokens"] for r in records), "output_tokens": sum(r["output_tokens"] for r in records),
-                "provider_quota_reset_supported": False}
+                "provider_quota_reset_supported": enabled_plugins()['account-policy']}
 
     @app.get("/v0/management/system")
     async def system():
@@ -356,8 +392,6 @@ def install_management(app, store, error):
         mutate(store.unroute, alias, account_id)
         return {"removed": True}
 
-    from . import market
-
     @app.get('/v0/management/plugins')
     def plugin_list():
         return {'data': mutate(market.listing, store)}
@@ -389,15 +423,15 @@ def install_management(app, store, error):
     @app.get("/v0/management/capabilities")
     async def capabilities():
         return {"backends": ["claude", "codex", "agy"], "protocols": ["messages", "responses", "chat.completions"],
-                "managed_sign_in": {"codex": "official_browser"},
+                "managed_sign_in": {"codex": "official_browser"} if enabled_plugins()['gpt-login'] else {},
                 "client_tools": True, "custom_tools": "Responses supports plain-text input only; grammar requests are rejected before startup",
                 "native_sampling_controls": False, "strict_tool_generation": False,
                 "custom_grammar": False, "async_tool_results": False, "merged_readonly_question": True,
                 "multimodal": False, "previous_response_id": True, "response_history_storage": "bounded_memory_visible_only", "websocket": False,
                 "supports_websocket": False, "supports_multimodal": False, "independent_deployment": True,
                 "plugins": plugins, "plugin_api_version": "1",
-                "features": ["Bulk account management", "Native quota observations and reset times", "Local-only state reset", "Faithful SSE deltas and cache usage", "Read-only side-question isolation"],
-                "provider_quota_reset_supported": False,
+                "features": ["Bulk account management", "Native quota observations and reset times", "Local state reset", "Optional Codex reset credits", "Faithful SSE deltas and cache usage", "Read-only side-question isolation"],
+                "provider_quota_reset_supported": enabled_plugins()['account-policy'],
                 "quota_sources": {"codex": "account/rateLimits/read", "claude": "native rate_limit_event", "agy": "native usage (default profile only)"},
                 "account_failover_after_start": False, "credentials": "native_client_owned",
                 "max_tokens": {"claude": "native_cli_setting", "codex": "instruction_hint", "agy": "instruction_hint"},

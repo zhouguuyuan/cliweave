@@ -10,6 +10,7 @@ const state = {
   overview: null,
   capabilities: null,
   plugins: [],
+  accountPlugins: {},
   pluginGeneration: 0,
   activeTab: 'overview',
   accountFilters: { search: '', provider: 'all', status: 'all' },
@@ -295,6 +296,12 @@ function renderAccountCard(account) {
     appendText(line, 'dd', value);
     detailList.append(line);
   });
+  if (isNumber(account.quota?.reset_credits_available)) appendText(details, 'p', 'Earned reset credits: ' + account.quota.reset_credits_available);
+  if (state.accountPlugins['account-policy'] && account.provider === 'codex') {
+    if (account.enabled) actions.append(createActionButton('Use reset credit', 'reset-credit', account.id));
+    if (account.policy) appendText(details, 'p', 'Auto reset: ' + (account.policy.auto_reset ? 'on' : 'off') +
+      ' · Remove on deactivation: ' + (account.policy.remove_invalid ? 'on' : 'off') + ' · Last check: ' + (account.policy.last_result || 'pending'));
+  }
   details.append(detailList, renderQuota(account.quota));
   card.append(details);
   return card;
@@ -728,7 +735,7 @@ async function loadPlugins() {
 async function changePlugin(path, method, body, message) {
   await api(path, method, body);
   statusMessage(message);
-  await loadPlugins();
+  await loadData();
 }
 
 async function importPlugin(file) {
@@ -768,7 +775,7 @@ function renderPlugins() {
     const info = appendText(row, 'div');
     const title = appendText(info, 'div', null, 'plugin-title');
     appendText(title, 'h3', name);
-    title.append(createTag(hook === 'request' ? 'Request rule' : 'Usage report'));
+    title.append(createTag(hook === 'request' ? 'Request rule' : hook === 'account' ? 'Account plugin' : 'Usage report'));
     if (installed) title.append(createPill(enabled ? 'Enabled' : 'Disabled', enabled ? 'status-good' : ''));
     appendText(info, 'p', description);
     appendText(info, 'p', `${source === 'local' ? 'Local file' : 'Bundled'} · ${author} · v${version} · ${license}`, 'plugin-byline');
@@ -807,12 +814,14 @@ function renderPlugins() {
     const toggle = () => changePlugin(path, 'PATCH', { version, enabled: !enabled }, enabled ? 'Plugin disabled.' : 'Plugin enabled.');
     action(enabled ? 'Disable' : 'Enable', () => {
       if (enabled || hook === 'usage') return toggle();
+      if (hook === 'account') return openConfirm({ title: 'Enable account plugin?', message: name,
+        warning: description, label: 'Enable', action: toggle });
       openConfirm({ title: 'Enable request rule?', message: `${name} (${id})`,
         warning: `New sessions matching all of these conditions will be rejected on every API: ${JSON.stringify(manifest.when)}`,
         label: 'Enable', action: toggle });
     }, enabled ? 'quiet' : 'primary');
     action('Uninstall', () => openConfirm({ title: 'Uninstall plugin?', message: `${name} (${id})`,
-      warning: 'This removes the installed rule. Accounts, routes and usage records are kept.', label: 'Uninstall',
+      warning: id === 'account-policy' ? 'Policy assignments are deleted. Accounts and routes remain.' : 'Accounts, routes and usage records are kept.', label: 'Uninstall',
       action: () => changePlugin(path, 'DELETE', undefined, 'Plugin uninstalled.'),
     }), 'danger');
   }
@@ -855,6 +864,8 @@ async function loadData() {
     api('/usage'),
     api('/capabilities'),
   ]);
+  state.accountPlugins = accounts.account_plugins ?? {};
+  $('#add-chatgpt').hidden = state.accountPlugins['gpt-login'] === false;
   state.overview = overview;
   state.accounts = Array.isArray(accounts.data) ? accounts.data : [];
   state.routes = Array.isArray(routes.data) ? routes.data : [];
@@ -913,7 +924,7 @@ function closeModal(id) {
 }
 
 function canSignIn(account) {
-  return account.managed_codex && account.authentication !== 'authenticated' && !state.routes.some(r => r.account_id === account.id);
+  return state.accountPlugins['gpt-login'] !== false && account.managed_codex && account.authentication !== 'authenticated' && !state.routes.some(r => r.account_id === account.id);
 }
 
 let signIn = null;
@@ -929,6 +940,7 @@ function clearSignIn() {
 
 function showSignIn(account) {
   clearSignIn();
+  $('#signin-policy').hidden = !state.accountPlugins['account-policy'] || Boolean(account?.policy);
   $('#signin-form').hidden = Boolean(account);
   $('#signin-progress').hidden = !account;
   $('#signin-id').value = '';
@@ -1055,7 +1067,13 @@ function fillAccountForm(account) {
   $('#account-form-error').textContent = '';
   openModal('account-modal');
   (account ? select : $('#account-id')).focus();
-  loadAccountNodes(nodeGeneration);
+  const egress = state.accountPlugins['clash-egress'] !== false;
+  $('.node-subscription-tools').hidden = !egress;
+  select.closest('label').hidden = !egress && !account?.node_id;
+  if (egress) loadAccountNodes(nodeGeneration);
+  $('#account-policy').hidden = !state.accountPlugins['account-policy'] || account?.provider !== 'codex';
+  $('#policy-reset').checked = Boolean(account?.policy?.auto_reset);
+  $('#policy-remove').checked = Boolean(account?.policy?.remove_invalid);
 }
 
 async function loadAccountNodes(generation) {
@@ -1153,6 +1171,10 @@ async function submitAccountForm(event) {
     if (state.editingAccountId) {
       const account = state.accounts.find(item => item.id === state.editingAccountId);
       const patch = accountPatchFromForm(form);
+      if (!$('#account-policy').hidden) {
+        const policy = {auto_reset: $('#policy-reset').checked, remove_invalid: $('#policy-remove').checked};
+        if (Object.keys(policy).some(k => policy[k] !== Boolean(account?.policy?.[k]))) patch.policy = policy;
+      }
       const selectedNodeId = $('#account-node-id').value || null;
       if (String(account?.node_id ?? '') !== String(selectedNodeId ?? '')) patch.node_id = selectedNodeId;
       await api(`/accounts/${encodeURIComponent(state.editingAccountId)}`, 'PATCH', patch);
@@ -1359,6 +1381,13 @@ function accountAction(action, id) {
     if (canSignIn(account) || account.pending_login) showSignIn(account);
     else statusMessage(`Run cliweave account login ${id} in a terminal. To add a different ChatGPT account, use Add ChatGPT account.`);
   }
+  if (action === 'reset-credit') openConfirm({ title: 'Use an earned reset credit?', message: id,
+    warning: 'This can spend one provider credit now, regardless of the weekly percentage. It cannot be undone.',
+    label: 'Use credit', action: async () => {
+      const result = await api('/accounts/' + encodeURIComponent(id) + '/reset', 'POST', {confirm: true});
+      await loadData();
+      statusMessage(id + ': ' + result.outcome);
+    }});
   if (action === 'reset-state') openConfirm({ title: 'Clear local state', message: `Clear local errors, cooldowns, and route rotation counters for account ${id}?`, warning: 'Provider quotas are not reset and disabled accounts remain disabled.', action: async () => {
     await api('/accounts/bulk', 'POST', { ids: [id], action: 'reset_state' });
     await loadData();
@@ -1412,7 +1441,7 @@ function switchTab(tab) {
     routes: ['Model routes', 'Connect stable aliases to registered accounts and native models.'],
     usage: ['Usage', 'View server-side aggregates of call outcomes and reported usage.'],
     integrate: ['Integration', 'View protocol endpoints for this origin and standalone deployment boundaries.'],
-    plugins: ['Plugin marketplace', 'Install open-source rules and reports locally. Plugins start disabled. No scripts run or data leaves this instance.'],
+    plugins: ['Plugin marketplace', 'Install local rules, reports and account integrations. Plugins start disabled. Review account actions before enabling.'],
     system: ['System', 'Check service status and copy maintenance commands.'],
   };
   if (tab === 'system') void loadSystem();

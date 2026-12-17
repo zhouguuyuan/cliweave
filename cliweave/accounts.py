@@ -36,6 +36,8 @@ class Account:
     enabled: bool = True
     node_config: str | None = field(default=None, repr=False, compare=False)
 
+    registered_at: float = field(default=0, compare=False)
+
     @property
     def environment(self):
         if not self.directory:
@@ -109,6 +111,13 @@ class Store:
                 CREATE TABLE IF NOT EXISTS plugins(
                     id TEXT PRIMARY KEY, source TEXT NOT NULL, manifest TEXT NOT NULL,
                     hook TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS account_policies(
+                    account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                    auto_reset INTEGER NOT NULL DEFAULT 0, remove_invalid INTEGER NOT NULL DEFAULT 0,
+                    last_result TEXT);
+                CREATE TABLE IF NOT EXISTS reset_attempts(
+                    account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                    deadline REAL NOT NULL, attempt TEXT NOT NULL, started REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS usage(
                     account_id TEXT NOT NULL, alias TEXT NOT NULL, outcome TEXT NOT NULL,
                     count INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -152,7 +161,10 @@ class Store:
             return [dict(row) for row in db.execute("SELECT id,name FROM nodes ORDER BY rowid")]
 
     def import_nodes(self, nodes):
+        from .market import require_plugin
         with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            require_plugin(db, 'clash-egress')
             result = []
             for node in nodes:
                 config = json.dumps(node, sort_keys=True, ensure_ascii=False, allow_nan=False)
@@ -174,6 +186,8 @@ class Store:
         if node_id is None:
             db.execute("DELETE FROM account_nodes WHERE account_id=?", (account_id,))
             return
+        from .market import require_plugin
+        require_plugin(db, 'clash-egress')
         identifier(node_id)
         if not db.execute("SELECT 1 FROM nodes WHERE id=?", (node_id,)).fetchone():
             raise ValueError("Node does not exist; refresh the node list")
@@ -209,13 +223,15 @@ class Store:
                 WHERE a.id=?""", (account_id,)).fetchone()
         if row is None:
             raise ValueError("Account does not exist")
-        return Account(row["id"], row["provider"], row["directory"], bool(row["enabled"]), row["config"])
+        return Account(row["id"], row["provider"], row["directory"], bool(row["enabled"]), row["config"], row["created"])
 
     def accounts(self):
         with self.db() as db:
             rows = db.execute("""SELECT a.*,s.label,s.tags,s.priority,s.weight,t.auth,t.auth_checked,t.quota,
+                p.auto_reset,p.remove_invalid,p.last_result,
                 t.cooldown_until,t.last_error_code,t.last_error_at,t.last_success_at,n.id AS node_id,n.name AS node_name FROM accounts a
                 LEFT JOIN account_nodes b ON b.account_id=a.id LEFT JOIN nodes n ON n.id=b.node_id
+                LEFT JOIN account_policies p ON p.account_id=a.id
                 LEFT JOIN account_settings s ON s.account_id=a.id LEFT JOIN account_state t ON t.account_id=a.id
                 ORDER BY a.created,a.id""").fetchall()
         result = []
@@ -223,6 +239,9 @@ class Store:
             value = dict(row)
             value.update(enabled=bool(value["enabled"]), label=value["label"] or value["id"],
                          tags=json.loads(value["tags"] or "[]"), priority=value["priority"] or 0, weight=value["weight"] or 1)
+            auto, remove, last_result = (value.pop(k) for k in ("auto_reset", "remove_invalid", "last_result"))
+            if auto is not None:
+                value["policy"] = {"auto_reset": bool(auto), "remove_invalid": bool(remove), "last_result": last_result}
             auth = json.loads(value.pop("auth") or "{}")
             value["authentication"] = auth.get("status", "unknown") if time.time() - (value["auth_checked"] or 0) <= 300 else "unknown"
             value["quota"] = json.loads(value["quota"] or "null")
@@ -349,8 +368,8 @@ class Store:
 
     def configure_account(self, account_id, changes):
         self.account(account_id)
-        if not isinstance(changes, dict) or set(changes) - {"label", "tags", "priority", "weight", "enabled", "node_id"}:
-            raise ValueError("Account fields are limited to label, tags, priority, weight, enabled, and node_id")
+        if not isinstance(changes, dict) or set(changes) - {"label", "tags", "priority", "weight", "enabled", "node_id", "policy"}:
+            raise ValueError("Account fields are limited to label, tags, priority, weight, enabled, node_id, and policy")
         if "label" in changes and (not isinstance(changes["label"], str) or not 0 <= len(changes["label"]) <= 120):
             raise ValueError("label must be text of at most 120 characters; leave blank to use the account ID")
         if "tags" in changes and (not isinstance(changes["tags"], list) or len(changes["tags"]) > 16
@@ -364,7 +383,10 @@ class Store:
         with self.db() as db:
             db.execute("INSERT OR IGNORE INTO account_settings(account_id) VALUES(?)", (account_id,))
             for key, value in changes.items():
-                if key == "node_id":
+                if key == "policy":
+                    from .account_policy import assign
+                    assign(db, account_id, value)
+                elif key == "node_id":
                     self._bind_node(db, account_id, value)
                 elif key == "enabled":
                     db.execute("UPDATE accounts SET enabled=? WHERE id=?", (int(value), account_id))
@@ -379,9 +401,12 @@ class Store:
             db.execute("""INSERT INTO account_state(account_id,auth,auth_checked) VALUES(?,?,?) ON CONFLICT(account_id)
                 DO UPDATE SET auth=excluded.auth,auth_checked=excluded.auth_checked""", (account_id, json.dumps(safe), time.time()))
 
-    def save_quota(self, account_id, value):
-        self.account(account_id)
+    def save_quota(self, account_id, value, *, registered_at=None):
         with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT created FROM accounts WHERE id=?", (account_id,)).fetchone()
+            if not row or (registered_at is not None and row[0] != registered_at):
+                raise ValueError("Account registration changed")
             old = db.execute("SELECT quota FROM account_state WHERE account_id=?", (account_id,)).fetchone()
             previous = json.loads(old[0] or "null") if old else None
             if previous and previous.get("ordinary_usage_allowed") is False and value.get("ordinary_usage_allowed") is None:

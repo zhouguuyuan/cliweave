@@ -67,6 +67,9 @@ def test_account_node_import_select_and_clear(tmp_path, monkeypatch):
     monkeypatch.setattr('cliweave.management.subscription', lambda url: [
         {'name': label, 'type': 'http', 'server': 'example.invalid', 'port': 1234} for label in ('East', 'West')])
     store = Store(tmp_path)
+    from cliweave import market
+    market.install(store, {'id': 'clash-egress'})
+    market.configure(store, 'clash-egress', True)
     app = create_app(store=store, api_key='client', management_key='admin')
     with TestClient(app) as api, sync_playwright() as playwright:
         def respond(route):

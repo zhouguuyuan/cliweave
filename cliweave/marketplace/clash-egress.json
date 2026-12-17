@@ -1,0 +1,15 @@
+{
+  "id": "clash-egress",
+  "name": "Clash egress",
+  "version": "1.0.0",
+  "api_version": "1",
+  "license": "MIT",
+  "author": "praxelll",
+  "description": "Import one trusted Clash subscription and assign different nodes to individual accounts. Disabling prevents new imports and bindings; existing bindings remain in force.",
+  "hook": "account",
+  "when": {
+    "operation": {
+      "const": "bind_node"
+    }
+  }
+}

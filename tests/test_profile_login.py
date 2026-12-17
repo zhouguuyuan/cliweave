@@ -56,6 +56,9 @@ for line in sys.stdin:
     monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
     monkeypatch.setenv('OPENAI_API_KEY', 'must-not-be-forwarded')
     store = Store(tmp_path / 'registry')
+    from cliweave import market
+    market.install(store, {'id': 'gpt-login'})
+    market.configure(store, 'gpt-login', True)
     store.add_account('local', 'codex')
     store.add_account('external', 'codex', str(tmp_path))
     return create_app(store=store, api_key='inference', management_key='admin')
@@ -75,6 +78,9 @@ async def register(c, name):
 def test_managed_login_and_quota(gateway, name):
     async def run():
         async with gateway.router.lifespan_context(gateway), client(gateway) as c:
+            from cliweave import market
+            market.install(gateway.state.store, {'id': 'account-policy'})
+            market.configure(gateway.state.store, 'account-policy', True)
             start = await register(c, name)
             reply = await c.post(start, json={})
             if name == 'bad':
@@ -89,6 +95,7 @@ def test_managed_login_and_quota(gateway, name):
             assert not any(x in state.text for x in ('private', 'authUrl', 'authorization_url'))
             if name == 'unverified':
                 assert state.json()['phase'] == 'failed'
+                assert not any('policy' in a for a in gateway.state.store.accounts())
                 return
             assert state.json()['phase'] == 'authenticated'
             assert (await c.post('accounts/work/check')).json()['status'] == 'authenticated'
@@ -99,6 +106,8 @@ def test_managed_login_and_quota(gateway, name):
                 assert (await c.post('accounts/bulk', json={'ids': ['work'], 'action': action})).json()['provider_limits_reset'] is False
             rows = {a['id']: a for a in (await c.get('accounts')).json()['data']}
             assert rows['work']['quota']['windows'] == quota['windows'] and rows['local']['authentication'] == 'unknown'
+            assert rows['work']['policy'] == {'auto_reset': True, 'remove_invalid': True, 'last_result': None}
+            assert 'policy' not in rows['external']
             assert rows['work']['managed_codex'] and not rows['external']['managed_codex']
             assert 'private' not in json.dumps(rows) and not gateway.state.store.routes()
             models = (await c.get('accounts/work/models')).json()['data']
