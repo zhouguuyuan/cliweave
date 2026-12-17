@@ -265,7 +265,7 @@ class CodexAuth:
             row.phase = "cancelled"
             with contextlib.suppress(OSError, ValueError, asyncio.TimeoutError):
                 await row.rpc.request("account/login/cancel", {"loginId": row.login_id}, timeout=2)
-            # 唤醒等待者而不是取消清理中的任务，避免遗留 app-server 子进程。
+            # Wake waiters instead of cancelling cleanup tasks, avoiding orphaned app-server processes.
             with contextlib.suppress(asyncio.QueueFull):
                 row.rpc.notifications.put_nowait(None)
         if row.task:

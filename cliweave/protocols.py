@@ -6,6 +6,8 @@ import json
 import time
 import uuid
 
+from _cliweave_stream_kernel import EventFrames as _EventFrames
+
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -267,36 +269,6 @@ def finish_chat(payload):
                       "total_tokens": usage["total_tokens"], **details}}
 
 
-class _PythonEventFrames:
-    def __init__(self, limit):
-        self.limit = limit
-        self.buffer = ""
-
-    def feed(self, text):
-        self.buffer = (self.buffer + text).replace("\r\n", "\n")
-        while "\n\n" in self.buffer:
-            frame, self.buffer = self.buffer.split("\n\n", 1)
-            if len(frame.encode()) > self.limit:
-                yield None
-                return
-            data = "\n".join(line[5:].lstrip(" ") for line in frame.splitlines() if line.startswith("data:"))
-            if data:
-                yield data
-        if len(self.buffer.encode()) > self.limit:
-            yield None
-
-    def incomplete(self):
-        return bool(self.buffer.strip())
-
-
-try:
-    from cliweave_stream_kernel import EventFrames as _EventFrames
-except ModuleNotFoundError as exc:
-    if exc.name != "cliweave_stream_kernel":
-        raise
-    _EventFrames = _PythonEventFrames
-
-
 async def message_events(response):
     frames = _EventFrames(LIMIT)
     decoder = codecs.getincrementaldecoder("utf-8")()
@@ -304,10 +276,10 @@ async def message_events(response):
         text = decoder.decode(chunk) if isinstance(chunk, bytes) else chunk
         for data in frames.feed(text):
             if data is None:
-                raise ProtocolError("上游 SSE 帧超过大小限制")
+                raise ProtocolError("Upstream SSE frame exceeds size limit")
             event = json.loads(data)
             if not isinstance(event, dict) or not isinstance(event.get("type"), str):
-                raise ProtocolError("上游 SSE 事件结构无效")
+                raise ProtocolError("Invalid upstream SSE event structure")
             yield event
     decoder.decode(b"", final=True)
     if frames.incomplete():
@@ -508,7 +480,7 @@ def install_protocols(app, execute, request_error):
             raise request_error(400, "invalid_request_error", str(exc) if isinstance(exc, ProtocolError) else "Invalid protocol request format") from exc
         base = response_base(normalized["model"])
         base["store"] = protocol == "responses" and body.get("store") is True
-        # 账号绑定只在进程内传递，不从请求体或客户端头部接收。
+        # Account binding stays process-local and is never accepted from request bodies or client headers.
         response, target = await execute(request, normalized, required=required)
         def completed(output):
             output["store"] = bool(history.save(body, output, owner, target=target))

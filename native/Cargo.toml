@@ -6,7 +6,7 @@ license = "MIT"
 publish = false
 
 [lib]
-name = "cliweave_stream_kernel"
+name = "_cliweave_stream_kernel"
 crate-type = ["cdylib"]
 
 [dependencies]

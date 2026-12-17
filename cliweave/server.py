@@ -56,7 +56,7 @@ def _check_schema(schema, validated):
     if validated is None:
         Draft202012Validator.check_schema(schema)
         return
-    # 只记住本应用中通过元模式校验的内容摘要，不保留调用方定义或任何执行授权。
+    # Cache only this app’s schema-validation digest, never caller definitions or execution authority.
     key = hashlib.blake2b(json.dumps(schema, separators=(",", ":")).encode(), digest_size=32).digest()
     if key in validated:
         validated.move_to_end(key)
@@ -112,7 +112,7 @@ def _validate(body, validated=None):
     if not isinstance(choice, dict) or choice.get("type") not in {"auto", "none", "any", "tool"}:
         raise ValueError("tool_choice is invalid")
     if choice["type"] == "any" and not names:
-        raise RequestError(400, "invalid_request_error", "tool_choice=any 需要至少一个工具；未启动模型")
+        raise RequestError(400, "invalid_request_error", "tool_choice=any requires at least one tool; model not started")
     if choice["type"] == "tool" and choice.get("name") not in names:
         raise ValueError("tool_choice refers to an unknown tool")
     metadata = body.get("metadata", {})
@@ -229,7 +229,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
         if matches:
             key, session = matches[0]
             if required is not None and session.target != required:
-                raise RequestError(409, "history_target_unavailable", "历史与活动会话的原生目标不符；未发送工具结果")
+                raise RequestError(409, "history_target_unavailable", "History target does not match the active native session; no tool results sent")
             if session.lock.locked():
                 raise RequestError(409, "native_session_busy", "This session already has a request in flight")
             if _catalog(tools) != _catalog(session.tools) or choice != session.choice:
@@ -252,7 +252,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=4, *, store=No
                     raise RequestError(403, "plugin_denied", f"Blocked by plugin {exc}; model not started") from exc
                 except ValueError as exc:
                     if required is not None:
-                        raise RequestError(409, "history_target_unavailable", "原账号或模型已变更或不可用；历史未转发") from exc
+                        raise RequestError(409, "history_target_unavailable", "Original account or model changed or is unavailable; history was not forwarded") from exc
                     raise RequestError(404, "model_not_found", str(exc)) from exc
                 if target.account.provider == "codex":
                     from .codex_bridge import CodexBridgeSession

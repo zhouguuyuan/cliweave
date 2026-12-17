@@ -1,10 +1,10 @@
 [project]
 name = "cliweave"
-version = "0.3.3"
+version = "0.3.4"
 description = "Connect coding frontends to native CLI model sessions with caller-owned tools and approvals"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE", "NOTICE"]
+license-files = ["LICENSE", "NOTICE", "RUST-LICENSES.txt"]
 requires-python = ">=3.11"
 dependencies = ["jsonschema>=4.18", "referencing>=0.28"]
 
@@ -29,8 +29,14 @@ codex = "cliweave.plugin:codex_backend"
 agy = "cliweave.plugin:agy_backend"
 
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=77", "setuptools-rust>=1.11,<2"]
 build-backend = "setuptools.build_meta"
+
+[[tool.setuptools-rust.ext-modules]]
+target = "_cliweave_stream_kernel"
+path = "native/Cargo.toml"
+cargo-manifest-args = ["--locked"]
+debug = false
 
 [tool.setuptools.packages.find]
 include = ["cliweave*"]

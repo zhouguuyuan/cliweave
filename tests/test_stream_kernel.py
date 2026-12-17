@@ -1,14 +1,34 @@
 import asyncio
 from types import SimpleNamespace
 
-import pytest
-
+from _cliweave_stream_kernel import EventFrames
 from cliweave import protocols
 
 
+class PythonEventFrames:
+    def __init__(self, limit):
+        self.limit = limit
+        self.buffer = ""
+
+    def feed(self, text):
+        self.buffer = (self.buffer + text).replace("\r\n", "\n")
+        while "\n\n" in self.buffer:
+            frame, self.buffer = self.buffer.split("\n\n", 1)
+            if len(frame.encode()) > self.limit:
+                yield None
+                return
+            data = "\n".join(line[5:].lstrip(" ") for line in frame.splitlines() if line.startswith("data:"))
+            if data:
+                yield data
+        if len(self.buffer.encode()) > self.limit:
+            yield None
+
+    def incomplete(self):
+        return bool(self.buffer.strip())
+
+
 def test_strict_event_frames(monkeypatch):
-    kernel = pytest.importorskip("cliweave_stream_kernel")
-    assert protocols._EventFrames is kernel.EventFrames
+    assert protocols._EventFrames is EventFrames
     frame = 'data:   {"type":"中文"}'.encode()
     good = frame + b"\r\n\r\n"
     cases = [[good[:i], good[i:]] for i in range(len(good) + 1)]
@@ -35,6 +55,6 @@ def test_strict_event_frames(monkeypatch):
         for limit in (len(frame) - 1, len(frame), 64):
             monkeypatch.setattr(protocols, "LIMIT", limit)
             for chunks in cases:
-                assert await collect(chunks, kernel.EventFrames) == await collect(chunks, protocols._PythonEventFrames)
+                assert await collect(chunks, EventFrames) == await collect(chunks, PythonEventFrames)
 
     asyncio.run(check())

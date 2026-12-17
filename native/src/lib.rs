@@ -1,4 +1,4 @@
-//! 原生桥的严格 SSE 帧：由调用者增量解码 UTF-8，本层按归一化后的字节数执行单帧上限。
+//! Strict SSE framing for the native bridge. The caller incrementally decodes UTF-8; this layer enforces a per-frame limit in normalized bytes.
 use memchr::{memchr3, memchr_iter};
 use pyo3::prelude::*;
 
@@ -32,7 +32,7 @@ fn payload(frame: &str) -> String {
     data
 }
 
-#[pyclass(module = "cliweave_stream_kernel")]
+#[pyclass(module = "_cliweave_stream_kernel")]
 struct EventFrames {
     buffer: String,
     renormalize: bool,
@@ -106,6 +106,6 @@ impl EventFrames {
 }
 
 #[pymodule]
-fn cliweave_stream_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _cliweave_stream_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<EventFrames>()
 }

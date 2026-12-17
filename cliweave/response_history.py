@@ -22,7 +22,7 @@ class ResponseHistory:
         self.bytes -= row["size"]
 
     def _expire(self):
-        # 写入按单调时间排序，读取不改变顺序，替换会先删除再插入。
+        # Writes follow monotonic time; reads preserve order; replacements are removed then reinserted.
         now = time.monotonic()
         while self.entries:
             key = next(iter(self.entries))
@@ -43,7 +43,7 @@ class ResponseHistory:
         if not previous:
             return body, None
         if not isinstance(previous, str):
-            raise HistoryError("previous_response_id 须为字符串")
+            raise HistoryError("previous_response_id must be a string")
         row = self.entries.get(previous)
         if row is None or row["owner"] != owner:
             raise HistoryError("previous_response_id expired, was not stored, or belongs to another session; recovery will not be fabricated")
@@ -52,7 +52,7 @@ class ResponseHistory:
         inputs = self.items(body.get("input", []))
         if not isinstance(inputs, list):
             raise HistoryError("input must be text or ordered items")
-        # 不继承工具策略或 instructions；调用方应像标准 Responses 一样显式给出本轮配置。
+        # Tool policy and instructions are not inherited; callers specify this turn’s options as in standard Responses.
         data = row["history"]
         history = json.loads(zlib.decompress(data) if len(data) < row["size"] else data)
         history.extend(inputs)
@@ -61,7 +61,7 @@ class ResponseHistory:
     def save(self, body, response, owner, *, target=None):
         if body.get("store") is not True or response.get("status") not in {"completed", "incomplete"}:
             return
-        # 复用计量所需的不可变快照，不另存可变对象树；每次续接单独解码。
+        # Reuse the immutable metering snapshot; do not store a mutable object tree; decode each continuation separately.
         items = self.items(body.get("input", [])) + response["output"]
         history = json.dumps(items, ensure_ascii=False).encode()
         if len(history) > self.max_bytes:
@@ -70,7 +70,7 @@ class ResponseHistory:
         key = response["id"]
         if key in self.entries:
             self._drop(key)
-        # 按未压缩字节执行原容量/淘汰规则，不能因压缩率高而扩大恢复预算。
+        # Apply capacity and eviction rules to uncompressed bytes; compression must not increase the recovery budget.
         size = len(history)
         if size >= 32 * 1024:
             packed = zlib.compress(history, level=1)

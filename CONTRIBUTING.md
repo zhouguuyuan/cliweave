@@ -12,7 +12,7 @@ For a marketplace plugin, start with [Build and publish a plugin](docs/marketpla
 
 ## Local setup
 
-Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/):
+Requires Python 3.11+, stable Rust with Cargo, a C linker and [uv](https://docs.astral.sh/uv/):
 
 ```bash
 git clone https://github.com/zhouguuyuan/cliweave.git

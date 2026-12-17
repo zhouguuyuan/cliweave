@@ -271,7 +271,7 @@ class Store:
             for row in candidates:
                 account = Account(row["account_id"], row["provider"], row["directory"], node_config=row["config"])
                 target = Target(row["model"], account, alias, row["created"])
-                # 同名重建也不是原登记；必须在计次之前、同一事务内核对。
+                # Rebuilding under the same name is not the original registration; verify within the same transaction before accounting.
                 if required is not None and target != required:
                     continue
                 if self._eligible(row):

@@ -98,7 +98,7 @@ def main(argv=None):
             app = create_app(model=args.model, timeout=args.timeout, max_sessions=args.max_sessions,
                              store=store, api_key=client_key, management_key=management_key)
             app.state.listen = (args.host, args.port)
-            # uvicorn 处理 SIGINT/SIGTERM：停止接收、执行 lifespan 清理原生进程组后以 0 退出；端口占用等启动失败以 1 退出。
+            # Uvicorn handles SIGINT/SIGTERM: stop accepting requests, clean up native process groups in lifespan, then exit 0; startup failures such as occupied ports exit 1.
             server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, access_log=False))
             server.run()
             return 0 if server.started else 1
