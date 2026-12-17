@@ -66,6 +66,7 @@ def test_marketplace_browser(tmp_path):
         local.get_by_text('Uninstall').click()
         page.click('#confirm-submit')
         local.wait_for(state='detached')
+        page.select_option('#plugin-filter', 'account')
         page.fill('#plugin-search', 'account-policy')
         policy = page.locator('[data-plugin="account-policy"]')
         policy.get_by_text('Install', exact=True).click()
