@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import secrets
 
-from .bridge import LIMIT
+from .bridge import LIMIT, relay_writer
 from .claude_tool_relay import FORWARDED, handle
 
 
@@ -35,7 +34,7 @@ class HTTPRelay:
 
     async def _forward(self, raw, downstream):
         reader, writer = await asyncio.open_unix_connection(self.socket_path, limit=LIMIT)
-        try:
+        async with relay_writer(writer):
             writer.write(raw + b"\n")
             await writer.drain()
             result = asyncio.create_task(reader.readline())
@@ -49,15 +48,14 @@ class HTTPRelay:
                 result.cancel()
                 closed.cancel()
                 await asyncio.gather(result, closed, return_exceptions=True)
-        finally:
-            writer.close()
-            await writer.wait_closed()
 
     async def _http(self, reader, writer):
-        task = asyncio.current_task()
-        self.tasks.add(task)
+        # 关闭监听器不会关闭已经接入、尚未登记的连接。
+        if self.server is not None and not self.server.is_serving():
+            writer.close()
+            return
         try:
-            async with asyncio.timeout(600):
+            async with asyncio.timeout(600), relay_writer(writer, self.tasks):
                 header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
                 lines = header.decode("ascii").split("\r\n")
                 method, path, _ = lines[0].split(" ")
@@ -92,8 +90,3 @@ class HTTPRelay:
                 await writer.drain()
         except (ValueError, OSError, TimeoutError, UnicodeError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             pass
-        finally:
-            writer.close()
-            with contextlib.suppress(OSError):
-                await writer.wait_closed()
-            self.tasks.discard(task)

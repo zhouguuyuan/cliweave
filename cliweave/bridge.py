@@ -39,6 +39,25 @@ RELAY_PREAMBLE = (
 )
 
 
+@contextlib.asynccontextmanager
+async def relay_writer(writer, tasks=None):
+    # 正常响应必须完整送达；取消时不能等待已停止读取的对端腾出缓冲区。
+    task = asyncio.current_task()
+    if tasks is not None:
+        tasks.add(task)
+    try:
+        yield
+        writer.close()
+        with contextlib.suppress(OSError):
+            await writer.wait_closed()
+    except BaseException:
+        writer.transport.abort()
+        raise
+    finally:
+        if tasks is not None:
+            tasks.discard(task)
+
+
 def prompt_json(value):
     """Remove only JSON structural whitespace from model input; preserve strings, fields, and message order."""
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
@@ -384,9 +403,14 @@ class ClaudeBridgeSession:
                     os.killpg(self.process.pid, signal.SIGTERM)
 
     async def _rpc(self, reader, writer):
-        task = asyncio.current_task()
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        # 连接可能在停止监听前已接入，但回调在清理任务快照后才开始。
+        if self._close_task is not None:
+            writer.close()
+            return
+        async with relay_writer(writer, self._tasks):
+            await self._handle_rpc(reader, writer)
+
+    async def _handle_rpc(self, reader, writer):
         request_id = None
         request = {}
         try:
@@ -424,23 +448,14 @@ class ClaudeBridgeSession:
             else:
                 raise ValueError("Invalid relay method")
             response = {"jsonrpc": "2.0", "id": request_id, "result": result}
-        except asyncio.CancelledError:
-            writer.close()
-            raise
         except (ValueError, TypeError, KeyError, OSError):
             response = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Tool relay failed"}}
-        finally:
-            self._tasks.discard(task)
         try:
             writer.write(json.dumps(response, ensure_ascii=False).encode() + b"\n")
             await writer.drain()
         except OSError:
             if request.get("method") == "tools/call":
                 self._tool_disconnected()
-        finally:
-            writer.close()
-            with contextlib.suppress(OSError):
-                await writer.wait_closed()
 
     async def prefetch(self):
         deadline = time.monotonic() + self.spec.timeout
