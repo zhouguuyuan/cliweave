@@ -71,6 +71,9 @@ class FakeSession:
 def fake(monkeypatch):
     FakeSession.instances, FakeSession.mode = [], "text"
     monkeypatch.setattr(server, "ClaudeBridgeSession", FakeSession)
+    yield
+    # Keep this imported fixture from leaking a tool-mode fake into other test modules.
+    FakeSession.instances, FakeSession.mode = [], "text"
 
 
 def body(stream=False):
