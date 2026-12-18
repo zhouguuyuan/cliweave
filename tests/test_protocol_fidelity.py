@@ -94,6 +94,22 @@ def test_response_history_owner_and_visible_continuation(app):
     asyncio.run(run())
 
 
+def test_response_history_accepts_and_rejects_equivalent_native_session_headers(app):
+    gateway, capture = app
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(gateway), base_url="http://127.0.0.1") as client:
+            first = await client.post("/v1/responses", json={"model": "m", "input": "first", "store": True},
+                                      headers={"x-claude-code-session-id": "native-one"})
+            previous = first.json()["id"]
+            denied = await client.post("/v1/responses", json={"previous_response_id": previous, "input": "other"},
+                                      headers={"x-claude-code-session-id": "native-two"})
+            assert denied.status_code == 409 and len(capture.bodies) == 1
+            accepted = await client.post("/v1/responses", json={"previous_response_id": previous, "input": "second"},
+                                         headers={"x-claude-code-session-id": "native-one"})
+            assert accepted.status_code == 200
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("identity", ["user", "metadata"])
 def test_response_history_body_owner_matches_execution_scope(app, identity):
     gateway, capture = app

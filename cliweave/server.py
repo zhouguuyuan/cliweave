@@ -31,7 +31,7 @@ from .bridge import (
     readonly_snapshot,
     request_option_error,
 )
-from .protocols import coalesce_messages
+from .protocols import coalesce_messages, frontend_identity, frontend_session
 from .turn_cache import TurnPrefix
 from .turn_stream import Ping, Stop, Text, ToolCall, TurnStream
 
@@ -54,35 +54,9 @@ def _error(event):
                         error.get("message", "Native model did not complete; no replay"))
 
 
-def _frontend_session(headers, body):
-    session = (headers.get("x-session-id") or headers.get("x-claude-code-session-id")
-               or headers.get("session_id") or headers.get("session-id"))
-    if session:
-        return session
-    user = body.get("metadata", {}).get("user_id")
-    if isinstance(user, str) and user.lstrip().startswith("{"):
-        try:
-            session = json.loads(user).get("session_id")
-            if isinstance(session, str) and session.strip():
-                session.encode("utf-8")
-                return session
-        except (AttributeError, TypeError, ValueError, RecursionError):
-            pass
-    return None
-
-
-def _request_identity(headers, body):
-    """Resolve one stable frontend identity for live-turn ownership."""
-    session = _frontend_session(headers, body)
-    if session:
-        return session
-    user = body.get("metadata", {}).get("user_id")
-    return user if isinstance(user, str) and user.strip() else None
-
-
 def _routing_session(headers, body, cache_key=None):
     # Plain user IDs and malformed JSON metadata never pin account routing.
-    session = _frontend_session(headers, body)
+    session = frontend_session(headers, body)
     if session:
         return session
     if cache_key:
@@ -356,7 +330,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             raise
         except (ValueError, TypeError, KeyError, SchemaError) as exc:
             raise RequestError(400, "invalid_request_error", "Invalid request format; check messages, tools, system, and token limits") from exc
-        scope = (body["model"], _request_identity(request.headers, body))
+        scope = (body["model"], frontend_identity(request.headers, body))
         snapshot = readonly_snapshot(body, results, tools, choice)
         ids = set() if snapshot else {b["tool_use_id"] for b in results}
         previous = None
