@@ -87,7 +87,12 @@ for line in sys.stdin:
    def ask(step):
     send({'id':step,'method':'item/tool/call','params':{'tool':'cw_Read','arguments':{'path':tag}}})
    ask('first')
-  elif mode=='tool':
+  elif mode=='references' and len(json.loads(p['input'][0]['text'])['messages'])>1:
+   messages=json.loads(p['input'][0]['text'])['messages']
+   assert messages[1]['content'][0]['id']==messages[2]['content'][0]['tool_use_id']=='imported'
+   assert messages[2]['content'][0]['content']==[{'type':'tool_reference','tool_name':'Read'}]
+   done()
+  elif mode in ('tool','references'):
    if provider=='codex': send({'id':'dynamic-fixture','method':'item/tool/call','params':{'tool':'cw_Read','arguments':{'path':'fixture'}}})
    else: send({'id':'permission-fixture','method':'session/request_permission','params':{'sessionId':session_id,'toolCall':{'name':'mcp_cliweave_cw_Read'},'options':[{'kind':'allow_once','optionId':'allow'}]}})
   elif mode=='denied':
@@ -114,7 +119,12 @@ for line in sys.stdin:
    send({'method':'turn/completed','params':{'turn':{'status':'completed'}}})
  elif i=='dynamic-fixture':
   assert row['result']['success'] is True
-  assert row['result']['contentItems'][0]['text']=='External result'
+  parts=row['result']['contentItems']
+  assert parts[0]['text']=='External result'
+  if mode=='references':
+   assert len(parts)==3
+   assert parts[1]['type']=='inputText' and json.loads(parts[1]['text'])=={'type':'tool_reference','tool_name':'Read'}
+   assert parts[2]=={'type':'inputImage','imageUrl':'data:image/png;base64,YQ=='}
   done()
  elif i=='permission-fixture':
   assert row['result']['outcome']=={'outcome':'selected','optionId':'allow'}
@@ -274,6 +284,51 @@ def test_discovery_to_stream_and_tool_result(provider, backend, monkeypatch, tmp
                 {'type': 'function_call_output', 'call_id': call['call_id'], 'output': 'External result'}]})
             assert result.status_code == 200 and result.json()['output'][0]['content'][0]['text'] == 'Done', result.text
             assert not app.state.sessions and store.routes()[0]['uses'] == 1
+    asyncio.run(run())
+
+
+def test_codex_reference_history_and_live_result_admission(backend, monkeypatch, tmp_path):
+    import httpx
+
+    from cliweave.accounts import Store
+    from cliweave.server import create_app
+
+    monkeypatch.setenv('FIXTURE_MODE', 'references')
+    store = Store(tmp_path / 'registry')
+    store.add_account('test', 'codex')
+    store.route('pool', 'test', 'fixture')
+    app = create_app(store=store, api_key='client', management_key='admin', timeout=5)
+    ref = {'type': 'tool_reference', 'tool_name': 'Read'}
+    image = {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'YQ=='}}
+
+    async def run():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app),
+                base_url='http://127.0.0.1', headers={'x-api-key': 'client'}) as client:
+            history = [{'role': 'user', 'content': 'Test'}]
+            body = {'model': 'pool', 'max_tokens': 64, 'messages': history,
+                    'tools': [{'name': 'Read', 'input_schema': {'type': 'object'}}]}
+            first = await client.post('/v1/messages', json=body)
+            call = first.json()['content'][0]
+            session = next(iter(app.state.sessions.values()))[0]
+            result = {'type': 'tool_result', 'tool_use_id': call['id']}
+            history.extend([{'role': 'assistant', 'content': [call]}, {'role': 'user', 'content': [result]}])
+            for bad in ({'type': 'document'}, {'type': 'tool_reference'}, {'type': 'text', 'text': 42}):
+                result['content'] = [ref, bad]
+                rejected = await client.post('/v1/messages', json=body)
+                assert rejected.status_code == 400 and 'no tool results sent' in rejected.text
+                assert not session._waiters[call['id']].done()
+            result['content'] = [{'type': 'text', 'text': 'External result'}, ref, image]
+            last = await client.post('/v1/messages', json=body)
+            assert last.json()['content'][0]['text'] == 'Done', last.text
+            assert not app.state.sessions and store.routes()[0]['uses'] == 1
+            call['id'] = result['tool_use_id'] = 'imported'
+            rejected = await client.post('/v1/messages', json=body)
+            assert rejected.status_code == 400 and 'model not started' in rejected.text
+            assert not app.state.sessions and store.routes()[0]['uses'] == 1
+            result['content'] = [ref]
+            imported = await client.post('/v1/messages', json=body)
+            assert imported.json()['content'][0]['text'] == 'Done', imported.text
+            assert not app.state.sessions and store.routes()[0]['uses'] == 2
     asyncio.run(run())
 
 

@@ -136,6 +136,33 @@ def readonly_snapshot(body, results, tools, choice):
     return question and recoverable_history(body, results)
 
 
+def history_result_item(item):
+    """Structured references are data, never additional tool registrations."""
+    if not isinstance(item, dict):
+        return False
+    if item.get("type") == "tool_reference":
+        name = item.get("tool_name")
+        return isinstance(name, str) and bool(name.strip())
+    return item.get("type") == "text" and isinstance(item.get("text"), str)
+
+
+def codex_result_error(results, *, live):
+    for result in results:
+        content = result.get("content", "")
+        if isinstance(content, str):
+            continue
+        if not isinstance(content, list):
+            return "Invalid tool result content"
+        for item in content:
+            if history_result_item(item):
+                continue
+            # Live images have already passed inline base64 validation at the HTTP boundary.
+            if live and isinstance(item, dict) and item.get("type") == "image":
+                continue
+            return "Codex requires text or tool_reference results; inline images require a live tool call"
+    return None
+
+
 def request_option_error(body, provider=None):
     """Reject controls the native client cannot enforce before authentication or process startup."""
     for field in ("temperature", "top_p", "top_k", "stop", "stop_sequences"):
@@ -147,10 +174,10 @@ def request_option_error(body, provider=None):
     if provider == "codex":
         for message in body.get("messages", []):
             content = message.get("content") if isinstance(message, dict) else None
-            if isinstance(content, list) and any(isinstance(block, dict) and block.get("type") == "tool_result"
-                    and isinstance(block.get("content"), list) and any(not isinstance(item, dict)
-                    or item.get("type") not in {"text", "image"} for item in block["content"]) for block in content):
-                return "Native Codex bridge supports only text and inline image tool results; model not started"
+            if isinstance(content, list):
+                results = (b for b in content if isinstance(b, dict) and b.get("type") == "tool_result")
+                if error := codex_result_error(results, live=False):
+                    return f"{error}; model not started"
     config = body.get("output_config", {})
     if not isinstance(config, dict):
         return "output_config must be an object; model not started"

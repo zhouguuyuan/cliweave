@@ -26,6 +26,7 @@ from .bridge import (
     LIMIT,
     ClaudeBridgeSession,
     checked_image,
+    codex_result_error,
     prompt_content,
     recoverable_history,
     readonly_snapshot,
@@ -396,6 +397,9 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         discard = None
         if continuing:
             key, session = previous_key, previous
+            if store is not None and session.target.account.provider == "codex":
+                if error := codex_result_error(results, live=True):
+                    raise RequestError(400, "invalid_tool_result", f"{error}; no tool results sent")
             if owner and getattr(session, "turn_owner", None) == owner:
                 prefix = TurnPrefix(body)
                 if not prefix.prior or prefix.prior != session.answer_digest:
