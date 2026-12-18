@@ -73,7 +73,7 @@ def codex_quota(value):
     return snapshot("codex:account/rateLimits/read", windows, plan=plan,
         ordinary_usage_allowed=allowed if type(allowed) is bool else None,
         reset_credits_available=credits.get("availableCount") if isinstance(credits, dict) and type(credits.get("availableCount")) is int else None,
-        provider_reset_supported=False)
+        provider_reset_supported=True)
 
 
 def agy_quota(value):

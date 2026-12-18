@@ -110,6 +110,24 @@ def install_management(app, store, error):
     signin = CodexAuth()
     app.state.codex_signin = signin
     owner = None
+    signin_deployments = {}
+
+    def signin_policy(account_id, session_id):
+        if session_id not in signin_deployments:
+            from . import market
+            plugin = market.capability(store, 'account-policy')
+            if not plugin:
+                result = {'status': 'plugin_disabled', 'deployed': False,
+                          'reason': 'No account-policy plugin is enabled'}
+            else:
+                try:
+                    deployed = market.deploy(store, plugin['id'], account_id, list(market.POLICY_FEATURES))
+                    result = {'status': 'deployed', 'deployed': True,
+                              'plugin_id': deployed['plugin_id'], 'features': deployed['features']}
+                except Exception as exc:
+                    result = {'status': 'failed', 'deployed': False, 'error': type(exc).__name__}
+            signin_deployments[session_id] = result
+        return signin_deployments[session_id]
 
     def managed_profile(provider, account_id, directory):
         expected = store.home / 'profiles' / account_id
@@ -136,6 +154,7 @@ def install_management(app, store, error):
         if pending():
             raise error(409, 'login_pending', 'Another sign-in is active. Finish or cancel it first.')
         owner = account_id
+        signin_deployments.clear()
         try:
             row = await signin.start(account=account)
         except AuthFlowError as exc:
@@ -152,7 +171,10 @@ def install_management(app, store, error):
             row = await signin.cancel(session_id) if request.method == 'DELETE' else signin.get(session_id)
         except AuthFlowError as exc:
             raise error(exc.status, 'login_not_found', str(exc)) from exc
-        return JSONResponse({'phase': row['phase'], 'error': row['error']}, headers={'Cache-Control': 'no-store'})
+        payload = {'phase': row['phase'], 'error': row['error']}
+        if row['phase'] == 'authenticated':
+            payload['policy_deployment'] = signin_policy(account_id, session_id)
+        return JSONResponse(payload, headers={'Cache-Control': 'no-store'})
 
     @app.get("/", include_in_schema=False)
     async def console():
@@ -194,12 +216,19 @@ def install_management(app, store, error):
 
     import_lock = asyncio.Lock()
 
+    def require_network():
+        if not market.capability(store, "network"):
+            raise error(409, "plugin_required",
+                        "Install and enable an egress-node plugin before using account proxy nodes")
+
     @app.get("/v0/management/nodes")
     async def nodes():
+        require_network()
         return {"data": store.nodes()}
 
     @app.post("/v0/management/nodes")
     async def import_nodes(request: Request):
+        require_network()
         row = await body(request)
         if set(row) != {"url"}:
             raise error(400, "invalid_request_error", "Supply only the HTTPS subscription URL")
@@ -210,10 +239,11 @@ def install_management(app, store, error):
                 entries = await asyncio.to_thread(subscription, row["url"])
             except ValueError as exc:
                 raise error(400, "invalid_subscription", str(exc)) from exc
-            return {"data": store.import_nodes(entries)}
+            return {"data": mutate(store.import_nodes, entries)}
 
     @app.delete("/v0/management/nodes/{node_id}")
     async def remove_node(node_id: str):
+        require_network()
         mutate(store.remove_node, node_id)
         return {"removed": True}
 
@@ -233,6 +263,8 @@ def install_management(app, store, error):
             raise error(400, "invalid_request_error", "Account registration accepts only id, provider, directory, isolated, and node_id; credentials are not accepted")
         if type(row.get("isolated", False)) is not bool or row.get("isolated") and row.get("directory"):
             raise error(400, "invalid_request_error", "An isolated account and an existing directory cannot both be specified")
+        if row.get("node_id") is not None:
+            require_network()
         directory = row.get("directory")
         created = None
         if row.get("isolated"):
@@ -258,6 +290,8 @@ def install_management(app, store, error):
         row = await body(request)
         if "node_id" in row:
             require_idle([account_id])
+            if row["node_id"] is not None:
+                require_network()
         mutate(store.configure_account, account_id, row)
         return {"id": account_id, "updated": True, **row}
 
@@ -311,6 +345,40 @@ def install_management(app, store, error):
                              else "Native quota query failed; no inference submitted, credentials read, or account switch performed")
         return store.save_quota(account_id, value)
 
+    @app.post("/v0/management/accounts/{account_id}/reset-quota")
+    async def reset_quota(account_id: str, request: Request):
+        if await body(request):
+            raise error(400, "invalid_request_error",
+                        "Send an empty JSON object. Official reset consumption accepts no custom parameters.")
+        account = mutate(store.account, account_id)
+        from . import provider_reset
+        try:
+            async with asyncio.timeout(45):
+                result = await provider_reset.consume_reset(account, store=store)
+        except provider_reset.ProviderResetError as exc:
+            if exc.code == "reset_busy":
+                raise error(409, "reset_busy", str(exc)) from exc
+            if exc.code == "unsupported_provider":
+                raise error(400, "unsupported_provider", str(exc)) from exc
+            raise error(502, "native_reset_failed",
+                        "Official provider reset failed; no credential was logged. Check native sign-in and client version.") from exc
+        except (ValueError, OSError, TimeoutError):
+            raise error(502, "native_reset_failed",
+                        "Official provider reset failed; no credential was logged. Check native sign-in and client version.")
+        outcome = result.get("outcome")
+        response = {"account_id": account_id, "outcome": outcome, "provider_quota_reset_attempted": result["attempted"]}
+        if outcome == "reset":
+            try:
+                async with asyncio.timeout(30):
+                    refreshed = await query_quota(account)
+                if not isinstance(refreshed, dict):
+                    raise ValueError("Quota refresh returned no snapshot")
+                store.save_quota(account_id, refreshed)
+                response["quota_refresh"] = "updated"
+            except (ValueError, OSError, TimeoutError):
+                response["quota_refresh"] = "failed"
+        return response
+
     @app.get("/v0/management/overview")
     async def overview():
         from . import __version__
@@ -322,7 +390,7 @@ def install_management(app, store, error):
                 "failed_rounds": sum(r["count"] for r in records if r["outcome"] not in {"success", "tool_use"}),
                 "usage_known_rounds": sum(r["known_usage_count"] for r in records),
                 "input_tokens": sum(r["input_tokens"] for r in records), "output_tokens": sum(r["output_tokens"] for r in records),
-                "provider_quota_reset_supported": False}
+                "provider_quota_reset_supported": True}
 
     @app.get("/v0/management/system")
     async def system():
@@ -378,8 +446,70 @@ def install_management(app, store, error):
         return mutate(market.uninstall, store, plugin_id)
 
     @app.post('/v0/management/plugins/{plugin_id}/run')
-    def plugin_run(plugin_id: str):
-        return mutate(market.report, store, plugin_id)
+    async def plugin_run(plugin_id: str):
+        from . import onboarding, policies
+        with store.db() as db:
+            installed = db.execute('SELECT manifest FROM plugins WHERE id=?', (plugin_id,)).fetchone()
+        if not installed:
+            raise error(400, 'invalid_request_error', 'Plugin is not installed')
+        item = json.loads(installed['manifest'])
+        hook = item['hook']
+        if hook == 'usage':
+            return mutate(market.report, store, plugin_id)
+        if hook == 'account-policy':
+            try:
+                return await policies.run_policy(store, plugin_id)
+            except ValueError as exc:
+                raise error(400, 'invalid_request_error', str(exc)) from exc
+        if hook in {'network', 'onboarding'}:
+            active = market.capability(store, hook)
+            if not active or active['id'] != plugin_id:
+                raise error(400, 'invalid_request_error', 'Enable this capability plugin before running it')
+            if hook == 'onboarding':
+                try:
+                    return await onboarding.login_machine_status()
+                except ValueError as exc:
+                    raise error(400, 'invalid_request_error', str(exc)) from exc
+            return {'hook': 'network', 'nodes': len(mutate(store.nodes))}
+        raise error(400, 'invalid_request_error', 'This plugin has no runnable action')
+
+    @app.get('/v0/management/plugins/{plugin_id}/report')
+    def plugin_last_report(plugin_id: str):
+        from . import policies
+        with store.db() as db:
+            row = db.execute('SELECT hook FROM plugins WHERE id=?', (plugin_id,)).fetchone()
+        if not row:
+            raise error(400, 'invalid_request_error', 'Plugin is not installed')
+        if row['hook'] != 'account-policy':
+            raise error(400, 'invalid_request_error', 'This plugin does not produce policy reports')
+        report = mutate(policies.last_report, store, plugin_id)
+        return {'plugin_id': plugin_id, 'ran': report is not None, 'report': report}
+
+    @app.get('/v0/management/onboarding/status')
+    async def onboarding_status():
+        from . import onboarding
+        if not market.capability(store, 'onboarding'):
+            raise error(409, 'plugin_required',
+                        'Install and enable a login-machine plugin before reading onboarding status')
+        try:
+            return await onboarding.login_machine_status()
+        except ValueError as exc:
+            raise error(400, 'invalid_request_error', str(exc)) from exc
+
+    @app.get('/v0/management/plugins/{plugin_id}/deployments')
+    def plugin_deployments(plugin_id: str):
+        return mutate(market.deployments, store, plugin_id)
+
+    @app.post('/v0/management/plugins/{plugin_id}/deployments')
+    async def plugin_deploy(plugin_id: str, request: Request):
+        row = await body(request)
+        if set(row) != {'account_id', 'features'}:
+            raise error(400, 'invalid_request_error', 'Specify account_id and features')
+        return mutate(market.deploy, store, plugin_id, row['account_id'], row['features'])
+
+    @app.delete('/v0/management/plugins/{plugin_id}/deployments/{account_id}')
+    def plugin_undeploy(plugin_id: str, account_id: str):
+        return mutate(market.undeploy, store, plugin_id, account_id)
 
     @app.get("/v0/management/usage")
     async def usage():
@@ -396,8 +526,10 @@ def install_management(app, store, error):
                 "multimodal": False, "previous_response_id": True, "response_history_storage": "bounded_memory_visible_only", "websocket": False,
                 "supports_websocket": False, "supports_multimodal": False, "independent_deployment": True,
                 "plugins": plugins, "plugin_api_version": "1",
-                "features": ["Bulk account management", "Native quota observations and reset times", "Local-only state reset", "Faithful SSE deltas and cache usage", "Read-only side-question isolation"],
-                "provider_quota_reset_supported": False,
+                "plugin_hooks": list(market.FIELDS) + list(market.CAPABILITIES),
+                "features": ["Bulk account management", "Native quota observations and reset times", "Local-only state reset", "Official Codex quota reset redemption", "Faithful SSE deltas and cache usage", "Read-only side-question isolation"],
+                "provider_quota_reset_supported": True,
+                "provider_quota_reset_providers": ["codex"],
                 "quota_sources": {"codex": "account/rateLimits/read", "claude": "native rate_limit_event", "agy": "native usage (default profile only)"},
                 "account_failover_after_start": False, "credentials": "native_client_owned",
                 "max_tokens": {"claude": "native_cli_setting", "codex": "instruction_hint", "agy": "instruction_hint"},

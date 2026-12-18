@@ -6,9 +6,17 @@ import shutil
 import httpx
 import pytest
 
-from cliweave import nodes
+from cliweave import market, nodes
 from cliweave.accounts import Store
 from cliweave.server import create_app
+
+
+def enable_network_plugin(store):
+    market.install(store, {'manifest': {
+        'api_version': '1', 'id': 'test-egress', 'version': '1.0.0', 'name': 'Test egress',
+        'author': 'tests', 'license': 'MIT', 'description': 'Synthetic egress capability fixture.',
+        'hook': 'network'}})
+    market.configure(store, 'test-egress', True)
 
 
 SAMPLE = b'''
@@ -32,7 +40,10 @@ def test_node_import_and_binding(tmp_path, monkeypatch):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://localhost/v0/management/') as api:
             assert (await api.post('nodes', headers={'x-api-key': 'client'})).status_code == 401
             api.headers['x-api-key'] = 'admin'
+            assert (await api.get('nodes')).status_code == 409
             request = {'url': 'https://example.invalid/feed?token=SECRET'}
+            assert (await api.post('nodes', json=request)).status_code == 409
+            enable_network_plugin(store)
             response = await api.post('nodes', json=request)
             east, west = response.json()['data']
             assert east['name'] == 'East' and west['name'] == 'West'
@@ -60,6 +71,18 @@ def test_node_import_and_binding(tmp_path, monkeypatch):
             assert (await api.patch('accounts/one', json={'node_id': None})).status_code == 200
             assert store.account('one').node_config is None
             assert (await api.delete('nodes/' + west['id'])).status_code == 200
+            # Existing bindings are enforced even without the management plugin.
+            east, _ = store.import_nodes(nodes.parse_nodes(SAMPLE))
+            store.configure_account('one', {'node_id': east['id']})
+            market.configure(store, 'test-egress', False)
+            assert 'east.invalid' in store.account('one').node_config
+            assert 'east.invalid' in store.select('demo').account.node_config
+            assert (await api.get('nodes')).status_code == 409
+            assert (await api.patch('accounts/one', json={'node_id': east['id']})).status_code == 409
+            market.uninstall(store, 'test-egress')
+            assert 'east.invalid' in Store(store.path.parent).select('demo').account.node_config
+            enable_network_plugin(store)
+            assert 'east.invalid' in store.account('one').node_config
     asyncio.run(run())
 
 
@@ -102,6 +125,7 @@ def test_fake_ip_uses_loopback_proxy_with_tls_hostname(monkeypatch):
 
 def test_unavailable_node_never_inherits_global_proxy(tmp_path, monkeypatch):
     store = Store(tmp_path)
+    enable_network_plugin(store)
     east, _ = store.import_nodes(nodes.parse_nodes(SAMPLE))
     account = store.add_account('one', 'agy', node_id=east['id'])
     default = store.add_account('two', 'claude')
@@ -139,6 +163,7 @@ conn.close()
     monkeypatch.setenv('NO_PROXY', '*')
     monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
     store = Store(tmp_path / 'registry')
+    enable_network_plugin(store)
     observations = []
 
     async def accept(provider, reader, writer):

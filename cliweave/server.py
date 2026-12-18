@@ -11,7 +11,7 @@ import tempfile
 import time
 import uuid
 from collections import Counter, OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -263,11 +263,20 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         nonlocal workspace_root
         with tempfile.TemporaryDirectory(prefix="cw-") as root:
             workspace_root = Path(root)
+            policy_task = None
+            policy_stop = asyncio.Event()
+            if store is not None:
+                from .policies import policy_interval, policy_scheduler
+                policy_task = asyncio.create_task(policy_scheduler(store, policy_interval(), policy_stop))
             try:
                 yield
             finally:
                 workspace_root = None
-                if store is not None:
+                if policy_task is not None:
+                    policy_stop.set()
+                    policy_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await policy_task
                     await app.state.codex_signin.close()
                 await asyncio.gather(*(remove(k, s) for k, (s, _) in list(sessions.items())),
                                      *(evict(owner).close() for owner in list(idle)))

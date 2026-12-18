@@ -272,6 +272,11 @@ td strong { color: var(--ink); }
 .plugin-tools button { margin-left: auto; }
 .plugin-row { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: start; gap: 12px; padding: 22px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .plugin-row p { margin: 6px 0; }
+.plugin-deployments { grid-column: 1 / -1; }
+.plugin-deployment-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; border-top: 1px solid var(--line); padding: 10px 0; }
+.plugin-deployment-row strong { flex: 1 1 12rem; }
+.plugin-deployment-row label { display: inline-flex; align-items: center; gap: 6px; }
+.plugin-deployment-row input[type=checkbox] { width: 1rem; height: 1rem; }
 .plugin-row .plugin-byline { font-size: 12px; }
 .plugin-title h3 { font-size: 17px; }
 .plugin-row .plugin-actions { justify-content: flex-end; }
@@ -332,6 +337,9 @@ td strong { color: var(--ink); }
 #signin-link { display: inline-flex; align-items: center; text-decoration: none; }
 #signin-modal { width: min(100% - 28px, 490px); }
 #signin-error:empty { display: none; }
+#signin-policy[data-level="success"] { color: var(--green); }
+#signin-policy[data-level="warn"] { color: var(--amber); }
+#signin-policy[data-level="error"] { color: var(--red); }
 .account-card-head { flex-wrap: wrap; }
 .account-card-head .account-actions { max-width: 100%; }
 #api-example { white-space: pre-wrap; overflow-wrap: anywhere; }
