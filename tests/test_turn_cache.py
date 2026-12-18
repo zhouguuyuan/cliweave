@@ -46,7 +46,7 @@ for line in sys.stdin:
             import time
             time.sleep(0.1)
         if tools and n == 1:
-            emit(id="tool", method="item/tool/call", params={"tool":"t0","arguments":{}})
+            emit(id="tool", method="item/tool/call", params={"tool":"cw_T","arguments":{}})
             continue
     if method != "turn/start" and row.get("id") != "tool":
         emit(id=row["id"], result=result)

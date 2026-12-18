@@ -1,0 +1,10 @@
+{
+  "api_version": "1",
+  "id": "weekly-guard",
+  "version": "1.0.0",
+  "name": "Weekly quota guard",
+  "author": "CliWeave contributors",
+  "license": "MIT",
+  "description": "Assign Codex sign-in review or automatic official reset credit redemption below 50% weekly remaining.",
+  "hook": "account-policy"
+}

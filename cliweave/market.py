@@ -1,7 +1,8 @@
-"""Data-only plugins: the host owns both the event projection and the action."""
+"""Declarative plugins: manifests only select host-owned rules or host-owned capability modules."""
 from __future__ import annotations
 
 import json
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -15,6 +16,13 @@ FIELDS = {
     'usage': {'alias': 'string', 'account_id': 'string', 'outcome': 'string',
               'count': 'integer', 'incomplete_usage': 'boolean'},
 }
+# Capability hooks remain host-owned; a manifest can only opt into one fixed host module and never ships code.
+CAPABILITIES = {
+    'network': 'Account egress nodes',
+    'onboarding': 'GPT login machine',
+    'account-policy': 'Account policy guard',
+}
+POLICY_FEATURES = ('auto_reset', 'auth_review')
 
 
 def _object(properties, required=()):
@@ -42,16 +50,19 @@ _METADATA = {
     'license': {'enum': ['MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', 'MPL-2.0', 'GPL-3.0-only', 'GPL-3.0-or-later']},
     **{k: {'type': 'string', 'minLength': 1, 'maxLength': n, 'pattern': r'\S'}
        for k, n in [('name', 80), ('author', 80), ('description', 320)]},
-    'hook': {'enum': list(FIELDS)},
-    'when': {'type': 'object'},
+    'hook': {'enum': list(FIELDS) + list(CAPABILITIES)},
 }
 SCHEMA = {
     '$schema': 'https://json-schema.org/draft/2020-12/schema',
-    **_object(_METADATA, _METADATA),
+    **_object({**_METADATA, 'when': {'type': 'object'}}, _METADATA),
     'allOf': [
-        {'if': {'properties': {'hook': {'const': hook}}},
-         'then': {'properties': {'when': _object({k: _condition(v) for k, v in fields.items()})}}}
+        {'if': {'properties': {'hook': {'const': hook}}, 'required': ['hook']},
+         'then': {'properties': {'when': _object({k: _condition(v) for k, v in fields.items()})},
+                  'required': ['when']}}
         for hook, fields in FIELDS.items()
+    ] + [
+        {'if': {'properties': {'hook': {'enum': list(CAPABILITIES)}}, 'required': ['hook']},
+         'then': {'not': {'required': ['when']}}}
     ],
 }
 _VALIDATOR = Draft202012Validator(SCHEMA)
@@ -141,11 +152,14 @@ def install(store, payload):
         if previous:
             if previous['source'] != source or _version(item) <= _version(json.loads(previous['manifest'])):
                 raise ValueError('Update requires a newer version from the same source')
+            if previous['hook'] != item['hook']:
+                raise ValueError('An update cannot change the plugin hook')
             if previous['enabled']:
                 raise ValueError('Disable this plugin before updating it')
         elif db.execute('SELECT count(*) FROM plugins').fetchone()[0] >= 128:
             raise ValueError('Uninstall a plugin before exceeding 128 installations')
-        db.execute('INSERT OR REPLACE INTO plugins(id,source,manifest,hook) VALUES(?,?,?,?)',
+        db.execute('INSERT INTO plugins(id,source,manifest,hook) VALUES(?,?,?,?) '
+                   'ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest',
                    (item['id'], source, encoded, item['hook']))
     return {'installed': item['id'], 'enabled': False}
 
@@ -163,6 +177,11 @@ def configure(store, plugin_id, enabled, version=None):
             raise ValueError('Plugin version changed; refresh before continuing')
         if enabled:
             validate(item)
+            if item['hook'] in CAPABILITIES:
+                conflict = db.execute("SELECT id FROM plugins WHERE enabled=1 AND hook=? AND id<>?",
+                                      (item['hook'], plugin_id)).fetchone()
+                if conflict:
+                    raise ValueError(f'Another plugin ({conflict["id"]}) already provides this capability')
         db.execute('UPDATE plugins SET enabled=? WHERE id=?', (enabled, plugin_id))
     return {'enabled': enabled}
 
@@ -174,6 +193,91 @@ def uninstall(store, plugin_id):
     return {'removed': True}
 
 
+def capability(store, hook):
+    """Return the single enabled capability manifest for a host-owned hook, if any."""
+    if hook not in CAPABILITIES:
+        raise ValueError('Unknown plugin capability')
+    with store.db() as db:
+        row = db.execute('SELECT manifest FROM plugins WHERE enabled=1 AND hook=? ORDER BY id LIMIT 1',
+                         (hook,)).fetchone()
+    return json.loads(row['manifest']) if row else None
+
+
+def _policy_plugin(db, plugin_id):
+    row = db.execute('SELECT manifest,hook FROM plugins WHERE id=?', (plugin_id,)).fetchone()
+    if not row:
+        raise ValueError('Plugin is not installed')
+    if row['hook'] != 'account-policy':
+        raise ValueError('This plugin does not support per-account deployments')
+    return json.loads(row['manifest'])
+
+
+def deployments(store, plugin_id):
+    with store.db() as db:
+        _policy_plugin(db, plugin_id)
+        rows = db.execute("""SELECT account_id,feature,updated FROM plugin_accounts
+            WHERE plugin_id=? AND enabled=1 ORDER BY account_id,feature""", (plugin_id,)).fetchall()
+    grouped = {}
+    for row in rows:
+        item = grouped.setdefault(row['account_id'], {'account_id': row['account_id'], 'features': [],
+                                                      'updated': row['updated']})
+        item['features'].append(row['feature'])
+        item['features'].sort(key=POLICY_FEATURES.index)
+        item['updated'] = max(item['updated'], row['updated'])
+    return {'plugin_id': plugin_id, 'features': list(POLICY_FEATURES),
+            'data': [grouped[key] for key in sorted(grouped)]}
+
+
+def deploy(store, plugin_id, account_id, features, *, by_hook=None):
+    if (not isinstance(features, (list, tuple)) or not features
+            or any(not isinstance(value, str) for value in features)
+            or len(set(features)) != len(features)
+            or set(features) - set(POLICY_FEATURES)):
+        raise ValueError('Features must be a non-empty subset of ' + ', '.join(POLICY_FEATURES))
+    with store.db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if by_hook is not None:
+            row = db.execute('SELECT id FROM plugins WHERE hook=? AND enabled=1', (by_hook,)).fetchone()
+            if not row:
+                raise ValueError(f'No enabled plugin provides {by_hook}')
+            plugin_id = row['id']
+        _policy_plugin(db, plugin_id)
+        account = db.execute('SELECT provider FROM accounts WHERE id=?', (account_id,)).fetchone()
+        if not account:
+            raise ValueError('Account does not exist')
+        if account['provider'] != 'codex':
+            raise ValueError('Account policies require a Codex account')
+        db.execute('DELETE FROM plugin_accounts WHERE plugin_id=? AND account_id=?', (plugin_id, account_id))
+        now = time.time()
+        for feature in features:
+            db.execute('INSERT INTO plugin_accounts(plugin_id,account_id,feature,enabled,updated) VALUES(?,?,?,?,?)',
+                       (plugin_id, account_id, feature, 1, now))
+    return {'plugin_id': plugin_id, 'account_id': account_id, 'features': list(features)}
+
+
+def undeploy(store, plugin_id, account_id):
+    with store.db() as db:
+        _policy_plugin(db, plugin_id)
+        db.execute('DELETE FROM plugin_accounts WHERE plugin_id=? AND account_id=?', (plugin_id, account_id))
+    return {'plugin_id': plugin_id, 'account_id': account_id, 'removed': True}
+
+
+def assign_by_hook(store, hook, account_id, features):
+    return deploy(store, None, account_id, features, by_hook=hook)
+
+
+def deployed(store, plugin_id):
+    with store.db() as db:
+        rows = db.execute("""SELECT d.account_id,d.feature FROM plugin_accounts d
+                          JOIN accounts a ON a.id=d.account_id JOIN plugins p ON p.id=d.plugin_id
+                          WHERE d.plugin_id=? AND d.enabled=1 AND p.enabled=1 AND a.enabled=1 AND a.provider='codex'""",
+                          (plugin_id,)).fetchall()
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row['account_id'], set()).add(row['feature'])
+    return {account_id: sorted(features) for account_id, features in grouped.items()}
+
+
 @lru_cache(maxsize=128)
 def _predicate(encoded):
     item = json.loads(encoded)
@@ -183,6 +287,8 @@ def _predicate(encoded):
 
 def simulate(item, event):
     encoded = validate(item)
+    if item['hook'] not in FIELDS:
+        raise ValueError('Capability plugins do not evaluate request or usage events')
     fields = FIELDS[item['hook']]
     schema = _object({k: {'type': v} for k, v in fields.items()}, item['when'])
     _validate(Draft202012Validator(schema), event)

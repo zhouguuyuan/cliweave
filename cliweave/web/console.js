@@ -261,6 +261,9 @@ function renderAccountCard(account) {
     createActionButton('Check authentication', 'check-account', account.id),
     createActionButton('Edit', 'edit-account', account.id),
     createActionButton('Clear state', 'reset-state', account.id),
+  );
+  if (account.provider === 'codex') actions.append(createActionButton('Use official reset', 'reset-quota', account.id));
+  actions.append(
     createActionButton(account.pending_login ? 'View sign-in' : canSignIn(account) ? 'Sign in with ChatGPT' : 'Native sign-in command', 'login-account', account.id),
     createActionButton('Add route', 'profile-route', account.id),
   );
@@ -749,6 +752,87 @@ async function importPlugin(file) {
   });
 }
 
+const PLUGIN_LABELS = {
+  request: 'Request rule',
+  usage: 'Usage report',
+  network: 'Egress nodes',
+  onboarding: 'Login machine',
+  'account-policy': 'Account policy',
+};
+
+const CAPABILITY_WARNINGS = {
+  network: 'Account egress node selection and the node management API become active. Existing bindings keep using their node even after disabling or uninstalling this plugin.',
+  onboarding: 'CliWeave will read only status from the local GPT login machine over loopback. Credentials are never proxied through CliWeave.',
+  'account-policy': 'Scheduled policy runs can consume official provider reset credits when the weekly window is below 50%, and flag unconfirmed sign-ins for review. No accounts are removed.',
+};
+
+function networkPluginEnabled() {
+  return state.plugins.some(item => item.installed && item.enabled && item.manifest?.hook === 'network');
+}
+
+function policyActionText(entry) {
+  let text = `${displayValue(entry.account_id)} · ${displayValue(entry.feature)}: ${displayValue(entry.action)}`;
+  if (hasValue(entry.outcome)) text += ` (${entry.outcome})`;
+  if (entry.refresh_failed) text += ' · quota refresh failed';
+  if (hasValue(entry.error)) text += ` · ${entry.error}`;
+  return text;
+}
+
+function renderPolicyResult(row, report, ran) {
+  row.querySelector('.plugin-result')?.remove();
+  const box = appendText(row, 'div', null, 'plugin-result');
+  box.setAttribute('role', 'status');
+  if (!ran || !report || typeof report !== 'object') {
+    appendText(box, 'strong', 'No policy report yet.');
+    appendText(box, 'p', 'Run policy to check assigned accounts. Viewing this report never redeems reset credits.');
+    return;
+  }
+  const actionsList = Array.isArray(report.actions) ? report.actions : [];
+  appendText(box, 'strong', `Last checked ${epochDate(report.checked_at)} · ${numberValue(report.accounts)} assigned accounts · ${actionsList.length} policy events.`);
+  if (actionsList.length) {
+    const lines = appendText(box, 'ol');
+    actionsList.forEach(entry => appendText(lines, 'li', policyActionText(entry)));
+  }
+}
+
+async function showPluginDeployments(row, path) {
+  row.querySelector('.plugin-deployments')?.remove();
+  const { data, features } = await api(`${path}/deployments`);
+  const box = appendText(row, 'div', null, 'plugin-deployments');
+  const candidates = state.accounts.filter(account => account.provider === 'codex');
+  if (!candidates.length) {
+    appendText(box, 'p', 'Register a Codex account before assigning policy features.', 'empty-state');
+    return;
+  }
+  const assigned = new Map((Array.isArray(data) ? data : []).map(item => [item.account_id, new Set(item.features)]));
+  candidates.forEach(account => {
+    const line = appendText(box, 'div', null, 'plugin-deployment-row');
+    appendText(line, 'strong', account.id);
+    const selected = assigned.get(account.id) || new Set();
+    (Array.isArray(features) ? features : []).forEach(feature => {
+      const label = makeElement('label');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.value = feature;
+      input.checked = selected.has(feature);
+      label.append(input, document.createTextNode(feature === 'auto_reset' ? ' Reset below 50%' : ' Review sign-in'));
+      line.append(label);
+      const hint = feature === 'auto_reset'
+        ? 'Use an official reset credit when the weekly window is below 50%.'
+        : 'Flag unconfirmed sign-ins for review without removing the account.';
+      label.title = hint;
+    });
+    const save = appendText(line, 'button', 'Save', 'button button-quiet');
+    save.type = 'button';
+    save.addEventListener('click', () => run(async () => {
+      const chosen = Array.from(line.querySelectorAll('input:checked')).map(input => input.value);
+      if (chosen.length) await api(`${path}/deployments`, 'POST', { account_id: account.id, features: chosen });
+      else await api(`${path}/deployments/${encodeURIComponent(account.id)}`, 'DELETE');
+      statusMessage(`${account.id}: policy deployment saved (${chosen.join(', ') || 'none'}).`);
+    }, save));
+  });
+}
+
 function renderPlugins() {
   const list = $('#plugin-list');
   list.replaceChildren();
@@ -768,7 +852,7 @@ function renderPlugins() {
     const info = appendText(row, 'div');
     const title = appendText(info, 'div', null, 'plugin-title');
     appendText(title, 'h3', name);
-    title.append(createTag(hook === 'request' ? 'Request rule' : 'Usage report'));
+    title.append(createTag(PLUGIN_LABELS[hook] || 'Plugin'));
     if (installed) title.append(createPill(enabled ? 'Enabled' : 'Disabled', enabled ? 'status-good' : ''));
     appendText(info, 'p', description);
     appendText(info, 'p', `${source === 'local' ? 'Local file' : 'Bundled'} · ${author} · v${version} · ${license}`, 'plugin-byline');
@@ -788,7 +872,7 @@ function renderPlugins() {
     if (!installed || update) {
       if (enabled) appendText(actions, 'span', `Disable to update to ${update.version}`);
       else action(installed ? `Update to ${update.version}` : 'Install', () =>
-        changePlugin('/plugins', 'POST', { id }, 'Installed. Review the rule before enabling it.'), 'secondary');
+        changePlugin('/plugins', 'POST', { id }, 'Installed. Review the plugin before enabling it.'), 'secondary');
     }
     if (!installed) continue;
     if (hook === 'usage' && enabled) {
@@ -804,15 +888,48 @@ function renderPlugins() {
         }
       }, 'primary');
     }
+    if (hook in CAPABILITY_WARNINGS && enabled) {
+      const runLabel = hook === 'account-policy' ? 'Run policy' : hook === 'onboarding' ? 'Machine status' : 'Check nodes';
+      action(runLabel, async () => {
+        const result = await api(`${path}/run`, 'POST');
+        if (hook === 'account-policy') {
+          renderPolicyResult(row, result, true);
+          return;
+        }
+        row.querySelector('.plugin-result')?.remove();
+        const box = appendText(row, 'div', null, 'plugin-result');
+        box.setAttribute('role', 'status');
+        if (hook === 'onboarding') {
+          appendText(box, 'strong', result.available ? `Login machine reachable at ${result.url}; running: ${result.running}` : `Login machine unreachable at ${result.url || 'localhost'}.`);
+        } else {
+          appendText(box, 'strong', `${numberValue(result.nodes)} egress nodes stored.`);
+        }
+      }, 'primary');
+      if (hook === 'account-policy') {
+        action('View report', async () => {
+          const result = await api(`${path}/report`);
+          renderPolicyResult(row, result.report, result.ran);
+        });
+        action('Assign accounts', () => showPluginDeployments(row, path));
+      }
+    }
     const toggle = () => changePlugin(path, 'PATCH', { version, enabled: !enabled }, enabled ? 'Plugin disabled.' : 'Plugin enabled.');
     action(enabled ? 'Disable' : 'Enable', () => {
       if (enabled || hook === 'usage') return toggle();
+      if (hook in CAPABILITY_WARNINGS) {
+        openConfirm({ title: `Enable ${PLUGIN_LABELS[hook].toLowerCase()} plugin?`, message: `${name} (${id})`,
+          warning: CAPABILITY_WARNINGS[hook], label: 'Enable', action: toggle });
+        return;
+      }
       openConfirm({ title: 'Enable request rule?', message: `${name} (${id})`,
         warning: `New sessions matching all of these conditions will be rejected on every API: ${JSON.stringify(manifest.when)}`,
         label: 'Enable', action: toggle });
     }, enabled ? 'quiet' : 'primary');
     action('Uninstall', () => openConfirm({ title: 'Uninstall plugin?', message: `${name} (${id})`,
-      warning: 'This removes the installed rule. Accounts, routes and usage records are kept.', label: 'Uninstall',
+      warning: hook in CAPABILITY_WARNINGS
+        ? 'This removes the installed capability plugin. Account settings, routes, usage records and native credentials are kept, but the capability stops applying immediately.'
+        : 'This removes the installed rule. Accounts, routes and usage records are kept.',
+      label: 'Uninstall',
       action: () => changePlugin(path, 'DELETE', undefined, 'Plugin uninstalled.'),
     }), 'danger');
   }
@@ -848,18 +965,20 @@ function updateOutcomeOptions() {
 
 async function loadData() {
   if (!state.key) throw new Error('Enter the CliWeave management key first.');
-  const [overview, accounts, routes, usage, capabilities] = await Promise.all([
+  const [overview, accounts, routes, usage, capabilities, plugins] = await Promise.all([
     api('/overview'),
     api('/accounts'),
     api('/routes'),
     api('/usage'),
     api('/capabilities'),
+    api('/plugins'),
   ]);
   state.overview = overview;
   state.accounts = Array.isArray(accounts.data) ? accounts.data : [];
   state.routes = Array.isArray(routes.data) ? routes.data : [];
   state.usage = Array.isArray(usage.data) ? usage.data : [];
   state.capabilities = capabilities;
+  state.plugins = Array.isArray(plugins.data) ? plugins.data : [];
   const validIds = new Set(state.accounts.map(account => account.id));
   state.selectedAccounts = new Set(Array.from(state.selectedAccounts).filter(id => validIds.has(id)));
   updateOutcomeOptions();
@@ -924,6 +1043,8 @@ function clearSignIn() {
   $('#signin-link').removeAttribute('href');
   $('#signin-link').hidden = $('#signin-cancel').hidden = $('#signin-route').hidden = true;
   setText('#signin-error', '');
+  setText('#signin-policy', '');
+  $('#signin-policy').hidden = true;
   setText('#signin-state', '');
 }
 
@@ -987,9 +1108,30 @@ async function pollSignIn(flow) {
     $('#signin-link').removeAttribute('href');
     $('#signin-link').hidden = $('#signin-cancel').hidden = true;
     if (result.phase !== 'authenticated') {
-      setText('#signin-state', result.error || `Sign-in ${result.phase}.`);
+      const labels = {
+        waiting: 'Waiting for the official Codex client…',
+        cancelled: 'Sign-in cancelled. The profile was not removed.',
+        expired: result.error || 'Sign-in timed out; start again explicitly. No automatic retry.',
+        failed: result.error || 'Sign-in failed. The profile was not removed.',
+      };
+      setText('#signin-state', result.error || labels[result.phase] || `Sign-in ${result.phase}.`);
       await loadData();
       return;
+    }
+    const policy = result.policy_deployment;
+    if (policy) {
+      const policyElement = $('#signin-policy');
+      policyElement.hidden = false;
+      if (policy.status === 'deployed') {
+        policyElement.textContent = `Weekly guard deployed: ${(policy.features || []).join(', ')}.`;
+        policyElement.dataset.level = 'success';
+      } else if (policy.status === 'plugin_disabled') {
+        policyElement.textContent = 'Weekly guard not deployed: no account-policy plugin is enabled.';
+        policyElement.dataset.level = 'warn';
+      } else {
+        policyElement.textContent = `Weekly guard deployment failed (${policy.error || 'error'}); sign-in remains authenticated.`;
+        policyElement.dataset.level = 'error';
+      }
     }
     setText('#signin-state', 'Approval received. Checking this profile…');
     const base = `/accounts/${encodeURIComponent(flow.id)}`;
@@ -1053,9 +1195,14 @@ function fillAccountForm(account) {
   $('#account-node-url').value = '';
   $('#account-node-hint').textContent = '';
   $('#account-form-error').textContent = '';
+  const showNodes = networkPluginEnabled();
+  const nodeField = $('#account-node-field');
+  const nodeTools = $('#account-node-tools');
+  if (nodeField) nodeField.hidden = !showNodes;
+  if (nodeTools) nodeTools.hidden = !showNodes;
   openModal('account-modal');
-  (account ? select : $('#account-id')).focus();
-  loadAccountNodes(nodeGeneration);
+  (account ? (showNodes ? select : $('#account-label')) : $('#account-id')).focus();
+  if (showNodes) loadAccountNodes(nodeGeneration);
 }
 
 async function loadAccountNodes(generation) {
@@ -1144,7 +1291,8 @@ async function submitAccountForm(event) {
   const error = $('#account-form-error');
   error.textContent = '';
   const data = new FormData(form);
-  if ($('#account-node-url').value.trim() || $('#account-node-import').disabled) {
+  const showNodes = networkPluginEnabled();
+  if (showNodes && ($('#account-node-url').value.trim() || $('#account-node-import').disabled)) {
     error.textContent = 'Finish importing the subscription and select a node, or clear the URL before saving.';
     return;
   }
@@ -1153,8 +1301,10 @@ async function submitAccountForm(event) {
     if (state.editingAccountId) {
       const account = state.accounts.find(item => item.id === state.editingAccountId);
       const patch = accountPatchFromForm(form);
-      const selectedNodeId = $('#account-node-id').value || null;
-      if (String(account?.node_id ?? '') !== String(selectedNodeId ?? '')) patch.node_id = selectedNodeId;
+      if (showNodes) {
+        const selectedNodeId = $('#account-node-id').value || null;
+        if (String(account?.node_id ?? '') !== String(selectedNodeId ?? '')) patch.node_id = selectedNodeId;
+      }
       await api(`/accounts/${encodeURIComponent(state.editingAccountId)}`, 'PATCH', patch);
       closeModal('account-modal');
       await loadData();
@@ -1165,7 +1315,8 @@ async function submitAccountForm(event) {
     const provider = String(data.get('provider') || '');
     const directory = String(data.get('directory') || '').trim();
     const isolated = data.get('isolated') === 'on';
-    const body = { id, provider, node_id: $('#account-node-id').value || null };
+    const body = { id, provider };
+    if (showNodes) body.node_id = $('#account-node-id').value || null;
     if (directory) body.directory = directory;
     else if (isolated) body.isolated = true;
     await api('/accounts', 'POST', body);
@@ -1364,6 +1515,16 @@ function accountAction(action, id) {
     await loadData();
     statusMessage('Local state cleared. Provider quotas are unchanged.');
   }});
+  if (action === 'reset-quota') openConfirm({ title: 'Use official Codex reset credit?',
+    message: `Consume one available official reset credit for account ${id} and reset eligible provider quota windows?`,
+    warning: 'This redeems an official provider reset credit and cannot be undone. Local state reset is a separate action.',
+    label: 'Use reset credit', action: async () => {
+      const payload = await api(`/accounts/${encodeURIComponent(id)}/reset-quota`, 'POST', {});
+      await loadData();
+      const refresh = payload.quota_refresh === 'updated' ? ' Quota refreshed.'
+        : payload.quota_refresh === 'failed' ? ' Quota refresh failed; previous observation retained.' : '';
+      statusMessage(`${id}: official reset outcome ${payload.outcome || 'unknown'}.${refresh}`);
+    }});
 }
 
 function routeAction(action, alias, accountId) {

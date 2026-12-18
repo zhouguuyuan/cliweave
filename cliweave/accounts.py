@@ -109,6 +109,16 @@ class Store:
                 CREATE TABLE IF NOT EXISTS plugins(
                     id TEXT PRIMARY KEY, source TEXT NOT NULL, manifest TEXT NOT NULL,
                     hook TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS plugin_accounts(
+                    plugin_id TEXT NOT NULL REFERENCES plugins(id) ON DELETE CASCADE,
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    feature TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+                    updated REAL NOT NULL, PRIMARY KEY(plugin_id, account_id, feature));
+                CREATE TABLE IF NOT EXISTS policy_reports(
+                    plugin_id TEXT PRIMARY KEY REFERENCES plugins(id) ON DELETE CASCADE, report TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS policy_resets(
+                    account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                    window_key TEXT NOT NULL, outcome TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS usage(
                     account_id TEXT NOT NULL, alias TEXT NOT NULL, outcome TEXT NOT NULL,
                     count INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -149,12 +159,20 @@ class Store:
             raise ValueError("Gateway key is too short")
         return value
 
+    @staticmethod
+    def _network_enabled(db):
+        return db.execute("SELECT 1 FROM plugins WHERE enabled=1 AND hook='network' LIMIT 1").fetchone() is not None
+
     def nodes(self):
         with self.db() as db:
+            if not self._network_enabled(db):
+                raise ValueError("Account egress nodes require an enabled network plugin")
             return [dict(row) for row in db.execute("SELECT id,name FROM nodes ORDER BY rowid")]
 
     def import_nodes(self, nodes):
         with self.db() as db:
+            if not self._network_enabled(db):
+                raise ValueError("Account egress nodes require an enabled network plugin")
             result = []
             for node in nodes:
                 config = json.dumps(node, sort_keys=True, ensure_ascii=False, allow_nan=False)
@@ -165,6 +183,8 @@ class Store:
 
     def remove_node(self, node_id):
         with self.db() as db:
+            if not self._network_enabled(db):
+                raise ValueError("Account egress nodes require an enabled network plugin")
             try:
                 if not db.execute("DELETE FROM nodes WHERE id=?", (node_id,)).rowcount:
                     raise ValueError("Node does not exist")
@@ -176,6 +196,8 @@ class Store:
         if node_id is None:
             db.execute("DELETE FROM account_nodes WHERE account_id=?", (account_id,))
             return
+        if not Store._network_enabled(db):
+            raise ValueError("Account egress nodes require an enabled network plugin")
         identifier(node_id)
         if not db.execute("SELECT 1 FROM nodes WHERE id=?", (node_id,)).fetchone():
             raise ValueError("Node does not exist; refresh the node list")
@@ -211,7 +233,8 @@ class Store:
                 WHERE a.id=?""", (account_id,)).fetchone()
         if row is None:
             raise ValueError("Account does not exist")
-        return Account(row["id"], row["provider"], row["directory"], bool(row["enabled"]), row["config"])
+        return Account(row["id"], row["provider"], row["directory"], bool(row["enabled"]),
+                       row["config"])
 
     def accounts(self):
         with self.db() as db:
@@ -298,7 +321,8 @@ class Store:
                     CAST(r.uses AS REAL)/COALESCE(s.weight,1),a.id""", {"alias": alias, "sid": sid})
             incompatible = {}
             for row in candidates:
-                account = Account(row["account_id"], row["provider"], row["directory"], node_config=row["config"])
+                account = Account(row["account_id"], row["provider"], row["directory"],
+                                  node_config=row["config"])
                 target = Target(row["model"], account, alias, row["created"])
                 # Rebuilding under the same name is not the original registration; verify within the same transaction before accounting.
                 if required is not None and target != required:

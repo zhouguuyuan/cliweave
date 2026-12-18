@@ -1,0 +1,10 @@
+{
+  "api_version": "1",
+  "id": "egress-nodes",
+  "version": "1.0.0",
+  "name": "Account egress nodes",
+  "author": "CliWeave contributors",
+  "license": "MIT",
+  "description": "Manage account node bindings. Existing bindings remain enforced when management is disabled.",
+  "hook": "network"
+}

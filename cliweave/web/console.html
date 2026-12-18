@@ -184,7 +184,7 @@ cliweave front --client codex --model &lt;alias&gt; --cwd /path/to/project</pre>
         <section class="tab-panel" id="plugins" role="tabpanel" aria-labelledby="tab-plugins" hidden>
           <div class="plugin-tools">
             <input type="search" id="plugin-search" aria-label="Search plugins" placeholder="Search plugins, authors or aliases">
-            <select id="plugin-filter" aria-label="Filter plugins"><option value="all">All plugins</option><option value="installed">Installed</option><option value="request">Request rules</option><option value="usage">Usage reports</option></select>
+            <select id="plugin-filter" aria-label="Filter plugins"><option value="all">All plugins</option><option value="installed">Installed</option><option value="request">Request rules</option><option value="usage">Usage reports</option><option value="network">Egress nodes</option><option value="onboarding">Login machine</option><option value="account-policy">Account policies</option></select>
             <button type="button" class="button button-secondary" id="plugin-import" disabled>Import JSON</button>
             <input type="file" id="plugin-file" accept=".json,application/json" hidden>
           </div>
@@ -194,7 +194,7 @@ cliweave front --client codex --model &lt;alias&gt; --cwd /path/to/project</pre>
             <pre class="code-block">cliweave plugin init my-plugin
 cliweave plugin validate my-plugin.json
 cliweave plugin test my-plugin.json '{"max_tokens":9000}'</pre>
-            <p>Use <code>--hook usage</code> with <code>init</code> for a report. See <code>docs/marketplace.md</code> for the API and how to submit a plugin to the open-source catalog.</p>
+            <p>Use <code>--hook usage</code> with <code>init</code> for a report, or <code>--hook network|onboarding|account-policy</code> for a host-owned capability. See <code>docs/marketplace.md</code> for the API and how to submit a plugin to the open-source catalog.</p>
           </details>
         </section>
 
@@ -211,11 +211,11 @@ cliweave plugin test my-plugin.json '{"max_tokens":9000}'</pre>
       <div class="modal-heading"><div><h2 id="account-modal-title">Add account</h2></div><button class="icon-button modal-close" type="button" data-close-modal="account-modal" aria-label="Close">×</button></div>
       <p class="modal-description" id="account-modal-description">Register a reference to a native directory without reading or copying its tokens.</p>
       <div class="modal-fields"><label for="account-id">Account ID<input id="account-id" name="id" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,95}" placeholder="e.g. work-codex"></label><label for="account-provider">Client<select id="account-provider" name="provider"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="agy">agy</option></select></label><label class="full-field" for="account-directory">Existing native configuration directory<input id="account-directory" name="directory" placeholder="Leave blank for an isolated or default directory"><small>Uncheck the option below to use an existing absolute path or leave blank for the native default.</small></label><label class="check-field full-field"><input id="account-isolated" name="isolated" type="checkbox"><span>Create an isolated native directory</span></label>
-        <label class="full-field" for="account-node-id">Proxy node
+        <label class="full-field" for="account-node-id" id="account-node-field">Proxy node
           <select id="account-node-id"><option value="">Inherit environment</option></select>
           <small>Applies to new native sessions. Your browser uses its own network settings.</small>
         </label>
-        <div class="full-field node-subscription-tools">
+        <div class="full-field node-subscription-tools" id="account-node-tools">
           <label for="account-node-url">Import HTTPS Clash subscription<input id="account-node-url" type="password" autocomplete="off" placeholder="Subscription URL"></label>
           <div class="profile-actions">
             <button class="button button-quiet" type="button" id="account-node-import">Import nodes</button>
@@ -242,6 +242,7 @@ cliweave plugin test my-plugin.json '{"max_tokens":9000}'</pre>
       <div id="signin-progress" hidden>
         <div class="profile-label"><span>Codex</span><strong id="signin-account"></strong></div>
         <p class="modal-description" id="signin-state" role="status"></p>
+        <p class="modal-description" id="signin-policy" role="status" hidden></p>
         <div class="profile-actions">
           <a class="button button-primary" id="signin-link" target="_blank" rel="noreferrer noopener" hidden>Open OpenAI sign-in ↗</a>
           <button class="button button-quiet" type="button" id="signin-cancel" hidden>Cancel sign-in</button>

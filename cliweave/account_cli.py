@@ -22,7 +22,7 @@ def add_commands(commands):
     locations = add.add_mutually_exclusive_group()
     locations.add_argument("--directory", help="Absolute path to an existing native configuration directory")
     locations.add_argument("--isolated", action="store_true", help="Create an empty isolated native directory, then sign in separately")
-    for action in ("login", "check", "remove", "enable", "disable", "models", "quota", "reset-state", "reset-usage"):
+    for action in ("login", "check", "remove", "enable", "disable", "models", "quota", "reset-quota", "reset-state", "reset-usage"):
         sub = actions.add_parser(action)
         sub.add_argument("id")
         if action == "models":
@@ -86,6 +86,28 @@ def run(args):
                 except (ValueError, OSError, TimeoutError) as exc:
                     value = snapshot("native", status="error", error=getattr(exc, "code", "native_quota_unavailable"))
                 output = store.save_quota(args.id, value)
+            elif args.action == "reset-quota":
+                from .provider_reset import ProviderResetError, consume_reset
+                from .quotas import query_quota
+                async def redeem():
+                    async with asyncio.timeout(45):
+                        result = await consume_reset(account, store=store)
+                    if result.get("outcome") == "reset":
+                        try:
+                            async with asyncio.timeout(30):
+                                refreshed = await query_quota(account)
+                            store.save_quota(args.id, refreshed)
+                        except (ValueError, OSError, TimeoutError):
+                            pass
+                    return result
+                try:
+                    result = asyncio.run(redeem())
+                except ProviderResetError as exc:
+                    raise ValueError(str(exc)) from exc
+                except (ValueError, OSError, TimeoutError) as exc:
+                    raise ValueError("Official provider reset failed; check native sign-in and client version") from exc
+                output = {"account_id": args.id, "outcome": result.get("outcome"),
+                          "provider_quota_reset_attempted": result["attempted"]}
             elif args.action in {"reset-state", "reset-usage"}:
                 output = store.bulk([args.id], args.action.replace("-", "_"))
             elif args.action == "models":

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import re
 import time
 import uuid
 
@@ -11,8 +12,11 @@ from _cliweave_stream_kernel import EventFrames as _EventFrames
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .bridge import LIMIT, request_option_error
+from .bridge import LIMIT, checked_image, request_option_error
 from .response_history import visible_items
+from .turn_stream import TurnStream
+
+DATA_IMAGE = re.compile(r"data:(image/[A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/]+={0,2})", re.IGNORECASE)
 
 
 class ProtocolError(ValueError):
@@ -29,6 +33,39 @@ def text_content(content):
         if not isinstance(block, dict) or block.get("type") not in {"text", "input_text", "output_text"} or not isinstance(block.get("text"), str):
             raise ProtocolError("Only text and client tools are supported; images and other content blocks are unsupported")
         blocks.append({"type": "text", "text": block["text"]})
+    return blocks
+
+
+def tool_image(block):
+    url = block.get("image_url")
+    if not isinstance(url, str) or block.get("file_id") is not None:
+        raise ProtocolError("Tool result images require an inline base64 data URL")
+    match = DATA_IMAGE.fullmatch(url)
+    if not match:
+        raise ProtocolError("Tool result images require an inline base64 data URL; remote URLs and file IDs are not fetched")
+    try:
+        media_type, data = checked_image(match.group(1), match.group(2))
+    except ValueError as exc:
+        raise ProtocolError(str(exc)) from exc
+    return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}
+
+
+def tool_content(content):
+    """Responses tool outputs preserve ordered text and inline images without remote fetches."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise ProtocolError("Tool result content must be text or a list of content blocks")
+    blocks = []
+    for block in content:
+        if not isinstance(block, dict):
+            raise ProtocolError("Invalid tool result content block")
+        if block.get("type") in {"text", "input_text", "output_text"} and isinstance(block.get("text"), str):
+            blocks.append({"type": "text", "text": block["text"]})
+        elif block.get("type") in {"input_image", "image_url"}:
+            blocks.append(tool_image(block))
+        else:
+            raise ProtocolError("Tool result content supports text and inline data-URL images only")
     return blocks
 
 
@@ -81,6 +118,10 @@ def normalize(body, protocol):
         raise ProtocolError("Request must be a JSON object")
     if error := request_option_error(body):
         raise ProtocolError(error)
+    if protocol == "chat" and ("functions" in body or "function_call" in body):
+        raise ProtocolError("Legacy Chat functions are unsupported; use tools and tool_calls")
+    if "parallel_tool_calls" in body and type(body["parallel_tool_calls"]) is not bool:
+        raise ProtocolError("parallel_tool_calls must be a boolean")
     if body.get("previous_response_id") or body.get("conversation"):
         raise ProtocolError("previous_response_id and server-side conversation are unsupported; provide the complete ordered history")
     if body.get("background"):
@@ -96,7 +137,8 @@ def normalize(body, protocol):
     if body.get("n", 1) != 1 or body.get("audio") or body.get("modalities", ["text"]) != ["text"]:
         raise ProtocolError("Only a single text response is supported")
     result = {"model": body.get("model"), "max_tokens": body.get("max_output_tokens", body.get("max_completion_tokens", body.get("max_tokens", 4096))),
-              "stream": body.get("stream", False), "messages": [], "tools": []}
+              "stream": body.get("stream", False), "messages": [], "tools": [],
+              "parallel_tool_calls": body.get("parallel_tool_calls", True)}
     mapping = {}
     expanded = []
     for tool in body.get("tools", []):
@@ -107,10 +149,10 @@ def normalize(body, protocol):
             for nested in tool["tools"]:
                 if not isinstance(nested, dict):
                     raise ProtocolError("Invalid namespace tool definition")
-                expanded.append({**nested, "_namespace": namespace})
+                expanded.append((namespace, nested))
         else:
-            expanded.append(tool)
-    for tool in expanded:
+            expanded.append((None, tool))
+    for namespace, tool in expanded:
         if not isinstance(tool, dict):
             raise ProtocolError("Invalid tool definition")
         kind = tool.get("type", "function")
@@ -119,8 +161,9 @@ def normalize(body, protocol):
             raise ProtocolError("Only function/custom client tools are supported; namespace/server tools require explicit adaptation")
         if spec.get("strict") is not None and (type(spec["strict"]) is not bool or spec["strict"]):
             raise ProtocolError("Native strict tool generation guarantees are unsupported; post-hoc validation is not a substitute")
-        namespace = tool.get("_namespace")
         name = namespace + "/" + spec["name"] if namespace else spec["name"]
+        if name in mapping:
+            raise ProtocolError("Duplicate or ambiguous tool name; no tools registered")
         mapping[name] = {"type": kind, "namespace": namespace, "name": spec["name"]} if namespace else kind
         schema = ({"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"], "additionalProperties": False}
                   if kind == "custom" else spec.get("parameters", {"type": "object", "properties": {}}))
@@ -138,8 +181,12 @@ def normalize(body, protocol):
     elif isinstance(choice, dict):
         spec = choice.get("function", choice)
         name = spec.get("name")
-        if spec.get("namespace"):
-            name = spec["namespace"] + "/" + name
+        namespace = spec.get("namespace")
+        if namespace:
+            name = namespace + "/" + name
+        metadata = mapping.get(name)
+        if (metadata.get("namespace") if isinstance(metadata, dict) else None) != namespace:
+            raise ProtocolError("Tool choice does not match the declared namespace")
         result["tool_choice"] = {"type": "tool", "name": name}
     else:
         raise ProtocolError("tool_choice is invalid")
@@ -175,9 +222,12 @@ def normalize(body, protocol):
             chat_result = kind == "message" and role == "tool"
             output = item.get("content" if chat_result else "output")
             call_id = item.get("tool_call_id" if chat_result else "call_id")
+            content = text_content(output) if chat_result else tool_content(output)
             result["messages"].append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id,
-                    "content": text_content(output), "is_error": item.get("is_error", False)}]})
+                    "content": content, "is_error": item.get("is_error", False)}]})
         elif kind == "message" and role in {"user", "assistant", "system", "developer"}:
+            if role == "assistant" and item.get("function_call") is not None:
+                raise ProtocolError("Legacy Chat function_call history is unsupported; use tool_calls")
             raw_content = item.get("content", "")
             if raw_content is None and role == "assistant" and item.get("tool_calls"):
                 raw_content = ""
@@ -233,9 +283,10 @@ def response_item(block, index, custom):
             "arguments": json.dumps(block["input"], ensure_ascii=False), "status": "completed"}
 
 
-def response_base(model):
+def response_base(model, parallel_tool_calls=True):
     return {"id": "resp_" + uuid.uuid4().hex, "object": "response", "created_at": int(time.time()), "model": model,
-            "status": "in_progress", "output": [], "error": None, "incomplete_details": None, "store": False, "parallel_tool_calls": False}
+            "status": "in_progress", "output": [], "error": None, "incomplete_details": None, "store": False,
+            "parallel_tool_calls": bool(parallel_tool_calls)}
 
 
 def openai_usage(raw):
@@ -302,6 +353,8 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
     opened, call_ids = set(), set()
     started = False
     sequence = 0
+    native = isinstance(response, TurnStream)
+    source = response.frames() if native else message_events(response)
     def encode(kind, **fields):
         nonlocal sequence
         row = {"type": kind, "sequence_number": sequence, **fields}
@@ -321,7 +374,7 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
             yield encode("response.in_progress", response=dict(base))
         else:
             yield chat({"role": "assistant"})
-        async for event in message_events(response):
+        async for event in source:
             kind = event["type"]
             if kind == "error":
                 if protocol == "responses":
@@ -456,7 +509,11 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
         else:
             yield "data: " + json.dumps({"error": error}, ensure_ascii=False) + "\n\n"
     finally:
-        await response.body_iterator.aclose()
+        await source.aclose()
+        if native:
+            await response.events.aclose()
+        else:
+            await response.body_iterator.aclose()
 
 
 def install_protocols(app, execute, request_error):
@@ -492,26 +549,26 @@ def install_protocols(app, execute, request_error):
             raise
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             raise request_error(400, "invalid_request_error", str(exc) if isinstance(exc, ProtocolError) else "Invalid protocol request format") from exc
-        base = response_base(normalized["model"])
+        base = response_base(normalized["model"], normalized.get("parallel_tool_calls", True))
         base["store"] = protocol == "responses" and body.get("store") is True
         # Account binding stays process-local and is never accepted from request bodies or client headers.
         implicit_limit = not any(key in body for key in ("max_output_tokens", "max_completion_tokens", "max_tokens"))
         response, target = await execute(request, normalized, required=required, implicit_limit=implicit_limit,
-                                         cache_key=cache_key)
+                                         cache_key=cache_key, frontend=protocol)
         def completed(output):
             output["store"] = bool(history.save(body, output, owner, target=target))
             if body.get("store") is True:
                 output["metadata"] = {"cliweave_history": "memory-visible-only", "cliweave_history_ttl_seconds": "900"}
-        if isinstance(response, StreamingResponse):
+        if isinstance(response, TurnStream):
             return StreamingResponse(translate_stream(response, protocol, normalized["model"], custom, base=base,
                 on_complete=completed if protocol == "responses" else None,
                 include_usage=body.get("stream_options", {}).get("include_usage", False)),
                 media_type="text/event-stream", headers=dict(response.headers))
-        payload = json.loads(response.body)
+        payload, headers = response
         output = finish_response(base, payload, custom) if protocol == "responses" else finish_chat(payload)
         if protocol == "responses":
             completed(output)
-        return JSONResponse(output, headers={k: v for k, v in response.headers.items() if k.lower() not in {"content-length", "content-type"}})
+        return JSONResponse(output, headers=headers)
 
     @app.post("/v1/responses")
     async def responses(request: Request):

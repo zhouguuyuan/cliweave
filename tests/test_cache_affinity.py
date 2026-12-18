@@ -187,7 +187,7 @@ def test_codex_tool_usage_is_settled_only_once(timing):
         await update(120, 100, 7)
         assert session._take_usage() == (expected if timing == 'missing' else None)
         if timing == 'missing':
-            session._reported_total = {"inputTokens": 120, "cachedInputTokens": 100, "outputTokens": 7}
+            session._reported_total = {'inputTokens': 120, 'cachedInputTokens': 100, 'outputTokens': 7}
         await update(280, 230, 10)
         await session.native_event({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}})
         assert session._queue.get_nowait()['usage'] == {'input_tokens': 30, 'cache_read_input_tokens': 130, 'output_tokens': 3}
@@ -282,9 +282,9 @@ def test_catalog_order_is_stable_without_mutating_caller(bridge):
     session = bridge(SimpleNamespace(model='m'))
     tools = [{'name': name, 'input_schema': {'type': 'object'}} for name in ('Z', 'A')]
     session._configure_tools({'tools': tools})
-    first = session._tool_mapping()
+    first = session._native_tools()
     session._configure_tools({'tools': tools[::-1]})
-    assert first == session._tool_mapping()
+    assert first == session._native_tools()
     assert [tool['name'] for tool in tools] == ['Z', 'A']
     session._configure_tools({'tools': tools, 'tool_choice': {'type': 'tool', 'name': 'A'}})
-    assert list(session._names) == ['t1']
+    assert list(session._names) == ['cw_A']
