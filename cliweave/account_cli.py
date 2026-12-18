@@ -47,7 +47,7 @@ def add_commands(commands):
     front.add_argument("--print", dest="print_mode", action="store_true", help="Print a single turn from the native frontend")
     front.add_argument("--prompt")
     front.add_argument("--reuse-thread", action="store_true",
-                       help="Allow matching Codex backend turns to retain an idle native thread for up to 120 seconds")
+                       help="Allow matching Codex backend turns to retain an idle native thread for up to 600 seconds (automatic with a Claude Code session ID)")
 
 
 def run(args):

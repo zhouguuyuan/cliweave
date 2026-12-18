@@ -36,6 +36,14 @@ from .turn_cache import TurnPrefix
 THREAD_REUSE_TTL = 600
 
 
+def _thread_reuse_enabled(headers):
+    """Use Claude Code's documented session identity as an implicit reuse opt-in."""
+    explicit = headers.get("x-cliweave-thread-reuse")
+    if explicit is not None:
+        return explicit.strip() == "1"
+    return bool(headers.get("x-claude-code-session-id", "").strip())
+
+
 class RequestError(ValueError):
     def __init__(self, status, code, message):
         self.status, self.code = status, code
@@ -364,18 +372,19 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         if ids and (not continuing or any(m["role"] == "assistant" for m in body["messages"])) and not recoverable_history(body, results):
             raise RequestError(409, "invalid_tool_result", "Latest assistant tool calls and completed results must match one-to-one")
         owner = None
-        if store is not None and not snapshot and request.headers.get("x-cliweave-thread-reuse") == "1":
+        if store is not None and not snapshot and _thread_reuse_enabled(request.headers):
             # A routing-only prompt_cache_key must never authorize access to a live thread.
             session_id = _routing_session(request.headers, body)
             if session_id and session_id.strip():
-                owner = (scope, session_id, body.get("metadata", {}).get("user_id"))
+                owner = (scope, session_id, body.get("metadata", {}).get("user_id"),
+                         request.headers.get("x-claude-code-session-id"))
         prefix = None
         reused = False
         discard = None
         if continuing:
             key, session = previous_key, previous
             if owner and getattr(session, "turn_owner", None) == owner:
-                prefix = TurnPrefix(body)
+                prefix = TurnPrefix(body, controls[0])
                 if not prefix.prior or prefix.prior != session.answer_digest:
                     prefix = None
             updates = _system_context_updates(before, controls, body["messages"]) if controls != before else []
@@ -410,7 +419,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                     from .agy_bridge import AgyBridgeSession
                     factory = AgyBridgeSession
             if owner and target.account.provider == "codex" and hasattr(factory, "next_turn"):
-                prefix = TurnPrefix(body)
+                prefix = TurnPrefix(body, controls[0])
                 if owner in idle:
                     candidate = evict(owner)
                     if (previous is None and not ids and candidate.target == target

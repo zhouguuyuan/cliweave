@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 
-from .bridge import prompt_json, prompt_messages, prompt_system
+from .bridge import prompt_json, prompt_messages
 
 
 def _extend(state, messages):
@@ -15,11 +15,11 @@ def _extend(state, messages):
 class TurnPrefix:
     """Only retain a digest across turns, not another copy of the visible transcript."""
 
-    def __init__(self, body):
+    def __init__(self, body, comparable_system):
         messages = body["messages"]
         cut = next((i + 1 for i in range(len(messages) - 1, -1, -1)
                     if messages[i]["role"] == "assistant"), 0)
-        self.state = hashlib.sha256(prompt_json(prompt_system(body.get("system", []))).encode() + b"\n")
+        self.state = hashlib.sha256(prompt_json(comparable_system).encode() + b"\n")
         _extend(self.state, messages[:cut])
         self.prior = self.state.digest() if cut else None
         self.tail = messages[cut:]

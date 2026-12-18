@@ -176,9 +176,11 @@ Keep system text and tool definitions stable and append history instead of rewri
 
 During one service lifetime the gateway recreates empty working directories at stable paths per route and session (or anonymous owner on that route). Concurrent starts take separate free paths. No working files, relay sockets or native threads are shared between starts. Prefix stability is not a cache hit; only upstream usage can confirm reuse.
 
-### Opt-in Codex thread reuse
+### Codex thread reuse
 
-Run `cliweave front --client claude --model YOUR_CODEX_ALIAS --reuse-thread` (or use `--client codex`). HTTP callers send `x-cliweave-thread-reuse: 1` and a stable `x-session-id` on every request, including tool results. A frontend session identifier from the routing sources above also works, but a cache key alone never enables reuse. Use a unique ID per conversation and send full visible history as usual. Omit the flag or header to use ordinary fresh turns. This is separate from Responses storage: opting in retains the ephemeral CLI process, including its native context, even without `store: true`. Do not enable it if immediate teardown is required.
+On registry routes, a nonblank `x-claude-code-session-id` enables reuse automatically. Send `x-cliweave-thread-reuse: 0` on every request to disable it, including tool results. Reuse retains the ephemeral CLI process and native context after a completed turn even without Responses `store: true`.
+
+Other clients can run `cliweave front --client codex --model YOUR_CODEX_ALIAS --reuse-thread` or send `x-cliweave-thread-reuse: 1` with a stable `x-session-id` or another frontend session identifier from the routing sources above. Use a unique ID per conversation and send full visible history as usual. A cache key alone never enables reuse.
 
 The registry rechecks routing, account eligibility and policy before each new user turn. Only a matching owner, account registration, node, model, controls, tools and visible history can continue a completed thread. The gateway verifies a digest of prior messages including the last assistant reply, then sends only the new text messages via [Codex app-server](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md) `turn/start`, not a provider SDK or a second model request. Edits, compaction by the caller or an unavailable thread cause a fresh start before submission. A failed submission is never replayed. Concurrent branches cannot claim the same thread. At most four idle threads share the session budget; they expire after 600 seconds or the configured timeout, whichever is shorter. The longer bound covers normal coding pauses without making native state unbounded. Restart discards idle state.
 

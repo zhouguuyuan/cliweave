@@ -164,21 +164,30 @@ def test_openai_cache_key_pins_route_without_becoming_owner(tmp_path, monkeypatc
     asyncio.run(run())
 
 
-def test_codex_tool_usage_is_settled_only_once():
+@pytest.mark.parametrize('timing', ['before', 'after', 'missing'])
+def test_codex_tool_usage_is_settled_only_once(timing):
     async def run():
         session = codex_bridge.CodexBridgeSession(SimpleNamespace(model='m'))
         session._configure_tools({'tools': [{'name': 'Lookup', 'input_schema': {'type': 'object'}}]})
         async def update(total, cached, output):
             await session.native_event({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {
                 'total': {'inputTokens': total, 'cachedInputTokens': cached, 'outputTokens': output}}}})
-        await update(120, 100, 7)
-        task = asyncio.create_task(session._tool('req', {'tool': 't0', 'arguments': {}}))
+        if timing == 'before':
+            await update(120, 100, 7)
+        task = asyncio.create_task(session._tool('req', {'tool': next(iter(session._names)), 'arguments': {}}))
+        if timing == 'after':
+            await asyncio.sleep(0)
+            assert session._waiters and session._queue.empty()
+            await update(120, 100, 7)
         event = await asyncio.wait_for(session._queue.get(), 2)
-        assert event['usage'] == {'input_tokens': 20, 'cache_read_input_tokens': 100, 'output_tokens': 7}
+        expected = {'input_tokens': 20, 'cache_read_input_tokens': 100, 'output_tokens': 7}
+        assert event['usage'] == (None if timing == 'missing' else expected)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await update(120, 100, 7)
-        assert session._take_usage() is None
+        assert session._take_usage() == (expected if timing == 'missing' else None)
+        if timing == 'missing':
+            session._reported_total = {"inputTokens": 120, "cachedInputTokens": 100, "outputTokens": 7}
         await update(280, 230, 10)
         await session.native_event({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}})
         assert session._queue.get_nowait()['usage'] == {'input_tokens': 30, 'cache_read_input_tokens': 130, 'output_tokens': 3}

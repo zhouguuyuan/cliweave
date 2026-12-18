@@ -16,12 +16,28 @@ from .rpc_bridge import RPCBridgeSession
 
 
 class CodexBridgeSession(RPCBridgeSession):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._usage_ready = asyncio.Event()
+
     def _take_usage(self):
         # Report only the increment since the last response on this thread.
         if hasattr(self, "_current_total"):
             self._reported_total = self._current_total
         usage, self.usage = self.usage, None
+        self._usage_ready.clear()
         return usage
+
+    async def _tool_usage(self):
+        # app-server can emit item/tool/call just before the matching token counters.
+        # Only the relay task waits; the RPC reader must keep draining notifications.
+        if self.usage is None:
+            try:
+                async with asyncio.timeout(0.05):
+                    await self._usage_ready.wait()
+            except TimeoutError:
+                pass
+        return self._take_usage()
 
     async def start(self, body):
         if error := request_option_error(body, "codex"):
@@ -104,6 +120,7 @@ class CodexBridgeSession(RPCBridgeSession):
         self._native_done = self._visible = self.tool_seen = False
         self._finished_turn = None
         self.usage = None
+        self._usage_ready.clear()
         # Keep cumulative token baselines: the app-server reports totals for the entire thread.
         prompt = "Continue the same conversation. Only new ordered messages follow:\n" + prompt_json(
             {"messages": prompt_messages(tail), "tool_choice": self.choice, "max_output_tokens_hint": body["max_tokens"]})
@@ -147,6 +164,7 @@ class CodexBridgeSession(RPCBridgeSession):
                 self.usage.update(input_tokens=total - cached, cache_read_input_tokens=cached)
             if type(usage.get("reasoningOutputTokens")) is int and usage["reasoningOutputTokens"] >= 0:
                 self.usage["reasoning_tokens"] = usage["reasoningOutputTokens"]
+            self._usage_ready.set()
         elif method == "model/rerouted":
             self.served_model = params.get("toModel")
         elif method == "item/started":
@@ -175,9 +193,12 @@ class CodexBridgeSession(RPCBridgeSession):
             validate(args, tool["input_schema"], registry=Registry())
             future = asyncio.get_running_loop().create_future()
             self._waiters[call_id] = future
+            usage = await self._tool_usage()
+            if self._failed:
+                return
             self._visible = True
             self._queue.put_nowait({"type": "tool", "id": call_id, "name": tool["name"], "input": args,
-                                    "usage": self._take_usage()})
+                                    "usage": usage})
             result = await future
             content = []
             for block in result["content"]:

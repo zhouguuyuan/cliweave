@@ -86,15 +86,18 @@ def test_long_tool_chain_then_text_turn_and_stream(gateway):
     async def run():
         async with gateway(max_sessions=1) as (c, app, sizes):
             history = [{"role": "user", "content": "LONG" * 25000}]
-            data = {"model": "m", "max_tokens": 200, "messages": history,
+            header = "x-anthropic-billing-header: cc_version=2.1.351.{}; cc_entrypoint=cli; cch={};\nKeep permissions"
+            data = {"model": "m", "max_tokens": 200, "messages": history, "system": header.format("123", "aa123"),
                     "tools": [{"name": "T", "input_schema": {"type": "object"}}]}
             first = await c.post("/v1/messages", json=data)
             assert first.headers["x-cliweave-thread"] == "fresh"
             call = first.json()["content"][0]
             history.extend([{"role": "assistant", "content": [call]}, {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": call["id"], "content": "result"}]}])
+            data["system"] = header.format("456", "bb456")
             reply = await c.post("/v1/messages", json=data)
             assert reply.headers["x-cliweave-thread"] == "continued"
+            data["system"] = header.format("789", "cc789")
             for stream in (True, False):
                 history.extend([{"role": "assistant", "content": "previous-output"}, {"role": "user", "content": "next"}])
                 if stream:
@@ -178,6 +181,53 @@ def test_parallel_branches_claim_a_thread_only_once(gateway):
             assert sorted(r.headers["x-cliweave-thread"] for r in replies) == ["fresh", "reused"]
             assert len({row[0] for row in sizes()}) == 2
             assert not app.state.sessions and len(app.state.idle_threads) == 1
+    asyncio.run(run())
+
+
+def test_documented_claude_session_identity_enables_reuse(gateway):
+    async def run():
+        async with gateway() as (c, app, sizes):
+            del c.headers["x-cliweave-thread-reuse"]
+            del c.headers["x-session-id"]
+            c.headers["x-claude-code-session-id"] = "claude-session"
+            first = await c.post("/v1/messages", json={"model": "m", "max_tokens": 200,
+                "messages": [{"role": "user", "content": "first"}]})
+            assert first.status_code == 200 and first.headers["x-cliweave-thread"] == "fresh"
+            second = await c.post("/v1/messages", json={"model": "m", "max_tokens": 200,
+                "messages": [{"role": "user", "content": "first"},
+                            {"role": "assistant", "content": "previous-output"},
+                            {"role": "user", "content": "second"}]})
+            assert second.status_code == 200 and second.headers["x-cliweave-thread"] == "reused"
+            assert len(sizes()) == 2
+    asyncio.run(run())
+
+
+def test_shared_routing_header_never_merges_claude_sessions(gateway):
+    async def run():
+        async with gateway() as (c, app, sizes):
+            del c.headers["x-cliweave-thread-reuse"]
+            c.headers["x-claude-code-session-id"] = "a"
+            history = [{"role": "user", "content": "first"}]
+            data = {"model": "m", "max_tokens": 200, "messages": history}
+            first = await c.post("/v1/messages", json=data)
+            assert first.headers["x-cliweave-thread"] == "fresh"
+            history.extend([{"role": "assistant", "content": "previous-output"}, {"role": "user", "content": "second"}])
+            c.headers["x-claude-code-session-id"] = "b"
+            second = await c.post("/v1/messages", json=data)
+            assert second.headers["x-cliweave-thread"] == "fresh"
+            assert len({pid for pid, _, _ in sizes()}) == 2
+    asyncio.run(run())
+
+
+def test_explicit_thread_reuse_zero_overrides_session_identity(gateway):
+    async def run():
+        async with gateway() as (c, app, sizes):
+            c.headers["x-claude-code-session-id"] = "claude-session"
+            c.headers["x-cliweave-thread-reuse"] = "0"
+            first = await c.post("/v1/messages", json={"model": "m", "max_tokens": 200,
+                "messages": [{"role": "user", "content": "first"}]})
+            assert first.status_code == 200 and "x-cliweave-thread" not in first.headers
+            assert not app.state.idle_threads
     asyncio.run(run())
 
 
