@@ -9,19 +9,43 @@ from dataclasses import dataclass
 
 
 class EventChannel(asyncio.Queue):
-    """Throttle token producers without blocking terminal errors behind a full queue."""
+    """Coalesce queued deltas without delaying the first or blocking control events."""
+
+    MAX_CHARS = 2048
+    MAX_PARTS = 64
 
     def __init__(self, window=128):
         super().__init__()
         self._credits = asyncio.BoundedSemaphore(window)
+        self._tail: list[str] | None = None
+        self._chars = 0
 
-    async def text(self, text):
-        await self._credits.acquire()
-        self.put_nowait({"type": "text", "text": text})
+    def put_nowait(self, item):
+        # A control event always ends the current batch, even if it is still queued.
+        self._tail = None
+        super().put_nowait(item)
+
+    async def text(self, text: str):
+        if not text:
+            return
+        tail = self._tail
+        if tail is not None and len(tail) < self.MAX_PARTS and self._chars + len(text) <= self.MAX_CHARS:
+            tail.append(text)
+            self._chars += len(text)
+            return
+        for start in range(0, len(text), self.MAX_CHARS):
+            await self._credits.acquire()
+            part = text[start:start + self.MAX_CHARS]
+            self._tail = [part]
+            self._chars = len(part)
+            super().put_nowait({"type": "text", "text": self._tail})
 
     def get_nowait(self):
         event = super().get_nowait()
         if event["type"] == "text":
+            if event["text"] is self._tail:
+                self._tail = None
+            event["text"] = "".join(event["text"])
             self._credits.release()
         return event
 

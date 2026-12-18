@@ -117,14 +117,48 @@ def test_namespace_collision_is_not_an_alias():
         protocols.normalize({"input": "x", "tools": [ns], "tool_choice": tool}, "responses")
 
 
+def test_coalescing_bounds_fragments_and_characters():
+    async def run():
+        events = EventChannel(window=1)
+        for _ in range(events.MAX_PARTS):
+            await events.text("a")
+        blocked = asyncio.create_task(events.text("blocked"))
+        await asyncio.sleep(0)
+        assert not blocked.done()
+        blocked.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await blocked
+        assert events.get_nowait()["text"] == "a" * events.MAX_PARTS
+        text = "🧵" * (events.MAX_CHARS * 2 + 1)
+        producer = asyncio.create_task(events.text(text))
+        await asyncio.sleep(0)
+        assert not producer.done() and events.qsize() == 1
+        parts = [(await asyncio.wait_for(events.get(), 1))["text"] for _ in range(3)]
+        await producer
+        assert all(len(part) <= events.MAX_CHARS for part in parts)
+        assert "".join(parts) == text
+        await events.text("visible")
+        first = await events.get()
+        await events.text("tail")
+        events.put_nowait({"type": "error"})
+        assert first["text"] == "visible" and events.get_nowait()["text"] == "tail"
+        assert events.get_nowait()["type"] == "error" and events.empty()
+    asyncio.run(run())
+
+
 def test_credit_and_cancel_before_first_token():
     async def run():
         events = EventChannel(window=1)
         await events.text("first")
+        await events.text("+merged")
+        assert (await events.get())["text"] == "first+merged"
+        await events.text("before")
+        events.put_nowait({"type": "tool", "id": "call"})
         pending = asyncio.create_task(events.text("next"))
         await asyncio.sleep(0)
         assert not pending.done()
-        assert (await events.get())["text"] == "first"
+        assert (await events.get())["text"] == "before"
+        assert (await events.get())["type"] == "tool"
         await asyncio.wait_for(pending, 1)
         assert (await events.get())["text"] == "next"
         closed = asyncio.Event()

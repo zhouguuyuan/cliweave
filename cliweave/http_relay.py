@@ -26,11 +26,12 @@ class HTTPRelay:
     async def close(self):
         if self.server:
             self.server.close()
-            await self.server.wait_closed()
         tasks = list(self.tasks)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if self.server:
+            await self.server.wait_closed()
 
     async def _forward(self, raw, downstream):
         reader, writer = await asyncio.open_unix_connection(self.socket_path, limit=LIMIT)

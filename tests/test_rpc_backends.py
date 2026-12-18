@@ -364,6 +364,28 @@ def test_agy_quota_text_with_end_turn_is_not_success(backend, monkeypatch):
     test_native_lifecycle(AgyBridgeSession, "quota", backend, monkeypatch)
 
 
+def test_buffered_codex_rows_preserve_tool_order_and_reject_premature_success():
+    async def run():
+        session = CodexBridgeSession(SimpleNamespace(model='fixture'))
+        session._configure_tools({'tools': [{'name': 'Read', 'input_schema': {'type': 'object'}}]})
+        try:
+            # No intervening loop tick: a single pipe read can contain all four rows.
+            await session.native_event({'method': 'item/agentMessage/delta', 'params': {'delta': 'before'}})
+            await session.native_event({'id': 'call', 'method': 'item/tool/call',
+                                        'params': {'tool': 'cw_Read', 'arguments': {}}})
+            await session.native_event({'method': 'item/agentMessage/delta', 'params': {'delta': 'after'}})
+            await session.native_event({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}})
+            assert session._queue.get_nowait() == {'type': 'text', 'text': 'before'}
+            call = session._queue.get_nowait()
+            assert call['type'] == 'tool' and call['id'] in session._waiters
+            assert session._queue.get_nowait() == {'type': 'text', 'text': 'after'}
+            assert session._queue.get_nowait()['type'] == 'error'
+            assert session._queue.empty() and session._failed and not session._native_done
+        finally:
+            await session.close()
+    asyncio.run(run())
+
+
 def test_unknown_codex_native_tool_is_not_an_implicit_allow():
     async def run():
         session = CodexBridgeSession(SimpleNamespace(model="fixture"))

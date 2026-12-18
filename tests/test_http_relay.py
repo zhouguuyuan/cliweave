@@ -7,6 +7,24 @@ import httpx
 from cliweave.http_relay import HTTPRelay
 
 
+def test_close_interrupts_incomplete_http_connection(tmp_path):
+    async def run():
+        relay = HTTPRelay(str(tmp_path / "relay.sock"))
+        await relay.start()
+        reader, writer = await asyncio.open_connection("127.0.0.1", relay.port)
+        try:
+            # Hold an idle TCP connection open while the handler waits for headers.
+            async with asyncio.timeout(2):
+                while not relay.tasks:
+                    await asyncio.sleep(0)
+                await relay.close()
+                assert await reader.read() == b"" and not relay.tasks
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    asyncio.run(run())
+
+
 def test_http_mcp_initialization_forwarding_and_auth(tmp_path):
     async def run():
         socket_path = str(tmp_path / "relay.sock")

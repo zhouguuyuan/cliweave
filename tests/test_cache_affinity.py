@@ -172,11 +172,17 @@ def test_codex_tool_usage_is_settled_only_once():
             await session.native_event({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {
                 'total': {'inputTokens': total, 'cachedInputTokens': cached, 'outputTokens': output}}}})
         await update(120, 100, 7)
-        task = asyncio.create_task(session._tool('req', {'tool': 'cw_Lookup', 'arguments': {}}))
-        event = await asyncio.wait_for(session._queue.get(), 2)
+        await session.native_event({'id': 'req', 'method': 'item/tool/call',
+                                    'params': {'tool': 'cw_Lookup', 'arguments': {}}})
+        event = session._queue.get_nowait()
         assert event['usage'] == {'input_tokens': 20, 'cache_read_input_tokens': 100, 'output_tokens': 7}
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        replies = []
+        async def capture(row):
+            replies.append(row)
+        session.write_rpc = capture
+        await session.send({'id': event['id'], 'content': [{'type': 'text', 'text': 'ok'}]})
+        await asyncio.wait_for(asyncio.gather(*session._tasks), 2)
+        assert len(replies) == 1 and replies[0]['id'] == 'req' and not session._waiters
         await update(120, 100, 7)
         assert session._take_usage() is None
         await update(280, 230, 10)

@@ -71,6 +71,24 @@ def test_new_turn_after_result_is_not_silently_discarded(tail):
     asyncio.run(run())
 
 
+def test_cancel_drains_paused_pipe_without_waiting_for_text_credit():
+    async def run():
+        session = ClaudeBridgeSession(SimpleNamespace(model="synthetic"))
+        proc = session.process = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-c", 'import os; os.write(1, b"x" * 524288)',
+            stdout=asyncio.subprocess.PIPE, limit=4096, start_new_session=True)
+        # Leave the pipe paused and the producer blocked with no HTTP consumer.
+        await asyncio.wait_for(proc.stdout.readexactly(1), 2)
+        for _ in range(128):
+            await session._queue.text("x" * session._queue.MAX_CHARS)
+        session._spawn(session._queue.text("blocked"))
+        await asyncio.sleep(.05)
+        assert session._tasks and proc.returncode is None
+        await asyncio.wait_for(session.close(), 2)
+        assert proc.returncode is not None and not session._tasks and session._closed
+    asyncio.run(run())
+
+
 def test_result_drains_large_system_tail_and_waits_for_real_zero_exit():
     async def run():
         session = ClaudeBridgeSession(SimpleNamespace(model="synthetic"), timeout=3)

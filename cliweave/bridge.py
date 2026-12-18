@@ -663,13 +663,6 @@ class ClaudeBridgeSession:
         if self.process:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(self.process.pid, signal.SIGTERM)
-            try:
-                await asyncio.wait_for(self.process.wait(), 5)
-            except TimeoutError:
-                pass
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(self.process.pid, signal.SIGKILL)
-            await self.process.wait()
         for future in self._waiters.values():
             if not future.done():
                 future.cancel()
@@ -677,6 +670,27 @@ class ClaudeBridgeSession:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self._waiters.clear()
+        if self.process:
+            # A cancelled consumer may have left the pump blocked on text credits.
+            # Only after the readers stop can we drain paused pipes without parsing.
+            async def discard(stream):
+                with contextlib.suppress(OSError):
+                    while await stream.read(65536):
+                        pass
+
+            drains = [asyncio.create_task(discard(stream)) for stream in (self.process.stdout, self.process.stderr)
+                      if stream is not None and not stream.at_eof()]
+            try:
+                await asyncio.wait_for(self.process.wait(), 5)
+            except TimeoutError:
+                pass
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.process.pid, signal.SIGKILL)
+            await self.process.wait()
+            for drain in drains:
+                drain.cancel()
+            await asyncio.gather(*drains, return_exceptions=True)
         if self._server:
             # Python 3.13+ waits for active connections; cancel pending result callbacks and close the writer first to avoid cleanup deadlocks.
             await self._server.wait_closed()
