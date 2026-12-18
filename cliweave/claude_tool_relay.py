@@ -9,6 +9,8 @@ unchanged to the parent over a new AF_UNIX connection, sending and receiving one
 import json
 import socket
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 MAX_LINE = 8 * 1024 * 1024
 SOCKET_TIMEOUT = 600
@@ -112,6 +114,15 @@ def handle(sock_path, raw):
     return _error(req_id, -32601, "Unknown method")
 
 
+def _parallel_call(line):
+    try:
+        message = json.loads(line)
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return (isinstance(message, dict) and message.get("jsonrpc") == "2.0"
+            and "id" in message and message.get("method") == "tools/call")
+
+
 def main(argv):
     if len(argv) != 2 or not argv[1]:
         sys.stderr.write("usage: claude_tool_relay.py <socket_path>\n")
@@ -119,26 +130,54 @@ def main(argv):
     sock_path = argv[1]
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
-    try:
-        while True:
-            line = stdin.readline(MAX_LINE + 1)
-            if not line:
-                return 0
-            if len(line) > MAX_LINE and not line.endswith(b"\n"):
-                while True:
-                    rest = stdin.readline(MAX_LINE)
-                    if not rest or rest.endswith(b"\n"):
-                        break
-                response = _error(None, -32600, "Request too large")
-            elif not line.strip():
-                continue
-            else:
-                response = handle(sock_path, line)
-            if response is not None:
-                stdout.write(_dump(response))
+    write_lock = threading.Lock()
+
+    def write(response):
+        if response is None:
+            return
+        data = _dump(response)
+        with write_lock:
+            try:
+                stdout.write(data)
                 stdout.flush()
+            except BrokenPipeError:
+                return
+
+    def call(line):
+        try:
+            write(handle(sock_path, line))
+        except (BrokenPipeError, KeyboardInterrupt, OSError, ValueError):
+            write(_error(None, -32603, "Internal tool relay error"))
+
+    try:
+        with ThreadPoolExecutor(max_workers=32) as workers:
+            pending = []
+            try:
+                while True:
+                    line = stdin.readline(MAX_LINE + 1)
+                    if not line:
+                        break
+                    if len(line) > MAX_LINE and not line.endswith(b"\n"):
+                        while True:
+                            rest = stdin.readline(MAX_LINE)
+                            if not rest or rest.endswith(b"\n"):
+                                break
+                        write(_error(None, -32600, "Request too large"))
+                    elif not line.strip():
+                        continue
+                    elif _parallel_call(line):
+                        # MCP allows independent calls to complete out of order; only tools/call can block.
+                        pending = [future for future in pending if not future.done()]
+                        if len(pending) >= 64:
+                            pending.pop(0).result()
+                        pending.append(workers.submit(call, line))
+                    else:
+                        write(handle(sock_path, line))
+            except (BrokenPipeError, KeyboardInterrupt):
+                return 0
     except (BrokenPipeError, KeyboardInterrupt):
         return 0
+    return 0
 
 
 if __name__ == "__main__":

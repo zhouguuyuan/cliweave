@@ -1,5 +1,7 @@
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -88,6 +90,80 @@ def test_cache_markers_and_wire_order_do_not_change_prefix():
     assert 'cache_control' in marked
 
 
+def test_equivalent_wire_forms_preserve_long_prefix():
+    def block(text):
+        return {'type': 'text', 'text': text, 'cache_control': {'type': 'ephemeral'}}
+
+    policy = 'policy  \n' * 1024
+    text = '数据  ' * 2048
+    def render(wrap, tail):
+        return history_prompt({'system': wrap(policy), 'messages': [
+            {'role': 'user', 'content': wrap(text)},
+            {'role': 'assistant', 'content': wrap('answer')},
+            {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'x', 'content': wrap(text)}]},
+            {'role': 'user', 'content': tail},
+        ]})
+    plain = render(lambda value: value, 'first')
+    marked = render(lambda value: [block(value)], 'first')
+    assert plain == marked
+    assert render(lambda value: [block(value)], 'second').startswith(plain.split('"first"')[0])
+    assert json.loads(plain)['system'] == policy
+    assert history_prompt({'messages': []}) == history_prompt({'system': '', 'messages': []})
+    extra = {**block('source'), 'citations': [{'index': 0}]}
+    assert 'citations' in history_prompt({'messages': [{'role': 'user', 'content': [extra]}]})
+
+
+def test_inline_reencoding_does_not_reinject_instructions():
+    messages = [{'role': 'system', 'content': 'policy'}, {'role': 'assistant', 'content': 'ok'}]
+    before = server._process_controls({**body(), 'messages': messages})
+    messages[0]['content'] = [{'type': 'text', 'text': 'policy', 'cache_control': {'type': 'ephemeral'}}]
+    after = server._process_controls({**body(), 'messages': messages})
+    assert before == after
+    messages[0]['content'][0]['text'] = 'updated'
+    current = server._process_controls({**body(), 'messages': messages})
+    updates = server._system_context_updates(before, current, messages)
+    assert len(updates) == 1 and 'updated' in str(updates) and 'cache_control' not in str(updates)
+
+
+def test_schema_object_order_is_stable_but_arrays_are_not_reordered():
+    session = codex_bridge.CodexBridgeSession(SimpleNamespace(model='m'))
+    def wire(schema):
+        session._configure_tools({'tools': [{'name': 'T', 'input_schema': schema}]})
+        return json.dumps(session._native_tools())
+    props = {'z': {'type': 'string', 'enum': ['z', 'a']}, 'a': {'type': 'integer'}}
+    schema = {'type': 'object', 'properties': props}
+    assert wire(schema) == wire({'properties': dict(reversed(props.items())), 'type': 'object'})
+    assert list(props) == ['z', 'a']
+    assert wire(schema) != wire({'type': 'object', 'properties': {**props, 'z': {'type': 'string', 'enum': ['a', 'z']}}})
+
+
+def test_openai_cache_key_pins_route_without_becoming_owner(tmp_path, monkeypatch):
+    store = pool(tmp_path, 2)
+    monkeypatch.setattr(codex_bridge, 'CodexBridgeSession', FakeSession)
+    app = server.create_app(store=store, api_key='client', management_key='admin')
+
+    async def run():
+        async with app.router.lifespan_context(app), client(app, {'x-api-key': 'client'}) as c:
+            async def post(key, chat=False, headers=None):
+                data = {'messages': body()['messages']} if chat else {'input': 'Test'}
+                path = '/v1/chat/completions' if chat else '/v1/responses'
+                return await c.post(path, headers=headers, json={**data, 'model': 'official-alias', 'prompt_cache_key': key})
+            first = await post('private-prefix')
+            assert first.status_code == 200, first.text
+            route = first.headers['x-cliweave-account']
+            session = FakeSession.instances[-1]
+            assert 'private-prefix' not in history_prompt(session.started)
+            assert 'metadata' not in session.started and 'prompt_cache_key' not in session.started
+            assert (await post('private-prefix', True)).headers['x-cliweave-account'] == route
+            assert FakeSession.instances[-1].workspace_path == session.workspace_path
+            other = await post('private-prefix', headers={'x-session-id': 'other'})
+            assert other.headers['x-cliweave-account'] != route
+            assert (await post('other', headers={'session_id': 'other'})).headers['x-cliweave-account'] == other.headers['x-cliweave-account']
+            assert (await post(['invalid'])).status_code == 400
+            assert b'private-prefix' not in store.path.read_bytes()
+    asyncio.run(run())
+
+
 def test_codex_tool_usage_is_settled_only_once():
     async def run():
         session = codex_bridge.CodexBridgeSession(SimpleNamespace(model='m'))
@@ -96,7 +172,7 @@ def test_codex_tool_usage_is_settled_only_once():
             await session.native_event({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {
                 'total': {'inputTokens': total, 'cachedInputTokens': cached, 'outputTokens': output}}}})
         await update(120, 100, 7)
-        task = asyncio.create_task(session._tool('req', {'tool': 't0', 'arguments': {}}))
+        task = asyncio.create_task(session._tool('req', {'tool': 'cw_Lookup', 'arguments': {}}))
         event = await asyncio.wait_for(session._queue.get(), 2)
         assert event['usage'] == {'input_tokens': 20, 'cache_read_input_tokens': 100, 'output_tokens': 7}
         task.cancel()
@@ -110,13 +186,96 @@ def test_codex_tool_usage_is_settled_only_once():
     asyncio.run(run())
 
 
-def test_codex_catalog_order_is_stable_without_mutating_caller():
-    session = codex_bridge.CodexBridgeSession(SimpleNamespace(model='m'))
+def test_claude_session_affinity_without_pinning_an_entire_user(tmp_path, monkeypatch):
+    store = pool(tmp_path, 2)
+    monkeypatch.setattr(codex_bridge, 'CodexBridgeSession', FakeSession)
+    app = server.create_app(store=store, api_key='client', management_key='admin')
+
+    async def run():
+        async with app.router.lifespan_context(app), client(app, {'x-api-key': 'client'}) as c:
+            async def post(user, **headers):
+                payload = {**body(), 'metadata': {'user_id': user}}
+                response = await c.post('/v1/messages', json=payload, headers=headers)
+                assert response.status_code == 200, response.text
+                return response.headers['x-cliweave-account']
+
+            a = await post('user', **{'X-Claude-Code-Session-Id': 'one'})
+            assert await post('{"device_id":"d","session_id":"one"}') == a
+            b = await post('{"session_id":"two"}')
+            assert a != b
+            assert await post('{"session_id":"two"}', **{'x-claude-code-session-id': 'one'}) == a
+            assert await post('user', **{'x-session-id': 'two', 'x-claude-code-session-id': 'one'}) == b
+            for user in ('user', '{broken', '{"session_id":42}', '{"session_id":""}'):
+                await post(user)
+            with store.db() as db:
+                assert db.execute('SELECT count(*) FROM route_bindings').fetchone()[0] == 2
+    asyncio.run(run())
+
+
+def test_native_cwd_reuses_only_the_path_and_isolates_parallel_turns(tmp_path, monkeypatch):
+    store = pool(tmp_path, 1)
+    observed = []
+    barrier = asyncio.Barrier(2)
+
+    class Probe(codex_bridge.CodexBridgeSession):
+        async def start(self, request):
+            self.setup(request)
+            path = Path(self.cwd)
+            assert not list(path.iterdir())
+            assert 'private-session' not in self.cwd
+            (path / 'marker').write_text('private')
+            observed.append((path, self._tmp.name))
+            if request['stream']:
+                await asyncio.wait_for(barrier.wait(), 3)
+            return {'type': 'error', 'error': {'code': 'probe', 'message': 'no inference'}}
+
+    monkeypatch.setattr(codex_bridge, 'CodexBridgeSession', Probe)
+    app = server.create_app(store=store, api_key='client', management_key='admin')
+
+    async def run():
+        async with app.router.lifespan_context(app), client(app, {'x-api-key': 'client'}) as c:
+            async def post(sid, parallel=False):
+                res = await c.post('/v1/messages', json=body(parallel), headers={'x-session-id': sid} if sid else {})
+                assert res.status_code == 502 and res.json()['error']['type'] == 'probe', res.text
+            await post('private-session')
+            await post('private-session')
+            await post('other')
+            await asyncio.gather(post('private-session', True), post('private-session', True))
+            await asyncio.gather(post('private-session', True), post('private-session', True))
+            await post(None)
+            await post(None)
+            paths, relays = zip(*observed)
+            assert paths[0] == paths[1] != paths[2]
+            assert paths[3] != paths[4] and paths[0] in paths[3:]
+            assert set(paths[3:5]) == set(paths[5:7])
+            assert paths[7] == paths[8] and paths[7] not in paths[:7]
+            assert len(set(relays)) == 9
+            assert not any(path.exists() for path in paths)
+    asyncio.run(run())
+
+
+def test_nested_breakpoints_preserve_tool_payloads():
+    args = {'cache_control': 'business data', 'z': 2, 'a': 1}
+    def prompt(text):
+        return history_prompt({'messages': [
+            {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 'x', 'name': 'T', 'input': args}]},
+            {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'x', 'content': [text]}]},
+        ]})
+    marked = {'type': 'text', 'text': 'result', 'cache_control': {'type': 'ephemeral'}}
+    actual = prompt(marked)
+    assert actual == prompt({'text': 'result', 'type': 'text'})
+    assert '"cache_control":"business data","z":2,"a":1' in actual
+    assert 'cache_control' in marked
+
+
+@pytest.mark.parametrize('bridge', [server.ClaudeBridgeSession, codex_bridge.CodexBridgeSession])
+def test_catalog_order_is_stable_without_mutating_caller(bridge):
+    session = bridge(SimpleNamespace(model='m'))
     tools = [{'name': name, 'input_schema': {'type': 'object'}} for name in ('Z', 'A')]
     session._configure_tools({'tools': tools})
-    first = session._tool_mapping()
+    first = session._native_tools()
     session._configure_tools({'tools': tools[::-1]})
-    assert first == session._tool_mapping()
+    assert first == session._native_tools()
     assert [tool['name'] for tool in tools] == ['Z', 'A']
     session._configure_tools({'tools': tools, 'tool_choice': {'type': 'tool', 'name': 'A'}})
-    assert list(session._names) == ['t1']
+    assert list(session._names) == ['cw_A']

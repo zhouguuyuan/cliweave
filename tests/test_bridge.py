@@ -47,7 +47,8 @@ def test_history_prompt_still_rejects_unsupported_blocks():
         history_prompt({"messages": [{"role": "user", "content": [{"type": "image", "source": {}}]}]})
 
 
-@pytest.mark.parametrize('kind,keys', [('none', []), ('tool', ['t47']), ('auto', [f't{i}' for i in range(48)])])
+@pytest.mark.parametrize('kind,keys', [('none', []), ('tool', ['cw_Lookup_47']),
+    ('auto', sorted(f'cw_Lookup_{i}' for i in range(48)))])
 def test_model_mapping_filters_tools_before_adapting_without_renumbering(kind, keys):
     adapted = []
     tools = [{'name': f'Lookup_{i}', 'input_schema': {'type': 'object'}} for i in range(48)]
@@ -57,7 +58,7 @@ def test_model_mapping_filters_tools_before_adapting_without_renumbering(kind, k
     assert session.tools == tools and session.choice == choice
     assert list(session._names) == keys
     assert adapted == list(session._names.values())
-    assert json.loads(session._tool_mapping()) == {key: tools[int(key[1:])]['name'] for key in keys}
+    assert {k: v['name'] for k, v in session._names.items()} == {key: key.removeprefix("cw_") for key in keys}
 
 
 @pytest.mark.parametrize('kind', ['none', 'tool'])
@@ -91,8 +92,8 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False}))'''
                 assert 'Selected' not in system
             else:
                 assert list(servers) == ['cliweave'] and 'mcp__cliweave__' in system
-                assert json.loads(system.splitlines()[-1]) == {'t1': 'Selected'}
-                assert args[args.index('--allowedTools')+1] == 'mcp__cliweave__t1'
+                assert 'Tool mappings' not in system
+                assert args[args.index('--allowedTools')+1] == 'mcp__cliweave__cw_Selected'
         finally:
             await session.close()
     asyncio.run(run())

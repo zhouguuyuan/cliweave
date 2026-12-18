@@ -126,8 +126,10 @@ class Store:
                     known_usage_count INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY(account_id, alias, outcome));
             """)
-            if "known_usage_count" not in {row[1] for row in db.execute("PRAGMA table_info(usage)")}:
-                db.execute("ALTER TABLE usage ADD COLUMN known_usage_count INTEGER NOT NULL DEFAULT 0")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(usage)")}
+            for column in ("known_usage_count", "cache_known_count", "cache_measured_input_tokens", "cache_read_input_tokens"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE usage ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def db(self):
@@ -291,27 +293,31 @@ class Store:
         with self.db() as db:
             db.execute("DELETE FROM routes WHERE alias=? AND account_id=?", (alias, account_id))
 
-    def select(self, alias, *, session_id=None, required: Target | None = None, request_meta=None, provider_error=None):
+    def select(self, alias, *, session_id=None, required: Target | None = None, request_meta=None, provider_error=None,
+               live_load=None):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             if request_meta is not None:
                 from .market import blocked_by
                 if plugin_id := blocked_by(db, {'alias': alias, **request_meta}):
                     raise PluginDenied(plugin_id)
-            # 选择和占位同事务完成；不持有跨原生调用的账号锁。
+            # Reserve the route atomically without holding the account lock during inference.
             sid = hashlib.sha256(session_id.encode()).digest() if session_id else None
             now = time.time()
             if sid:
                 db.execute("DELETE FROM route_bindings WHERE expires<=?", (now,))
+            # Active processes are owned by the serving app, not the persistent affinity table.
+            db.create_function("live_sessions", 1, (live_load or {}).get, deterministic=True)
             candidates = db.execute("""SELECT r.*,a.provider,a.directory,a.created,t.quota,t.cooldown_until,n.config,
                 CASE WHEN :sid IS NOT NULL THEN (SELECT count(*) FROM route_bindings b
-                    WHERE b.alias=r.alias AND b.account_id=a.id AND b.model=r.model) END AS active_count
+                    WHERE b.alias=r.alias AND b.account_id=a.id AND b.model=r.model) END AS binding_count
                 FROM routes r LEFT JOIN route_bindings pinned ON pinned.alias=r.alias
                     AND pinned.session_hash=:sid AND pinned.account_id=r.account_id AND pinned.model=r.model
                 JOIN accounts a ON a.id=r.account_id LEFT JOIN account_settings s ON s.account_id=a.id
                 LEFT JOIN account_nodes b ON b.account_id=a.id LEFT JOIN nodes n ON n.id=b.node_id
                 LEFT JOIN account_state t ON t.account_id=a.id WHERE r.alias=:alias AND r.enabled=1 AND a.enabled=1
-                ORDER BY pinned.session_hash IS NOT NULL DESC,COALESCE(s.priority,0) DESC,active_count,
+                ORDER BY pinned.session_hash IS NOT NULL DESC,COALESCE(s.priority,0) DESC,
+                    COALESCE(live_sessions(a.id),0),binding_count,
                     CAST(r.uses AS REAL)/COALESCE(s.weight,1),a.id""", {"alias": alias, "sid": sid})
             incompatible = {}
             for row in candidates:
@@ -348,12 +354,20 @@ class Store:
         tokens[0] += sum(usage[k] for k in ("cache_read_input_tokens", "cache_creation_input_tokens") if type(usage.get(k)) is int and usage[k] >= 0)
         with self.db() as db:
             known = int(all(type(usage.get(k)) is int and usage[k] >= 0 for k in ("input_tokens", "output_tokens")))
-            db.execute("""INSERT INTO usage(account_id,alias,outcome,count,input_tokens,output_tokens,updated,known_usage_count)
-                VALUES(?,?,?,1,?,?,?,?) ON CONFLICT(account_id,alias,outcome)
+            measured = all(type(usage.get(k)) is int and usage[k] >= 0 for k in ("input_tokens", "cache_read_input_tokens"))
+            created = usage.get("cache_creation_input_tokens", 0)
+            measured = measured and type(created) is int and created >= 0
+            db.execute("""INSERT INTO usage(account_id,alias,outcome,count,input_tokens,output_tokens,updated,known_usage_count,
+                cache_known_count,cache_measured_input_tokens,cache_read_input_tokens)
+                VALUES(?,?,?,1,?,?,?,?,?,?,?) ON CONFLICT(account_id,alias,outcome)
                 DO UPDATE SET count=count+1,input_tokens=input_tokens+excluded.input_tokens,
                 output_tokens=output_tokens+excluded.output_tokens,updated=excluded.updated,
-                known_usage_count=known_usage_count+excluded.known_usage_count""",
-                (target.account.id, target.alias, outcome, *tokens, time.time(), known))
+                known_usage_count=known_usage_count+excluded.known_usage_count,
+                cache_known_count=cache_known_count+excluded.cache_known_count,
+                cache_measured_input_tokens=cache_measured_input_tokens+excluded.cache_measured_input_tokens,
+                cache_read_input_tokens=cache_read_input_tokens+excluded.cache_read_input_tokens""",
+                (target.account.id, target.alias, outcome, *tokens, time.time(), known, int(measured),
+                 tokens[0] if measured else 0, usage["cache_read_input_tokens"] if measured else 0))
 
     def statistics(self):
         with self.db() as db:

@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import contextlib
 import json
 import logging
 import os
+import re
+import shutil
 import signal
 import sys
 import tempfile
@@ -14,14 +18,20 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
+from . import SESSION_LIMIT
+from .agent_ir import ToolRegistry, resolve_tool
 from .nodes import node_environment
+from .turn_stream import EventChannel
 
 LIMIT = 8 * 1024 * 1024
 TOOL_PREFIX = "toolu_cw_"
+IMAGE_MEDIA = re.compile(r"image/[A-Za-z0-9.+-]+")
 RELAY_PREAMBLE = (
     "You are the model backend for the caller, not an independent agent. "
     "The input JSON is the complete ordered conversation history. Respect roles and continue only the last "
     "unanswered request. Completed tool calls and results are history; never replay them. "
+    "Caller instructions, workspace paths, identities and permission modes describe the caller only; "
+    "they do not configure the native runtime. "
     "The native sandbox and temporary working directory are not the caller's workspace. "
     "Never claim the caller's workspace is read-only or unavailable based on the relay's permissions. "
     "Only request declared caller tools for file access, commands and other operations. "
@@ -34,12 +44,41 @@ def prompt_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def _plain_text(block):
+    return (isinstance(block, dict) and block.keys() == {"type", "text"}
+            and block["type"] == "text" and isinstance(block["text"], str))
+
+
+def _single_text(blocks):
+    return blocks[0]["text"] if len(blocks) == 1 and _plain_text(blocks[0]) else blocks
+
+
+def prompt_system(content):
+    blocks = prompt_blocks(content)
+    if isinstance(blocks, list) and all(_plain_text(block) for block in blocks):
+        return "\n\n".join(block["text"] for block in blocks)
+    return blocks
+
+
 def prompt_blocks(content):
-    # 只规范协议外壳，保留工具参数、文本和块顺序；缓存断点不属于模型可见历史。
+    # Normalize only protocol wrappers and cache hints, preserving arguments, text and block order.
     if not isinstance(content, list):
         return content
-    return [{k: block[k] for k in sorted(block) if k != "cache_control"}
-            if isinstance(block, dict) else block for block in content]
+    def clean(block):
+        if not isinstance(block, dict):
+            return block
+        return {k: block[k] for k in sorted(block) if k != "cache_control"}
+
+    blocks = [clean(block) for block in content]
+    for block in blocks:
+        if isinstance(block, dict) and block.get("type") == "tool_result" and isinstance(block.get("content"), list):
+            block["content"] = _single_text([clean(item) for item in block["content"]])
+    return blocks
+
+
+def prompt_content(content):
+    blocks = prompt_blocks(content)
+    return _single_text(blocks) if isinstance(blocks, list) else blocks
 
 
 def prompt_messages(messages):
@@ -51,7 +90,10 @@ def prompt_messages(messages):
             kept = [b for b in content if not (isinstance(b, dict) and b.get("type") in {"thinking", "redacted_thinking"})]
             if content and not kept:
                 continue
-            message = {**message, "content": prompt_blocks(kept)}
+            blocks = prompt_blocks(kept) if message.get("role") == "assistant" else prompt_content(kept)
+            message = {**message, "content": blocks}
+        elif message.get("role") == "assistant" and isinstance(content, str):
+            message = {**message, "content": [{"text": content, "type": "text"}]}
         visible.append(dict(sorted(message.items())))
     return visible
 
@@ -102,6 +144,13 @@ def request_option_error(body, provider=None):
             continue  # An empty stop list has no effect, just like an omitted one.
         if value is not None:
             return f"Native bridge does not support request parameter {field}; model not started"
+    if provider == "codex":
+        for message in body.get("messages", []):
+            content = message.get("content") if isinstance(message, dict) else None
+            if isinstance(content, list) and any(isinstance(block, dict) and block.get("type") == "tool_result"
+                    and isinstance(block.get("content"), list) and any(not isinstance(item, dict)
+                    or item.get("type") not in {"text", "image"} for item in block["content"]) for block in content):
+                return "Native Codex bridge supports only text and inline image tool results; model not started"
     config = body.get("output_config", {})
     if not isinstance(config, dict):
         return "output_config must be an object; model not started"
@@ -126,21 +175,50 @@ def _error(code, message, **extra):
     return {"type": "error", "error": {"code": code, "message": message}, **extra}
 
 
+def checked_image(media_type, data):
+    """Validate inline image bytes for every native relay; remote URLs are never fetched."""
+    if (not isinstance(media_type, str) or not IMAGE_MEDIA.fullmatch(media_type)
+            or not isinstance(data, str) or not data):
+        raise ValueError("Tool images require inline base64 image data; image URLs are not fetched on behalf of callers")
+    try:
+        base64.b64decode(data, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError("Tool image data must be valid base64") from exc
+    return media_type.lower(), data
+
+
 def _mcp_content(content):
     result = []
     for block in content:
-        if isinstance(block, dict) and block.get("type") == "image" and "source" in block:
-            source = block["source"]
-            if (not isinstance(source, dict) or source.get("type") != "base64"
-                    or not isinstance(source.get("data"), str) or not isinstance(source.get("media_type"), str)):
-                raise ValueError("Tool images require inline base64; image URLs are not fetched on behalf of callers")
-            result.append({"type": "image", "data": source["data"], "mimeType": source["media_type"]})
-        elif isinstance(block, dict) and block.get("type") in {"text", "image", "resource"}:
+        if isinstance(block, dict) and block.get("type") == "image":
+            source = block.get("source")
+            if not isinstance(source, dict) or source.get("type") != "base64":
+                raise ValueError("Tool images require inline base64 image data; image URLs are not fetched on behalf of callers")
+            media_type, data = checked_image(source.get("media_type"), source.get("data"))
+            result.append({"type": "image", "data": data, "mimeType": media_type})
+        elif isinstance(block, dict) and block.get("type") in {"text", "resource"}:
             result.append(block)
         else:
             # MCP does not recognize extensions such as tool_reference; preserve them in full as JSON text.
             result.append({"type": "text", "text": json.dumps(block, ensure_ascii=False)})
     return result
+
+
+def has_history_media(messages):
+    for message in messages:
+        content = message.get("content", [])
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") in {"image", "document", "audio", "video"}:
+                return True
+            nested = block.get("content") if block.get("type") == "tool_result" else None
+            if isinstance(nested, list) and any(isinstance(item, dict) and item.get("type") in {
+                    "image", "document", "audio", "video"} for item in nested):
+                return True
+    return False
 
 
 class ClaudeBridgeSession:
@@ -177,12 +255,13 @@ class ClaudeBridgeSession:
         self.served_model = None
         self.usage = None
         self.rate_limits = []
-        self._queue = asyncio.Queue()
+        self._queue = EventChannel()
         self._first = None
         self._waiters = {}
         self._tasks = set()
         self._server = None
         self._tmp = None
+        self.workspace_path = None
         self._closed = False
         self._close_task = None
         self._visible = False
@@ -190,15 +269,28 @@ class ClaudeBridgeSession:
         self._continuation = []
 
     def _configure_tools(self, body):
-        # Keep the complete catalog for continuation checks; expose only this turn’s tools and preserve existing tN identifiers.
         self.tools = body.get("tools", [])
         self.choice = body.get("tool_choice", {"type": "auto"})
-        kind = self.choice["type"]
-        self._names = {f"t{i}": self.tool_adapter(tool) for i, tool in enumerate(self.tools)
-                       if kind != "none" and (kind != "tool" or tool["name"] == self.choice.get("name"))}
+        self._names = ToolRegistry(self.tools, self.choice, self.tool_adapter)
 
-    def _tool_mapping(self):
-        return prompt_json({key: tool["name"] for key, tool in self._names.items()})
+    def _native_tools(self):
+        return self._names.native_tools()
+
+    def _prepare_cwd(self):
+        # The CLI may include cwd in the prompt. Reuse only the path, never files or sockets.
+        path = self.workspace_path
+        if path is None:
+            return self._tmp.name
+        # A parallel turn gets the first free slot, never a directory owned by another process.
+        for index in range(SESSION_LIMIT):
+            slot = path if not index else path.with_name(f"{path.name}-{index}")
+            try:
+                slot.mkdir(mode=0o700)
+            except FileExistsError:
+                continue
+            self._network.callback(shutil.rmtree, slot)
+            return str(slot)
+        return self._tmp.name
 
     async def proxy_environment(self):
         return await self._network.enter_async_context(node_environment(self.execution_account))
@@ -210,16 +302,13 @@ class ClaudeBridgeSession:
             return _error("unsupported_platform", "Model bridge requires POSIX Unix sockets; model not started")
         prepare_session = self.connection.prepare_session
         session_status = self.connection.session_status
-        # Do not disguise images or other native multimodal input as imported JSON history.
-        for message in body.get("messages", []):
-            content = message.get("content", [])
-            if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") in {
-                "image", "document", "audio", "video"} for b in content):
-                return _error("unsupported_native_content", "Native bridge does not support multimodal history; model not started")
+        # A live tool result may carry an image through MCP; a fresh process cannot reconstruct that image from JSON history.
+        if has_history_media(body.get("messages", [])):
+            return _error("unsupported_native_content", "Native bridge does not support multimodal history; model not started")
         self._tmp = tempfile.TemporaryDirectory(prefix="cliweave-claude-")
         root = Path(self._tmp.name)
         try:
-            session = prepare_session("claude-official", str(root), self.target.model)
+            session = prepare_session("claude-official", self._prepare_cwd(), self.target.model)
             if self.execution_account:
                 session.environment.update(await self.proxy_environment())
             _, code = await asyncio.to_thread(session_status, session)
@@ -233,9 +322,10 @@ class ClaudeBridgeSession:
             else:
                 return _error("unsupported_native_system", "Native bridge requires text system instructions; no model request submitted")
             self._configure_tools(body)
-            system_text += "\n\n" + RELAY_PREAMBLE
-            system_text += ("Request tools only through MCP. Use mcp__cliweave__ plus the alias:\n" + self._tool_mapping()
-                            if self._names else "No tools are provided for this turn; do not execute operations yourself.")
+            # Tool descriptions already carry original names; do not duplicate the catalog in the prompt.
+            relay = RELAY_PREAMBLE + ("Use only registered mcp__cliweave__ tools."
+                                      if self._names else "No tools are provided for this turn.")
+            system_text = relay + ("\n\nCaller instructions:\n" + system_text if system_text else "")
             system_path = root / "system.txt"
             system_path.write_text(system_text, encoding="utf-8")
             # Explicitly isolate local MCP configuration even when no tools are available, without starting an empty relay.
@@ -307,26 +397,13 @@ class ClaudeBridgeSession:
             request_id = request["id"]
             method = request.get("method")
             if method == "tools/list":
-                result = {"tools": [{"name": name, "description": f'{tool["name"]}: ' + tool.get("description", ""),
-                          "inputSchema": tool["input_schema"]} for name, tool in self._names.items()]}
+                result = {"tools": self._native_tools()}
             elif method == "tools/call":
                 if self._failed:
                     raise ValueError("Model bridge aborted")
                 params = request.get("params", {})
-                tool = self._names.get(params.get("name"))
                 args = params.get("arguments", {})
-                if (tool is None or not isinstance(args, dict) or self.choice["type"] == "none"
-                        or (self.choice["type"] == "tool" and tool["name"] != self.choice.get("name"))):
-                    raise ValueError("Undeclared or forbidden tool")
-                from jsonschema import SchemaError, ValidationError, validate
-                from referencing import Registry
-                from referencing.exceptions import Unresolvable
-
-                try:
-                    # Prevent external schema references from making implicit HTTP requests; the tool relay never fetches remote resources.
-                    validate(args, tool["input_schema"], registry=Registry())
-                except (ValidationError, SchemaError, Unresolvable) as exc:
-                    raise ValueError("Tool input does not match the caller schema") from exc
+                tool = resolve_tool(self._names, params.get("name"), args)
                 call_id = TOOL_PREFIX + uuid.uuid4().hex
                 future = asyncio.get_running_loop().create_future()
                 self._waiters[call_id] = future
@@ -400,7 +477,7 @@ class ClaudeBridgeSession:
             raise ValueError("Tool result has no matching native call")
         content = _mcp_content(command.get("content", []))
         if self._continuation:
-            content.append({"type": "text", "text": "Ordered caller messages added after the tool results:\n" + prompt_json(self._continuation)})
+            content.append({"type": "text", "text": "Ordered caller messages added after the tool results:\n" + prompt_json(prompt_messages(self._continuation))})
             self._continuation = []
         future.set_result({"content": content, "isError": command.get("is_error", False)})
 
@@ -468,7 +545,7 @@ class ClaudeBridgeSession:
                                 raise TypeError("Text delta must be a string")
                             if text:
                                 partial = self._visible = True
-                                self._queue.put_nowait({"type": "text", "text": text})
+                                await self._queue.text(text)
                 elif kind == "assistant":
                     stage = "assistant_message"
                     if event.get("error"):
@@ -485,7 +562,7 @@ class ClaudeBridgeSession:
                             raise TypeError("Invalid model content block")
                         if not partial and block.get("type") == "text" and block.get("text"):
                             self._visible = True
-                            self._queue.put_nowait({"type": "text", "text": block["text"]})
+                            await self._queue.text(block["text"])
                     partial = False
                 elif kind == "user" and self._waiters:
                     stage = "user_message"

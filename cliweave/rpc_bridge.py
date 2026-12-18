@@ -9,17 +9,21 @@ import signal
 import tempfile
 from pathlib import Path
 
-from .bridge import LIMIT, ClaudeBridgeSession, _error, prompt_blocks, prompt_json, prompt_messages
+from .bridge import LIMIT, ClaudeBridgeSession, _error, prompt_json, prompt_messages, prompt_system
 
 
 def history_prompt(body):
     messages = prompt_messages(body.get("messages", []))
     for message in messages:
         content = message.get("content", [])
-        if isinstance(content, list) and any(not isinstance(b, dict) or b.get("type") not in {
-                "text", "tool_use", "tool_result"} for b in content):
-            raise ValueError("This native bridge accepts only text, thinking, and client tool history")
-    return prompt_json({"system": prompt_blocks(body.get("system", [])), "messages": messages,
+        if isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") not in {"text", "tool_use", "tool_result"}:
+                    raise ValueError("This native bridge accepts only text, thinking, and client tool history")
+                if block.get("type") == "tool_result" and isinstance(block.get("content"), list) and any(
+                        not isinstance(nested, dict) or nested.get("type") != "text" for nested in block["content"]):
+                    raise ValueError("A fresh native process accepts only text in historical tool results")
+    return prompt_json({"system": prompt_system(body.get("system", [])), "messages": messages,
                         "tool_choice": body.get("tool_choice", {"type": "auto"}),
                         "max_output_tokens_hint": body.get("max_tokens")})
 
@@ -34,7 +38,7 @@ class RPCBridgeSession(ClaudeBridgeSession):
 
     async def launch(self, command, environment):
         environment = {**environment, **await self.proxy_environment()}
-        self.process = await asyncio.create_subprocess_exec(*command, cwd=self._tmp.name, env=environment,
+        self.process = await asyncio.create_subprocess_exec(*command, cwd=self.cwd, env=environment,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             start_new_session=True, limit=LIMIT)
         self._spawn(self._read_rpc())
@@ -44,6 +48,7 @@ class RPCBridgeSession(ClaudeBridgeSession):
         prompt = history_prompt(body)
         self._configure_tools(body)
         self._tmp = tempfile.TemporaryDirectory(prefix="cliweave-rpc-")
+        self.cwd = self._prepare_cwd()
         return prompt
 
     async def write_rpc(self, row):
@@ -61,10 +66,13 @@ class RPCBridgeSession(ClaudeBridgeSession):
         finally:
             self._requests.pop(key, None)
 
-    def fail(self, code="native_protocol_error", message="Native turn failed; no replay"):
+    def fail(self, code="native_protocol_error", message="Native turn failed; no replay", *, safe_fallback=False):
         if not self._failed:
             self._failed = True
-            self._queue.put_nowait(_error(code, message))
+            event = _error(code, message)
+            if safe_fallback:
+                event["safe_fallback"] = True
+            self._queue.put_nowait(event)
             if self.process and self.process.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(self.process.pid, signal.SIGTERM)

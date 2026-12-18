@@ -76,7 +76,7 @@ class AgyBridgeSession(RPCBridgeSession):
                 else:
                     servers = [{"name": "cliweave", "command": sys.executable,
                                 "args": ["-I", self.relay_script(), path], "env": []}]
-            session = await self.request("session/new", {"cwd": self._tmp.name, "mcpServers": servers})
+            session = await self.request("session/new", {"cwd": self.cwd, "mcpServers": servers})
             self._session = session["sessionId"]
             await self.select_model(session)
             self._spawn(self._prompt(prompt))
@@ -127,7 +127,7 @@ class AgyBridgeSession(RPCBridgeSession):
                 return
             buffered = getattr(self, "_warning_prefix", "")
             if buffered:
-                self._queue.put_nowait({"type": "text", "text": buffered})
+                await self._queue.text(buffered)
                 self._warning_prefix = None
             self._native_done = True
             self._queue.put_nowait({"type": "done", "status": "success", "usage": self.usage, "stop_reason": "end_turn"})
@@ -178,6 +178,6 @@ class AgyBridgeSession(RPCBridgeSession):
                                 return
                         self._warning_prefix = None
                     self._visible = True
-                    self._queue.put_nowait({"type": "text", "text": text})
+                    await self._queue.text(text)
             elif update.get("sessionUpdate") == "usage_update":
                 self.usage = {"input_tokens": update.get("inputTokens"), "output_tokens": update.get("outputTokens")}

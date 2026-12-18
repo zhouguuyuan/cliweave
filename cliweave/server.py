@@ -5,11 +5,14 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import secrets
+import tempfile
 import time
 import uuid
 from collections import Counter, OrderedDict
 from contextlib import asynccontextmanager, suppress
+from pathlib import Path
 from types import SimpleNamespace
 
 from fastapi import FastAPI, Request
@@ -17,15 +20,23 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
 from . import DEFAULT_MAX_SESSIONS, SESSION_LIMIT
+from .agent_ir import AgentContext
 from .accounts import PluginDenied, UnsupportedRouteOption
 from .bridge import (
     LIMIT,
     ClaudeBridgeSession,
+    checked_image,
+    prompt_content,
     recoverable_history,
     readonly_snapshot,
     request_option_error,
 )
 from .protocols import coalesce_messages
+from .turn_cache import TurnPrefix
+from .turn_stream import Ping, Stop, Text, ToolCall, TurnStream
+
+
+THREAD_REUSE_TTL = 600
 
 
 class RequestError(ValueError):
@@ -37,9 +48,30 @@ class RequestError(ValueError):
 def _error(event):
     error = event.get("error", {})
     safe = event.get("safe_fallback") is True
-    return RequestError(429 if safe else 400 if error.get("code") == "unsupported_request_option" else 502,
+    return RequestError(429 if safe else 400 if error.get("code") in {
+                            "unsupported_request_option", "context_length_exceeded", "invalid_request"} else 502,
                         "rate_limit_error" if safe else error.get("code", "native_failed"),
                         error.get("message", "Native model did not complete; no replay"))
+
+
+def _routing_session(headers, body, cache_key=None):
+    # Routing hints never change tool-result or stored-history ownership.
+    session = (headers.get("x-session-id") or headers.get("x-claude-code-session-id")
+               or headers.get("session_id") or headers.get("session-id"))
+    if session:
+        return session
+    user = body.get("metadata", {}).get("user_id")
+    if user and user.lstrip().startswith("{"):
+        try:
+            session = json.loads(user).get("session_id")
+            if isinstance(session, str) and session.strip():
+                session.encode("utf-8")
+                return session
+        except (ValueError, RecursionError):
+            pass
+    if cache_key:
+        return "cache:" + hashlib.sha256(cache_key.encode()).hexdigest()
+    return None
 
 
 def _catalog(tools):
@@ -48,12 +80,21 @@ def _catalog(tools):
                    if k not in {"cache_control", "defer_loading"}}} for tool in tools), key=lambda tool: tool["name"])
 
 
+# Only compare away volatile Claude Code fingerprints in a complete leading metadata line.
+# Never rewrite the system text sent to the native process.
+_CLIENT_HEADER = re.compile(
+    r"\A(x-anthropic-billing-header: cc_version=[0-9]+\.[0-9]+\.[0-9]+\.)[0-9a-f]{3}"
+    r"(; cc_entrypoint=cli;)(?: cch=[0-9a-f]{5};)?(?=\n|\Z)"
+)
+
+
 def _process_controls(body):
     system = body.get("system", "")
     text = system if isinstance(system, str) else "\n\n".join(block["text"] for block in system)
-    inline = [(i, message.get("cliweave_original_role", "system"), message["content"])
-              for i, message in enumerate(body["messages"]) if message["role"] == "system"]
-    return text, inline, body["max_tokens"], body.get("output_config", {}).get("effort")
+    inline = [(i, message["role"], prompt_content(message["content"]))
+              for i, message in enumerate(body["messages"]) if message["role"] in {"system", "developer"}]
+    comparable = _CLIENT_HEADER.sub(r"\g<1>000\2", text)
+    return comparable, inline, body["max_tokens"], body.get("output_config", {}).get("effort")
 
 
 def _control_fingerprint(control):
@@ -73,9 +114,6 @@ def _log_control_change(previous, current):
 def _system_context_updates(previous, current, messages):
     """Forward mutable historical system/developer context that changed before the last assistant turn."""
     def key(role, content):
-        # Cache breakpoints move between turns without changing the caller's instructions.
-        if isinstance(content, list):
-            content = [{k: v for k, v in block.items() if k != "cache_control"} for block in content]
         return json.dumps([role, content], ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
     remaining = Counter(key(role, content) for _, role, content in previous[1])
@@ -87,11 +125,7 @@ def _system_context_updates(previous, current, messages):
             remaining[value] -= 1
             continue
         if index <= last:
-            updates.append({"role": "system", "content": [{
-                "type": "text",
-                "text": "Updated caller context:\n" + json.dumps(
-                    {"role": role, "content": content}, ensure_ascii=False, separators=(",", ":")),
-            }]})
+            updates.append({"role": role, "content": content, "caller_scope": "context_update"})
     return updates
 
 
@@ -106,7 +140,7 @@ def _check_schema(schema, validated):
         Draft202012Validator.check_schema(schema)
         return
     # Cache only this app’s schema-validation digest, never caller definitions or execution authority.
-    key = hashlib.blake2b(json.dumps(schema, separators=(",", ":")).encode(), digest_size=32).digest()
+    key = hashlib.blake2b(json.dumps(schema, sort_keys=True, separators=(",", ":")).encode(), digest_size=32).digest()
     if key in validated:
         validated.move_to_end(key)
         return
@@ -164,6 +198,8 @@ def _validate(body, validated=None):
         raise RequestError(400, "invalid_request_error", "tool_choice=any requires at least one tool; model not started")
     if choice["type"] == "tool" and choice.get("name") not in names:
         raise ValueError("tool_choice refers to an unknown tool")
+    if choice.get("disable_parallel_tool_use") is not None and type(choice["disable_parallel_tool_use"]) is not bool:
+        raise ValueError("tool_choice.disable_parallel_tool_use must be a boolean")
     metadata = body.get("metadata", {})
     if not isinstance(metadata, dict) or metadata.get("user_id") is not None and not isinstance(metadata["user_id"], str):
         raise ValueError("metadata.user_id must be a string")
@@ -178,6 +214,13 @@ def _validate(body, validated=None):
         content = result.get("content", "")
         if not isinstance(content, (str, list)) or isinstance(content, list) and any(not isinstance(b, dict) for b in content):
             raise ValueError("Invalid tool result content")
+        if isinstance(content, list):
+            for block in content:
+                if block.get("type") == "image":
+                    source = block.get("source")
+                    if not isinstance(source, dict) or source.get("type") != "base64":
+                        raise ValueError("Tool images require inline base64 image data; image URLs are not fetched")
+                    checked_image(source.get("media_type"), source.get("data"))
         if type(result.get("is_error", False)) is not bool:
             raise ValueError("is_error must be a boolean")
     return tools, choice, results
@@ -200,6 +243,16 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         raise ValueError("Multi-account service requires distinct inference and management keys")
     sessions = {}
     validated = OrderedDict()
+    idle = OrderedDict()
+
+    def evict(owner):
+        session = idle.pop(owner)
+        session.timer.cancel()
+        session.timer = None
+        return session
+
+    def retire(owner):
+        asyncio.create_task(evict(owner).close())
 
     async def remove(key, session):
         if sessions.get(key, (None,))[0] is session:
@@ -212,27 +265,35 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             sessions.pop(key)
             asyncio.create_task(session.close())
 
+    workspace_root = None
+    workspace_key = secrets.token_bytes(16)
+
     @asynccontextmanager
     async def lifespan(app):
-        policy_task = policy_stop = None
-        if store is not None:
-            from .policies import policy_interval, policy_scheduler
+        nonlocal workspace_root
+        with tempfile.TemporaryDirectory(prefix="cw-") as root:
+            workspace_root = Path(root)
+            policy_task = None
             policy_stop = asyncio.Event()
-            policy_task = asyncio.create_task(policy_scheduler(store, policy_interval(), policy_stop))
-        try:
-            yield
-        finally:
-            if policy_task is not None:
-                policy_stop.set()
-                policy_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await policy_task
             if store is not None:
-                await app.state.codex_signin.close()
-            await asyncio.gather(*(remove(k, s) for k, (s, _) in list(sessions.items())))
+                from .policies import policy_interval, policy_scheduler
+                policy_task = asyncio.create_task(policy_scheduler(store, policy_interval(), policy_stop))
+            try:
+                yield
+            finally:
+                workspace_root = None
+                if policy_task is not None:
+                    policy_stop.set()
+                    policy_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await policy_task
+                    await app.state.codex_signin.close()
+                await asyncio.gather(*(remove(k, s) for k, (s, _) in list(sessions.items())),
+                                     *(evict(owner).close() for owner in list(idle)))
 
     app = FastAPI(title="CliWeave", lifespan=lifespan)
     app.state.sessions = sessions
+    app.state.idle_threads = idle
     app.state.store = store
 
     @app.middleware("http")
@@ -257,7 +318,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
     @app.get("/health")
     async def health():
         from . import __version__
-        return {"status": "ok", "app": "cliweave", "version": __version__, "active_sessions": len(sessions), "generation_verified": False}
+        return {"status": "ok", "app": "cliweave", "version": __version__, "active_sessions": len(sessions), "idle_threads": len(idle), "generation_verified": False}
 
     @app.get("/v1/models")
     async def models():
@@ -268,9 +329,12 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
     @app.post("/v1/messages")
     async def messages(request: Request):
         response, _ = await handle_messages(request)
-        return response
+        if isinstance(response, TurnStream):
+            return StreamingResponse(response.sse(), media_type="text/event-stream", headers=response.headers)
+        payload, headers = response
+        return JSONResponse(payload, headers=headers)
 
-    async def handle_messages(request, body=None, *, required=None, implicit_limit=False):
+    async def handle_messages(request, body=None, *, required=None, implicit_limit=False, cache_key=None, frontend="messages"):
         try:
             if body is None:
                 raw = bytearray()
@@ -280,6 +344,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                     raw.extend(chunk)
                 body = json.loads(raw)
             tools, choice, results = _validate(body, validated)
+            body = AgentContext.decode(body, frontend).project(body)
         except RequestError:
             raise
         except (ValueError, TypeError, KeyError, SchemaError) as exc:
@@ -309,7 +374,10 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                 before = previous.http_controls
                 if (controls[0], *controls[2:]) != (before[0], *before[2:]):
                     _log_control_change(before, controls)
-                    raise RequestError(400, "continuation_control_changed", "The active native process cannot update system, max_tokens, or effort; no tool results sent")
+                    changed = [name for i, name in ((0, "system"), (2, "max_tokens"), (3, "effort"))
+                               if controls[i] != before[i]]
+                    raise RequestError(400, "continuation_control_changed",
+                                       f"The active native process cannot update {', '.join(changed)}; no tool results sent")
                 continuing = _catalog(tools) == _catalog(previous.tools) and choice == previous.choice
                 if not continuing and store is not None:
                     # Changing the catalog is not permission to switch providers. Recheck the route and plugin rules.
@@ -317,21 +385,37 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         # An ID-only result can resume its live waiter. Supplied assistant history must never be partial.
         if ids and (not continuing or any(m["role"] == "assistant" for m in body["messages"])) and not recoverable_history(body, results):
             raise RequestError(409, "invalid_tool_result", "Latest assistant tool calls and completed results must match one-to-one")
+        owner = None
+        if store is not None and not snapshot and request.headers.get("x-cliweave-thread-reuse") == "1":
+            # A routing-only prompt_cache_key must never authorize access to a live thread.
+            session_id = _routing_session(request.headers, body)
+            if session_id and session_id.strip():
+                owner = (scope, session_id, body.get("metadata", {}).get("user_id"))
+        prefix = None
+        reused = False
+        discard = None
         if continuing:
             key, session = previous_key, previous
+            if owner and getattr(session, "turn_owner", None) == owner:
+                prefix = TurnPrefix(body)
+                if not prefix.prior or prefix.prior != session.answer_digest:
+                    prefix = None
             updates = _system_context_updates(before, controls, body["messages"]) if controls != before else []
         else:
             if previous is None and len(sessions) >= max_sessions:
                 raise RequestError(503, "session_capacity", "Active session limit reached; model not started")
             key = previous_key if previous is not None else uuid.uuid4().hex
+            routing_session = _routing_session(request.headers, body, cache_key)
             target = SimpleNamespace(model=model)
             factory = ClaudeBridgeSession
             if store is not None:
                 try:
-                    target = store.select(body["model"], required=required, request_meta={
+                    # No await between this snapshot, selection and sessions[key] reservation.
+                    live_load = Counter(s.target.account.id for s, _ in sessions.values())
+                    target = store.select(body["model"], required=required, live_load=live_load, request_meta={
                         "max_tokens": body["max_tokens"], "message_count": len(body["messages"]),
                         "tool_count": len(tools), "stream": body.get("stream", False),
-                    }, session_id=request.headers.get("x-session-id"),
+                    }, session_id=routing_session,
                         provider_error=lambda provider: request_option_error(body, provider))
                 except UnsupportedRouteOption as exc:
                     raise RequestError(400, "unsupported_request_option", str(exc)) from exc
@@ -347,18 +431,47 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                 elif target.account.provider == "agy":
                     from .agy_bridge import AgyBridgeSession
                     factory = AgyBridgeSession
-            session = factory(target, timeout=timeout)
+            if owner and target.account.provider == "codex" and hasattr(factory, "next_turn"):
+                prefix = TurnPrefix(body)
+                if owner in idle:
+                    candidate = evict(owner)
+                    if (previous is None and not ids and candidate.target == target
+                            and candidate.target.account.node_config == target.account.node_config
+                            and candidate.http_controls[0] == controls[0] and candidate.http_controls[2:] == controls[2:]
+                            and candidate.choice == choice and _catalog(candidate.tools) == _catalog(tools)
+                            and prefix.user_turn() and candidate.answer_digest == prefix.prior and candidate.reusable()):
+                        reused = True
+                    else:
+                        discard = candidate
+            if previous is None and len(sessions) + len(idle) >= max_sessions:
+                discard = evict(next(iter(idle)))
+            session = candidate if reused else factory(target, timeout=timeout)
+            if not reused and workspace_root is not None:
+                # Anonymous requests keep weighted routing; reuse only empty path slots on the selected target.
+                identity = [body["model"], routing_session, target.model]
+                if not routing_session:
+                    identity.append(scope[1])
+                if store is not None:
+                    identity.extend([target.account.id, target.registered_at])
+                slot = hashlib.blake2b(json.dumps(identity).encode(), key=workspace_key, digest_size=16)
+                session.workspace_path = workspace_root / slot.hexdigest()
             # Reserve both the slot and IDs before awaiting shutdown, startup or model output.
             session.pending.update(ids)
             sessions[key] = (session, scope)
         session.http_controls = controls
+        if prefix is not None or getattr(session, "turn_owner", None):
+            session.turn_owner = owner if prefix is not None else None
         if previous is not None and previous.timer:
             previous.timer.cancel()
             previous.timer = None
         await session.lock.acquire()
         try:
             async with asyncio.timeout(timeout):
-                if continuing:
+                if discard is not None:
+                    await discard.close()
+                if reused:
+                    first = await session.next_turn(body, prefix.tail)
+                elif continuing:
                     session.tool_seen = False
                     session.continuation(_continuation_body(body, updates))
                     for result in results:
@@ -386,6 +499,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             if isinstance(exc, (OSError, ValueError, TypeError, TimeoutError)) and not isinstance(exc, RequestError):
                 raise RequestError(502, "native_failed", "Native session cannot start or continue; no replay") from exc
             raise
+        allowed_tool_names = {tool["name"] for tool in tools}
         response_id = "msg_" + uuid.uuid4().hex
         base = {"id": response_id, "type": "message", "role": "assistant", "model": body["model"],
                 "content": [], "stop_reason": None, "stop_sequence": None, "usage": _usage(None)}
@@ -394,50 +508,56 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         async def events():
             nonlocal parked
             outcome, measured_usage = "failed", None
-            index, opened = 0, False
+            answer = []
+            keep = False
             deadline = time.monotonic() + timeout
-            yield {"type": "message_start", "message": base}
             try:
+                # Enter the cleanup scope before sending the first byte.
+                yield base
                 while time.monotonic() < deadline:
                     event = await session.event(deadline)
                     kind = event.get("type")
                     if kind == "alive":
-                        yield {"type": "ping"}
+                        yield Ping()
                     elif kind == "text":
-                        if not opened:
-                            yield {"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}}
-                            opened = True
-                        yield {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": event["text"]}}
+                        if prefix is not None:
+                            answer.append(event["text"])
+                        yield Text(event["text"])
                     elif kind in {"tool", "done"}:
-                        if opened:
-                            yield {"type": "content_block_stop", "index": index}
-                            index += 1
-                            opened = False
                         if kind == "tool":
-                            if event.get("name") not in {t["name"] for t in tools} or choice["type"] == "none" or (
+                            if event.get("name") not in allowed_tool_names or choice["type"] == "none" or (
                                     choice["type"] == "tool" and choice["name"] != event.get("name")):
                                 raise ValueError("Undeclared or forbidden tool")
                             session.tool_seen = True
-                            yield {"type": "content_block_start", "index": index, "content_block": {
-                                "type": "tool_use", "id": event["id"], "name": event["name"], "input": {}}}
-                            yield {"type": "content_block_delta", "index": index, "delta": {
-                                "type": "input_json_delta", "partial_json": json.dumps(event["input"], ensure_ascii=False)}}
-                            yield {"type": "content_block_stop", "index": index}
+                            yield ToolCall(event["id"], event["name"], event["input"])
+                            if prefix is not None:
+                                session.answer_digest = prefix.answered(answer, event)
                             session.pending = {event["id"]}
                             session.lock.release()
                             session.timer = asyncio.get_running_loop().call_later(timeout, expire, key, session)
                             parked = True
                             stop = "tool_use"
                         else:
-                            await session.wait_runner(5)
-                            if not session.completed(event) or choice["type"] in {"any", "tool"} and not session.tool_seen:
+                            keep = (prefix is not None and bool(answer) and event.get("status") == "success"
+                                    and event.get("stop_reason") == "end_turn" and session.reusable()
+                                    and len(idle) < min(4, max_sessions) and owner not in idle)
+                            if not keep:
+                                await session.wait_runner(5)
+                            if (not keep and not session.completed(event)) or choice["type"] in {"any", "tool"} and not session.tool_seen:
                                 raise ValueError("Terminal state did not satisfy the success or tool call contract")
                             stop = event.get("stop_reason") or "end_turn"
                         outcome = "tool_use" if kind == "tool" else "success"
                         measured_usage = event.get("usage")
-                        yield {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
-                               "usage": _usage(measured_usage)}
-                        yield {"type": "message_stop"}
+                        if (keep and owner not in idle and len(idle) < min(4, max_sessions)
+                                and session.reusable() and key in sessions):
+                            session.answer_digest = prefix.answered(answer, event)
+                            session.pending.clear()
+                            sessions.pop(key)
+                            session.lock.release()
+                            idle[owner] = session
+                            session.timer = asyncio.get_running_loop().call_later(min(timeout, THREAD_REUSE_TTL), retire, owner)
+                            parked = True
+                        yield Stop(stop, _usage(measured_usage))
                         return
                     elif kind == "error":
                         if store is not None:
@@ -463,46 +583,19 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         if getattr(session.target, "account", None):
             headers["x-cliweave-account"] = session.target.account.id
             headers["x-cliweave-token-limit"] = "native" if session.target.account.provider == "claude" else "advisory"
+        if prefix is not None:
+            headers["x-cliweave-thread"] = "continued" if continuing else "reused" if reused else "fresh"
         if session.served_model:
             headers["x-cliweave-model"] = session.served_model
+        turn = TurnStream(await anext(iterator), headers, iterator)
         if body.get("stream"):
-            async def stream():
-                try:
-                    async for event in iterator:
-                        yield "event: " + event["type"] + "\ndata: " + json.dumps(event, ensure_ascii=False) + "\n\n"
-                except (ValueError, OSError, TimeoutError):
-                    error = {"type": "error", "error": {"type": "native_stream_error", "message": "Native output failed; no cross-target replay"}}
-                    yield "event: error\ndata: " + json.dumps(error, ensure_ascii=False) + "\n\n"
-                finally:
-                    await iterator.aclose()
-                    if not parked:
-                        await remove(key, session)
-            return StreamingResponse(stream(), media_type="text/event-stream", headers=headers), selected
-        payload = {**base, "content": []}
-        fragments = {}
+            return turn, selected
         try:
-            async for event in iterator:
-                kind = event["type"]
-                if kind == "content_block_start":
-                    payload["content"].append(dict(event["content_block"]))
-                elif kind == "content_block_delta":
-                    block, delta = payload["content"][event["index"]], event["delta"]
-                    if delta["type"] == "text_delta":
-                        block["text"] += delta["text"]
-                    else:
-                        fragments[event["index"]] = fragments.get(event["index"], "") + delta["partial_json"]
-                elif kind == "message_delta":
-                    payload.update(event["delta"])
-                    payload["usage"] = event["usage"]
-            for index, text in fragments.items():
-                payload["content"][index]["input"] = json.loads(text)
-            return JSONResponse(payload, headers=headers), selected
+            return (await turn.collect(), headers), selected
         except (ValueError, OSError, TimeoutError) as exc:
             if isinstance(exc, RequestError):
                 raise
             raise RequestError(502, "native_failed", "Native output did not complete; no replay") from exc
-        finally:
-            await iterator.aclose()
 
     from .protocols import install_protocols
     install_protocols(app, handle_messages, RequestError)

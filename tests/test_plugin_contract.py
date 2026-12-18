@@ -55,6 +55,6 @@ def test_host_tool_adapter_is_consumed_by_codex_bridge():
         return {"name": tool["name"], "input_schema": {"type": "object"}}
     session = create_session("codex", SimpleNamespace(model="m"), tool_adapter=adapter)
     session.setup({"messages": [{"role": "user", "content": "test"}], "tools": [{"name": "HostTool", "type": "host_extension"}]})
-    assert len(calls) == 1 and session._names["t0"]["input_schema"] == {"type": "object"}
+    assert len(calls) == 1 and session._names["cw_HostTool"]["input_schema"] == {"type": "object"}
     assert describe()["tool_execution_owner"] == "host"
     asyncio.run(session.close())
