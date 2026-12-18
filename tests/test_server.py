@@ -160,6 +160,21 @@ def test_tool_continues_same_session_and_scope():
     asyncio.run(run())
 
 
+def test_tool_continuation_accepts_equivalent_native_session_identity():
+    async def run():
+        FakeSession.mode = "tool"
+        app = server.create_app()
+        async with app.router.lifespan_context(app), client(app, {"x-claude-code-session-id": "native"}) as c:
+            request = tool_body()
+            first = await c.post("/v1/messages", json=request)
+            assert first.json()["stop_reason"] == "tool_use"
+            follow = continued(request, first.json())
+            last = await c.post("/v1/messages", json=follow)
+            assert last.status_code == 200 and last.json()["stop_reason"] == "end_turn"
+            assert len(FakeSession.instances) == 1
+    asyncio.run(run())
+
+
 def test_default_session_limit_supports_concurrent_sessions():
     async def run():
         FakeSession.mode = "tool"
