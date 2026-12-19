@@ -177,12 +177,10 @@ def test_codex_tool_usage_is_settled_only_once(timing):
         await session.native_event({'id': 'req', 'method': 'item/tool/call',
                                     'params': {'tool': 'cw_Lookup', 'arguments': {}}})
         assert session._waiters and not session._queue.empty()
-        pending = asyncio.create_task(session.prefetch())
+        assert (await asyncio.wait_for(session.prefetch(), 2))['type'] == 'ready'
         if timing == 'after':
-            await asyncio.sleep(0.005)
-            assert not pending.done()
+            # 计数也可能在预取完成后、HTTP 实际交付前到达。
             await update(120, 100, 7)
-        assert (await asyncio.wait_for(pending, 2))['type'] == 'ready'
         event = await session.event()
         replies = []
         async def capture(row):
@@ -206,6 +204,38 @@ def test_codex_tool_usage_is_settled_only_once(timing):
         assert sum(u['cache_read_input_tokens'] for u in settled) == 230
         assert sum(u['output_tokens'] for u in settled) == 10
         await session.close()
+    asyncio.run(run())
+
+
+def test_codex_delivers_tools_before_usage_that_depends_on_their_results():
+    async def run():
+        session = codex_bridge.CodexBridgeSession(SimpleNamespace(model='m'))
+        session._configure_tools({'tools': [{'name': 'Lookup', 'input_schema': {'type': 'object'}}]})
+        replies = []
+
+        async def capture(row):
+            replies.append(row['id'])
+
+        session.write_rpc = capture
+        try:
+            for i in range(8):
+                await session.native_event({'id': i, 'method': 'item/tool/call',
+                                            'params': {'tool': 'cw_Lookup', 'arguments': {'i': i}}})
+            # 本地内存队列，无进程或网络；不能为每个工具串行等待 50 ms。
+            async with asyncio.timeout(0.25):
+                for i in range(8):
+                    assert (await session.prefetch())['type'] == 'ready'
+                    event = await session.event()
+                    assert event['input'] == {'i': i} and event['usage'] is None
+                    await session.send({'id': event['id'], 'content': []})
+                await asyncio.gather(*session._tasks)
+            assert replies == list(range(8))
+            await session.native_event({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {
+                'total': {'inputTokens': 100, 'cachedInputTokens': 80, 'outputTokens': 2}}}})
+            await session.native_event({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}})
+            assert (await session.event())['usage'] == {'input_tokens': 20, 'cache_read_input_tokens': 80, 'output_tokens': 2}
+        finally:
+            await session.close()
     asyncio.run(run())
 
 
