@@ -89,6 +89,29 @@ def user_identity(body):
     return user
 
 
+def frontend_session(headers, body):
+    session = (headers.get("x-session-id") or headers.get("x-claude-code-session-id")
+               or headers.get("session_id") or headers.get("session-id"))
+    if session:
+        return session
+    user = user_identity(body)
+    if isinstance(user, str) and user.lstrip().startswith("{"):
+        try:
+            session = json.loads(user).get("session_id")
+            if isinstance(session, str) and session.strip():
+                session.encode("utf-8")
+                return session
+        except (AttributeError, TypeError, ValueError, RecursionError):
+            pass
+    return None
+
+
+def frontend_identity(headers, body):
+    """Use equivalent native session headers for history and live-turn ownership."""
+    session = frontend_session(headers, body)
+    return session if session is not None else user_identity(body)
+
+
 def coalesce_messages(messages):
     """Assemble consecutive assistant turns; pure tool results may merge, but new user question boundaries must remain distinct."""
     def blocks(content):
@@ -531,7 +554,7 @@ def install_protocols(app, execute, request_error):
             body = json.loads(raw)
             if not isinstance(body, dict):
                 raise ProtocolError("Request must be a JSON object")
-            owner = request.headers.get("x-session-id") or user_identity(body)
+            owner = frontend_identity(request.headers, body)
             required = None
             if protocol == "responses":
                 body, required = history.restore(body, owner)

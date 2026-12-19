@@ -31,7 +31,7 @@ from .bridge import (
     readonly_snapshot,
     request_option_error,
 )
-from .protocols import coalesce_messages
+from .protocols import coalesce_messages, frontend_identity, frontend_session
 from .turn_cache import TurnPrefix
 from .turn_stream import Ping, Stop, Text, ToolCall, TurnStream
 
@@ -55,20 +55,10 @@ def _error(event):
 
 
 def _routing_session(headers, body, cache_key=None):
-    # Routing hints never change tool-result or stored-history ownership.
-    session = (headers.get("x-session-id") or headers.get("x-claude-code-session-id")
-               or headers.get("session_id") or headers.get("session-id"))
+    # Plain user IDs and malformed JSON metadata never pin account routing.
+    session = frontend_session(headers, body)
     if session:
         return session
-    user = body.get("metadata", {}).get("user_id")
-    if user and user.lstrip().startswith("{"):
-        try:
-            session = json.loads(user).get("session_id")
-            if isinstance(session, str) and session.strip():
-                session.encode("utf-8")
-                return session
-        except (ValueError, RecursionError):
-            pass
     if cache_key:
         return "cache:" + hashlib.sha256(cache_key.encode()).hexdigest()
     return None
@@ -357,7 +347,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             raise
         except (ValueError, TypeError, KeyError, SchemaError) as exc:
             raise RequestError(400, "invalid_request_error", "Invalid request format; check messages, tools, system, and token limits") from exc
-        scope = (body["model"], request.headers.get("x-session-id") or body.get("metadata", {}).get("user_id"))
+        scope = (body["model"], frontend_identity(request.headers, body))
         snapshot = readonly_snapshot(body, results, tools, choice)
         ids = set() if snapshot else {b["tool_use_id"] for b in results}
         previous = None
@@ -442,13 +432,15 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                     factory = AgyBridgeSession
             if owner and target.account.provider == "codex" and hasattr(factory, "next_turn"):
                 prefix = TurnPrefix(body, controls[0])
-                if owner in idle:
-                    candidate = evict(owner)
-                    if (previous is None and not ids and candidate.target == target
+                # 同一前端会话可交错处理多条历史；只领取当前可见前缀对应的线程。
+                idle_key = (owner, prefix.prior)
+                if previous is None and not ids and idle_key in idle and prefix.user_turn():
+                    candidate = evict(idle_key)
+                    if (candidate.target == target
                             and candidate.target.account.node_config == target.account.node_config
                             and candidate.http_controls[0] == controls[0] and candidate.http_controls[2:] == controls[2:]
                             and candidate.choice == choice and _catalog(candidate.tools) == _catalog(tools)
-                            and prefix.user_turn() and candidate.answer_digest == prefix.prior and candidate.reusable()):
+                            and candidate.reusable()):
                         reused = True
                     else:
                         discard = candidate
@@ -548,8 +540,11 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                             stop = "tool_use"
                         else:
                             keep = (prefix is not None and bool(answer) and event.get("status") == "success"
-                                    and event.get("stop_reason") == "end_turn" and session.reusable()
-                                    and len(idle) < min(4, max_sessions) and owner not in idle)
+                                    and event.get("stop_reason") == "end_turn" and session.reusable())
+                            if keep:
+                                session.answer_digest = prefix.answered(answer, event)
+                                idle_key = (owner, session.answer_digest)
+                                keep = idle_key not in idle
                             if not keep:
                                 await session.wait_runner(5)
                             if (not keep and not session.completed(event)) or choice["type"] in {"any", "tool"} and not session.tool_seen:
@@ -557,14 +552,14 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                             stop = event.get("stop_reason") or "end_turn"
                         outcome = "tool_use" if kind == "tool" else "success"
                         measured_usage = event.get("usage")
-                        if (keep and owner not in idle and len(idle) < min(4, max_sessions)
-                                and session.reusable() and key in sessions):
-                            session.answer_digest = prefix.answered(answer, event)
+                        if keep:
+                            if len(idle) >= min(4, max_sessions):
+                                retire(next(iter(idle)))
                             session.pending.clear()
                             sessions.pop(key)
                             session.lock.release()
-                            idle[owner] = session
-                            session.timer = asyncio.get_running_loop().call_later(min(timeout, THREAD_REUSE_TTL), retire, owner)
+                            idle[idle_key] = session
+                            session.timer = asyncio.get_running_loop().call_later(min(timeout, THREAD_REUSE_TTL), retire, idle_key)
                             parked = True
                         yield Stop(stop, _usage(measured_usage))
                         return

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -103,17 +104,18 @@ def wire_name(name):
 class ToolRegistry(dict):
     """One session, one caller. Only declared relay aliases can reach the caller."""
 
-    def __init__(self, tools, choice, adapt):
+    def __init__(self, tools: list[Mapping[str, object]], choice: Mapping[str, object],
+                 adapt: Callable[[Mapping[str, object]], Mapping[str, object]]):
         super().__init__()
         self._validators = {}
         if choice["type"] == "none":
             return
-        for original in sorted(tools, key=lambda t: t["name"]):
-            name = original["name"]
+        for original in sorted(tools, key=lambda t: cast(str, t["name"])):
+            name = cast(str, original["name"])
             if choice["type"] == "tool" and name != choice["name"]:
                 continue
             alias = wire_name(name)
-            tool = adapt(original)
+            tool = cast(dict, adapt(original))
             if alias in self or tool["name"] != name:
                 raise ValueError("Ambiguous caller tool identity")
             self[alias] = tool
@@ -144,7 +146,7 @@ def _compile_validator(schema):
 def resolve_tool(registry, alias, arguments):
     if not isinstance(alias, str) or alias not in registry or not isinstance(arguments, dict):
         raise ValueError("Undeclared or forbidden tool")
-    tool = registry[alias]
+    tool = cast(dict[str, object], registry[alias])
     try:
         if isinstance(registry, ToolRegistry):
             validator = registry._validators.get(alias)

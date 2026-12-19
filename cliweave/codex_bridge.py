@@ -53,15 +53,18 @@ class CodexBridgeSession(RPCBridgeSession):
         self._usage_ready.clear()
         return usage
 
-    async def _tool_usage(self):
-        # app-server may emit item/tool/call before matching token counters.
-        if self.usage is None:
+    async def event(self, deadline=None):
+        # 注册和入队必须保持原生顺序；只在首次消费工具事件时等计数，不阻塞 RPC 读取。
+        prefetched = self._first is not None
+        event = await super().event(deadline)
+        if not prefetched and event["type"] == "tool" and event["usage"] is None and not self._failed:
             try:
                 async with asyncio.timeout(0.05):
                     await self._usage_ready.wait()
             except TimeoutError:
                 pass
-        return self._take_usage()
+            event["usage"] = self._take_usage()
+        return event
 
     async def start(self, body):
         if error := request_option_error(body, "codex"):
@@ -166,7 +169,7 @@ class CodexBridgeSession(RPCBridgeSession):
                 return
         if "id" in row:
             if method == "item/tool/call":
-                self._spawn(self._tool(row["id"], params))
+                self._register_tool(row["id"], params)
             else:
                 await self.write_rpc({"id": row["id"], "error": {"code": -32601, "message": "Native business tools are disabled"}})
                 self.fail("permission_denied", "Codex requested native operations or permissions; denied without replay")
@@ -214,22 +217,27 @@ class CodexBridgeSession(RPCBridgeSession):
                 self._native_done = True
                 self._queue.put_nowait({"type": "done", "status": "success", "usage": self._take_usage(), "stop_reason": "end_turn"})
 
-    async def _tool(self, request_id, params):
-        call_id = TOOL_PREFIX + uuid.uuid4().hex
-        future = None
+    def _register_tool(self, request_id, params):
+        # Register in wire order: another buffered row can arrive before a task runs.
+        if self._failed or self._native_done or not isinstance(params, dict):
+            self.fail("native_tool_failed", "Invalid native tool request; no replay")
+            return
+        args = params.get("arguments")
         try:
-            if self._failed:
-                raise ValueError("Model bridge aborted")
-            args = params.get("arguments")
             tool = resolve_tool(self._names, params.get("tool"), args)
-            future = asyncio.get_running_loop().create_future()
-            self._waiters[call_id] = future
-            usage = await self._tool_usage()
-            if self._failed:
-                return
-            self._visible = True
-            self._queue.put_nowait({"type": "tool", "id": call_id, "name": tool["name"], "input": args,
-                                    "usage": usage})
+        except (ValueError, KeyError, TypeError):
+            self.fail("native_tool_failed", "Codex tool relay failed; no replay")
+            return
+        call_id = TOOL_PREFIX + uuid.uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self._waiters[call_id] = future
+        self._visible = True
+        self._queue.put_nowait({"type": "tool", "id": call_id, "name": tool["name"], "input": args,
+                                "usage": self._take_usage()})
+        self._spawn(self._reply_tool(request_id, call_id, future))
+
+    async def _reply_tool(self, request_id, call_id, future):
+        try:
             result = await future
             content = []
             for block in result["content"]:

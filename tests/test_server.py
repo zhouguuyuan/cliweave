@@ -71,6 +71,9 @@ class FakeSession:
 def fake(monkeypatch):
     FakeSession.instances, FakeSession.mode = [], "text"
     monkeypatch.setattr(server, "ClaudeBridgeSession", FakeSession)
+    yield
+    # Keep this imported fixture from leaking a tool-mode fake into other test modules.
+    FakeSession.instances, FakeSession.mode = [], "text"
 
 
 def body(stream=False):
@@ -157,6 +160,21 @@ def test_tool_continues_same_session_and_scope():
             assert last.status_code == 200 and last.json()["stop_reason"] == "end_turn"
             assert len(FakeSession.instances) == 1 and session.sent[0]["content"][0]["text"] == "From frontend"
             assert session.closed
+    asyncio.run(run())
+
+
+def test_tool_continuation_accepts_equivalent_native_session_identity():
+    async def run():
+        FakeSession.mode = "tool"
+        app = server.create_app()
+        async with app.router.lifespan_context(app), client(app, {"x-claude-code-session-id": "native"}) as c:
+            request = tool_body()
+            first = await c.post("/v1/messages", json=request)
+            assert first.json()["stop_reason"] == "tool_use"
+            follow = continued(request, first.json())
+            last = await c.post("/v1/messages", json=follow)
+            assert last.status_code == 200 and last.json()["stop_reason"] == "end_turn"
+            assert len(FakeSession.instances) == 1
     asyncio.run(run())
 
 

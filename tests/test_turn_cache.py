@@ -180,7 +180,46 @@ def test_parallel_branches_claim_a_thread_only_once(gateway):
             replies = await asyncio.gather(branch("pause-a"), branch("pause-b"))
             assert sorted(r.headers["x-cliweave-thread"] for r in replies) == ["fresh", "reused"]
             assert len({row[0] for row in sizes()}) == 2
-            assert not app.state.sessions and len(app.state.idle_threads) == 1
+            assert not app.state.sessions and len(app.state.idle_threads) == 2
+    asyncio.run(run())
+
+
+def test_interleaved_histories_keep_their_own_native_threads(gateway):
+    async def run():
+        async with gateway(max_sessions=2) as (c, app, sizes):
+            histories = [[{"role": "user", "content": "LONG" * 25000}], [{"role": "user", "content": "side"}]]
+            for step in range(3):
+                for history in histories:
+                    reply = await c.post("/v1/messages", json={"model": "m", "max_tokens": 200, "messages": history})
+                    assert reply.headers["x-cliweave-thread"] == ("reused" if step else "fresh")
+                    history.extend([{"role": "assistant", "content": reply.json()["content"]},
+                                    {"role": "user", "content": "next"}])
+            rows = sizes()
+            assert rows[0][0] != rows[1][0] and rows[0][2] > 100000
+            assert [r[0] for r in rows] == [rows[0][0], rows[1][0]] * 3
+            assert max(r[2] for r in rows[2:]) < 300
+            print("interleaved turn/start bytes:", [r[2] for r in rows])
+    asyncio.run(run())
+
+
+def test_full_idle_pool_admits_recent_threads_and_evicts_oldest(gateway):
+    async def run():
+        async with gateway(max_sessions=6) as (c, app, sizes):
+            async def post(i, follow=False):
+                history = [{"role": "user", "content": str(i)}]
+                if follow:
+                    history.extend([{"role": "assistant", "content": "previous-output"}, {"role": "user", "content": "next"}])
+                reply = await c.post("/v1/messages", headers={"x-session-id": str(i)},
+                                     json={"model": "m", "max_tokens": 200, "messages": history})
+                return reply.headers["x-cliweave-thread"]
+            for i in range(4):
+                assert await post(i) == "fresh"
+            assert await post(0, True) == "reused"
+            assert await post(4) == "fresh"
+            assert len(app.state.idle_threads) == 4
+            assert await post(4, True) == "reused"
+            assert await post(1, True) == "fresh"
+            assert len(app.state.idle_threads) == 4
     asyncio.run(run())
 
 

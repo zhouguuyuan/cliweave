@@ -39,6 +39,25 @@ RELAY_PREAMBLE = (
 )
 
 
+@contextlib.asynccontextmanager
+async def relay_writer(writer, tasks=None):
+    # 正常响应必须完整送达；取消时不能等待已停止读取的对端腾出缓冲区。
+    task = asyncio.current_task()
+    if tasks is not None:
+        tasks.add(task)
+    try:
+        yield
+        writer.close()
+        with contextlib.suppress(OSError):
+            await writer.wait_closed()
+    except BaseException:
+        writer.transport.abort()
+        raise
+    finally:
+        if tasks is not None:
+            tasks.discard(task)
+
+
 def prompt_json(value):
     """Remove only JSON structural whitespace from model input; preserve strings, fields, and message order."""
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
@@ -254,6 +273,8 @@ class ClaudeBridgeSession:
         self.ready = False
         self.served_model = None
         self.usage = None
+        self._message_usage = None
+        self._reported_usage = {}
         self.rate_limits = []
         self._queue = EventChannel()
         self._first = None
@@ -384,9 +405,14 @@ class ClaudeBridgeSession:
                     os.killpg(self.process.pid, signal.SIGTERM)
 
     async def _rpc(self, reader, writer):
-        task = asyncio.current_task()
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        # 连接可能在停止监听前已接入，但回调在清理任务快照后才开始。
+        if self._close_task is not None:
+            writer.close()
+            return
+        async with relay_writer(writer, self._tasks):
+            await self._handle_rpc(reader, writer)
+
+    async def _handle_rpc(self, reader, writer):
         request_id = None
         request = {}
         try:
@@ -408,8 +434,13 @@ class ClaudeBridgeSession:
                 future = asyncio.get_running_loop().create_future()
                 self._waiters[call_id] = future
                 self._visible = True  # Once a tool is handed off, cross-target replay is forbidden.
+                # 同一条模型消息可以触发多个 MCP 调用，只有第一个调用结算本条消息。
+                usage, self._message_usage = self._message_usage, None
+                for key, value in (usage or {}).items():
+                    if type(value) is int and value >= 0:
+                        self._reported_usage[key] = self._reported_usage.get(key, 0) + value
                 self._queue.put_nowait({"type": "tool", "id": call_id, "name": tool["name"], "input": args,
-                                        "usage": self.usage})
+                                        "usage": usage})
                 disconnected = asyncio.create_task(reader.read(1))
                 try:
                     done, _ = await asyncio.wait((future, disconnected), return_when=asyncio.FIRST_COMPLETED)
@@ -425,23 +456,14 @@ class ClaudeBridgeSession:
             else:
                 raise ValueError("Invalid relay method")
             response = {"jsonrpc": "2.0", "id": request_id, "result": result}
-        except asyncio.CancelledError:
-            writer.close()
-            raise
         except (ValueError, TypeError, KeyError, OSError):
             response = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Tool relay failed"}}
-        finally:
-            self._tasks.discard(task)
         try:
             writer.write(json.dumps(response, ensure_ascii=False).encode() + b"\n")
             await writer.drain()
         except OSError:
             if request.get("method") == "tools/call":
                 self._tool_disconnected()
-        finally:
-            writer.close()
-            with contextlib.suppress(OSError):
-                await writer.wait_closed()
 
     async def prefetch(self):
         deadline = time.monotonic() + self.spec.timeout
@@ -536,10 +558,13 @@ class ClaudeBridgeSession:
                         if not isinstance(message, dict):
                             raise TypeError("Stream message must be an object")
                         self.served_model = message.get("model")
-                        # Anthropic reports cache counters at message_start, before a tool boundary.
-                        # Retain them so tool-use responses are measured instead of becoming unknown.
-                        if isinstance(message.get("usage"), dict):
-                            self.usage = message["usage"]
+                        # 起始事件的输出数只是初值；后续 delta 为本条消息的累计值。
+                        usage = message.get("usage")
+                        self._message_usage = dict(usage) if isinstance(usage, dict) else {}
+                        self._message_usage.pop("output_tokens", None)
+                    elif ev.get("type") == "message_delta" and self._message_usage is not None:
+                        if isinstance(ev.get("usage"), dict):
+                            self._message_usage.update(ev["usage"])
                     elif ev.get("type") == "content_block_delta":
                         delta = ev.get("delta", {})
                         if not isinstance(delta, dict):
@@ -594,9 +619,14 @@ class ClaudeBridgeSession:
                         return
                 elif kind == "result":
                     terminal = True
-                    # Keep message_start counters when this CLI omits usage on the terminal event.
+                    # CLI 的 result 汇总整个回合；已经随工具返回的计数不能再加一次。
+                    remaining = self._message_usage or {}
                     if isinstance(event.get("usage"), dict):
-                        self.usage = event["usage"]
+                        for key, total in event["usage"].items():
+                            reported = self._reported_usage.get(key, 0)
+                            if type(total) is int and total >= reported:
+                                remaining[key] = total - reported
+                    self.usage = remaining or None
                     await asyncio.wait_for(finish(), self.spec.timeout)
                     if self._failed:
                         return
@@ -670,13 +700,6 @@ class ClaudeBridgeSession:
         if self.process:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(self.process.pid, signal.SIGTERM)
-            try:
-                await asyncio.wait_for(self.process.wait(), 5)
-            except TimeoutError:
-                pass
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(self.process.pid, signal.SIGKILL)
-            await self.process.wait()
         for future in self._waiters.values():
             if not future.done():
                 future.cancel()
@@ -684,6 +707,27 @@ class ClaudeBridgeSession:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self._waiters.clear()
+        if self.process:
+            # A cancelled consumer may have left the pump blocked on text credits.
+            # Only after the readers stop can we drain paused pipes without parsing.
+            async def discard(stream):
+                with contextlib.suppress(OSError):
+                    while await stream.read(65536):
+                        pass
+
+            drains = [asyncio.create_task(discard(stream)) for stream in (self.process.stdout, self.process.stderr)
+                      if stream is not None and not stream.at_eof()]
+            try:
+                await asyncio.wait_for(self.process.wait(), 5)
+            except TimeoutError:
+                pass
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.process.pid, signal.SIGKILL)
+            await self.process.wait()
+            for drain in drains:
+                drain.cancel()
+            await asyncio.gather(*drains, return_exceptions=True)
         if self._server:
             # Python 3.13+ waits for active connections; cancel pending result callbacks and close the writer first to avoid cleanup deadlocks.
             await self._server.wait_closed()

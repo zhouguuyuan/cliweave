@@ -172,26 +172,47 @@ def test_message_start_cache_usage_survives_missing_terminal_usage():
     asyncio.run(run())
 
 
-def test_tool_boundary_carries_message_start_usage():
+@pytest.mark.parametrize("total", [True, False])
+def test_tool_calls_share_one_message_and_terminal_usage_is_incremental(total):
     async def run():
         session = ClaudeBridgeSession(SimpleNamespace(model="synthetic"))
-        session._configure_tools({"tools": [{"name": "Read", "input_schema": {"type": "object"}}],
-                                  "tool_choice": {"type": "auto"}})
-        session.usage = {"input_tokens": 11, "cache_read_input_tokens": 7}
-        reader = asyncio.StreamReader()
-        reader.feed_data(b'{"id":1,"method":"tools/call","params":{"name":"cw_Read","arguments":{}}}\n')
-        output = []
+        session._configure_tools({"tools": [{"name": "Read", "input_schema": {"type": "object"}}]})
+        first = {"input_tokens": 11, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 3, "output_tokens": 5}
+        last = {"input_tokens": 2, "cache_read_input_tokens": 18, "cache_creation_input_tokens": 0, "output_tokens": 4}
+        stdout = asyncio.StreamReader()
 
-        async def drain():
+        async def noop():
             pass
 
-        writer = SimpleNamespace(write=output.append, drain=drain, close=lambda: None, wait_closed=drain)
-        task = asyncio.create_task(session._rpc(reader, writer))
-        event = await session._queue.get()
-        assert event["type"] == "tool" and event["usage"] == session.usage
-        await session.send({"id": event["id"], "content": [{"type": "text", "text": "ok"}]})
-        await task
-        assert json.loads(output[0])["result"]["content"][0]["text"] == "ok"
+        session.process = SimpleNamespace(stdout=stdout, returncode=0, wait=noop)
+        def emit(**row):
+            stdout.feed_data((json.dumps(row) + "\n").encode())
+
+        def message(usage):
+            emit(type="stream_event", event={"type": "message_start", "message": {"usage": {**usage, "output_tokens": 1}}})
+            emit(type="stream_event", event={"type": "message_delta", "usage": {"output_tokens": usage["output_tokens"]}})
+
+        message(first)
+        pump = asyncio.create_task(session._pump())
+        await asyncio.sleep(0)
+        for expected in (first, None):
+            reader = asyncio.StreamReader()
+            reader.feed_data(b'{"id":1,"method":"tools/call","params":{"name":"cw_Read","arguments":{}}}\n')
+            output = []
+            writer = SimpleNamespace(write=output.append, drain=noop, close=lambda: None, wait_closed=noop)
+            task = asyncio.create_task(session._rpc(reader, writer))
+            event = await asyncio.wait_for(session._queue.get(), 2)
+            await session.send({"id": event["id"], "content": [{"type": "text", "text": "ok"}]})
+            await task
+            assert event["type"] == "tool" and event["usage"] == expected
+            assert json.loads(output[0])["result"]["content"][0]["text"] == "ok"
+        message(last)
+        emit(type="result", subtype="success", is_error=False, usage={k: first[k] + last[k] for k in first} if total else None)
+        stdout.feed_eof()
+        await pump
+        done = session._queue.get_nowait()
+        assert done["type"] == "done" and done["usage"] == last
+        session.process = None
         await session.close()
     asyncio.run(run())
 
