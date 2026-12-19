@@ -193,7 +193,22 @@ Send one stable `x-session-id` per conversation, not per request or per user. Se
 
 Keep system text and tool definitions stable and append history instead of rewriting earlier turns. Plain text and equivalent single text blocks use the same history representation. Schema object keys are ordered consistently, without sorting arrays or tool arguments. As in [Codex's deterministic tool ordering change](https://github.com/openai/codex/pull/2611), this removes avoidable prefix differences; the gateway uses its own adapters, not a second inference client. [Codex's native client](https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs) controls its own upstream cache key.
 
-During one service lifetime the gateway recreates empty working directories at stable paths per route and session (or anonymous owner on that route). Concurrent starts take separate free paths. No working files, relay sockets or native threads are shared between starts. Prefix stability is not a cache hit; only upstream usage can confirm reuse.
+During one service lifetime the gateway recreates empty working directories at stable paths per route and session (or anonymous owner on that route). Concurrent starts take separate free paths. No working files, relay sockets or live conversations are shared between starts. Prefix stability is not a cache hit; only upstream usage can confirm reuse.
+
+### Independent Codex starts
+
+Run these in the same project against a Codex-only alias, using the same CliWeave home as the gateway:
+
+```sh
+cliweave front --client codex --model YOUR_CODEX_ALIAS --cache-prefix --print --prompt 'Reply only ALPHA without tools.'
+cliweave front --client codex --model YOUR_CODEX_ALIAS --cache-prefix --print --prompt 'Reply only BETA without tools.'
+```
+
+**Opt in only if the native account may retain the tool catalog.** Codex stores an empty `CliWeave prefix (empty; do not resume)` template with native metadata, fixed bridge instructions, tool names, descriptions and schemas. These definitions can contain private data. No caller instructions, user turns or tool results are submitted to the template. Only a new ephemeral fork receives the conversation. The launcher supplies a private, invocation-scoped permit; a cache key alone cannot opt in. Omit `--cache-prefix` to stop using templates. This is separate from `--reuse-thread` below.
+
+The gateway remembers only templates it created during this run. Matching requires the same project, account registration, model, route configuration, effective Codex configuration, bridge instructions and tool catalog/choice. Routing and quota checks still apply. A changed or missing template or an unverifiable fork stops that request before inference. Check native compatibility (tested with Codex 0.162.1) or omit the flag. The gateway allows 32 template creation attempts per run; restarting forgets references but does not remove native records. Manage old templates in Codex; do not resume them as conversations.
+
+`x-cliweave-cache-prefix: created|shared` describes the template, not a cache hit. Both launches can report `x-cliweave-thread: fresh`. Compare `turn.completed.usage.cached_input_tokens` with `input_tokens` on each run. The provider decides whether to reuse a prefix. Test isolation with `python -m pytest tests/test_codex_prefix.py tests/test_account_cli.py`.
 
 ### Codex thread reuse
 
