@@ -12,6 +12,7 @@ from _cliweave_stream_kernel import EventFrames as _EventFrames
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from .agent_ir import unwrap_codex_instructions
 from .bridge import LIMIT, checked_image, request_option_error
 from .response_history import visible_items
 from .turn_stream import TurnStream
@@ -136,7 +137,37 @@ def coalesce_messages(messages):
     return merged
 
 
+def _responses_envelope(body):
+    # 只把开头的开发者工具声明视为本轮配置，不让它进入可恢复历史。
+    items = body.get("input")
+    if not isinstance(items, list) or not items or not isinstance(items[0], dict) or items[0].get("type") != "additional_tools":
+        return body
+    declaration = items[0]
+    tools = body.get("tools", [])
+    if (declaration.get("role") != "developer" or declaration.keys() - {"type", "role", "id", "tools"}
+            or not isinstance(declaration.get("tools"), list) or not isinstance(tools, list)
+            or declaration.get("id") is not None and not isinstance(declaration["id"], str)):
+        raise ProtocolError("Invalid developer additional_tools prefix")
+    inputs = items[1:]
+    if inputs and not body.get("instructions") and not body.get("previous_response_id"):
+        match inputs[0]:
+            case {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": str(text)} as block]}:
+                clean = unwrap_codex_instructions(text)
+                if clean != text:
+                    if clean:
+                        inputs[0] = {**inputs[0], "content": [{**block, "text": clean}]}
+                    else:
+                        inputs.pop(0)
+    return {**body, "tools": tools + declaration["tools"], "input": inputs}
+
+
 def normalize(body, protocol):
+    if protocol == "responses" and isinstance(body, dict):
+        body = _responses_envelope(body)
+    return _normalize(body, protocol)
+
+
+def _normalize(body, protocol):
     if not isinstance(body, dict):
         raise ProtocolError("Request must be a JSON object")
     if error := request_option_error(body):
@@ -557,8 +588,8 @@ def install_protocols(app, execute, request_error):
             owner = frontend_identity(request.headers, body)
             required = None
             if protocol == "responses":
-                body, required = history.restore(body, owner)
-            normalized, custom = normalize(body, protocol)
+                body, required = history.restore(_responses_envelope(body), owner)
+            normalized, custom = _normalize(body, protocol)
             cache_key = body.get("prompt_cache_key")
             if cache_key is not None:
                 if not isinstance(cache_key, str) or not cache_key.strip():

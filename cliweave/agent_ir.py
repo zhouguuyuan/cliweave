@@ -22,6 +22,7 @@ _CC_HEADER = re.compile(
     re.ASCII,
 )
 _CODEX_IDENTITIES = {
+    "You are Codex, an agent based on GPT-6. You and the user share one workspace, and your job is to collaborate with them until their intended goal is completely handled.",
     "You are Codex, based on GPT-5. You are running as a coding agent in the Codex CLI on a user's computer.",
     "You are Codex, a coding agent based on GPT-5. You are running in the Codex CLI on a user's computer.",
     "You are Codex, a coding agent based on GPT-5. You and the user share the same workspace and collaborate to achieve the user's goals.",
@@ -36,10 +37,13 @@ def _session_blocks(system, frontend):
                 and _CC_HEADER.fullmatch(header["text"]) and identity["text"] == _CC_IDENTITY):
             return system[2:]
     if frontend == "responses" and isinstance(system, str):
-        first, _, rest = system.partition("\n")
-        if first.rstrip("\r") in _CODEX_IDENTITIES:
-            return rest
+        return unwrap_codex_instructions(system)
     return system
+
+
+def unwrap_codex_instructions(text):
+    first, _, rest = text.partition("\n")
+    return rest if first.rstrip("\r") in _CODEX_IDENTITIES else text
 
 
 @dataclass(frozen=True, slots=True)

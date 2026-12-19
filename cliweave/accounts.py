@@ -382,6 +382,12 @@ class Store:
                 raise UnsupportedRouteOption("; ".join(incompatible.values()))
             raise ValueError("Model alias does not exist, or its account is disabled, cooling down locally, or restricted by native quota")
 
+    def frontend_targets(self, alias):
+        # 前端只需已启用的模型身份，不应提前选账号、加载节点或增加路由计数。
+        with self.db() as db:
+            return {(r[0], r[1]) for r in db.execute("""SELECT DISTINCT a.provider,r.model FROM routes r
+                JOIN accounts a ON a.id=r.account_id WHERE r.alias=? AND r.enabled=1 AND a.enabled=1""", (alias,))}
+
     def models(self):
         with self.db() as db:
             return [r[0] for r in db.execute("""SELECT DISTINCT r.alias FROM routes r JOIN accounts a
