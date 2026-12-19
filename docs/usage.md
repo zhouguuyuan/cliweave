@@ -128,6 +128,14 @@ The new host adapter accepts only `claude-official` / `codex-official`. The agy 
 
 Publish through the instance's established `orchestra publish` process, not by overwriting running configuration. Default `orchestra super` connects the frontend to the full Super pool; explicit `--target`/`--channel` remains a single-target entry point. Without the switch enabled, CLI-only targets must not be presented as available HTTP models.
 
+### Load long Codex tool descriptions on demand
+
+For Messages clients that implement [ToolSearch](https://code.claude.com/docs/en/agent-sdk/tool-search), send the full catalog on every request. With `tool_choice: {"type":"auto"}` (the default), provide a non-deferred client tool named `ToolSearch` whose schema has a string `query` property. Mark infrequently used tools with `"defer_loading": true`. Keep tools with essential up-front instructions non-deferred. The client must return structured references such as `{"type":"tool_reference","tool_name":"Read"}` in a successful `tool_result`, not JSON inside a text block.
+
+Codex still receives every allowed alias and the complete input schema. Only descriptions longer than the lookup hint are replaced. Matching references deliver the original descriptions alongside the tool result; imported references keep those descriptions up front. References never register tools. The caller still approves and executes searches and selected tools. This does not rely on [native deferred tool discovery](https://github.com/openai/codex/issues/64768). A search can add a model round trip, so compare uncached input and latency for the whole task, not just the first request.
+
+To revert, remove `defer_loading` and start a new session. A hint-only change does not rebuild an existing process. Run `python -m pytest tests/test_rpc_backends.py -k 'caller_search or catalog_preserves'` for offline examples.
+
 ## Session boundaries and recovery
 
 - CLI processes persist across consecutive tool turns in a conversation. Stream disconnection, errors, final exit, or tool-wait timeout cleans up owned process groups and temporary sockets.

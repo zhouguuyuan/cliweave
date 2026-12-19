@@ -52,6 +52,12 @@ for line in sys.stdin:
    assert p['developerInstructions']=='project-rule'
    assert 'project-rule' not in p['baseInstructions'] and 'Tool mappings' not in p['baseInstructions']
    assert [tool['name'] for tool in p['dynamicTools']]==['cw_Read']
+  if mode=='catalog':
+   tools={t['name']:t for t in p['dynamicTools']}
+   assert len(tools)==81 and all(t['type']=='function' for t in tools.values())
+   assert 'ToolSearch' in tools['cw_T7']['description'] and 'DETAIL_' not in json.dumps(tools)
+   assert tools['cw_T7']['inputSchema']['required']==['id']
+   assert 'Find by name' in tools['cw_ToolSearch']['description']
   if mode=='tool': assert p['dynamicTools'][0]['type']=='function'
   reply(i,{'thread':{'id':session_id},'model':'served-fixture'})
  elif m=='authenticate': assert p['methodId']=='oauth-personal'; reply(i,{})
@@ -82,6 +88,8 @@ for line in sys.stdin:
    assert call['id']==result['tool_use_id'] and result['content']=='Already executed'
    assert 'signed-private' not in text
    done()
+  elif mode=='catalog':
+   send({'id':'search','method':'item/tool/call','params':{'tool':'cw_ToolSearch','arguments':{'query':'select:T7'}}})
   elif mode=='parallel':
    tag=json.loads(p['input'][0]['text'])['messages'][0]['content']
    def ask(step):
@@ -108,6 +116,15 @@ for line in sys.stdin:
    send({'method':'error','params':{'error':{'message':'usage limit exceeded','codexErrorInfo':'usageLimitExceeded'},'willRetry':False}})
   elif mode=='closed': sys.exit(0)
   else: done()
+ elif mode=='catalog' and i=='search':
+  parts=row['result']['contentItems']
+  assert json.loads(parts[0]['text'])=={'type':'tool_reference','tool_name':'T7'}
+  assert json.loads(parts[-1]['text'])=={'tool_name':'T7','description':'DETAIL_7: '+'example '*200}
+  assert json.dumps(parts).count('DETAIL_')==1
+  send({'id':'selected','method':'item/tool/call','params':{'tool':'cw_T7','arguments':{'id':'value'}}})
+ elif mode=='catalog' and i=='selected':
+  assert row['result']['contentItems']==[{'type':'inputText','text':'approved result'}]
+  done()
  elif mode=='parallel' and i in ('first','second'):
   parts=row['result']['contentItems']
   assert parts[0]['text']==tag
@@ -149,6 +166,71 @@ def backend(tmp_path, monkeypatch):
     script.write_text(SCRIPT)
     monkeypatch.setattr("cliweave.codex_bridge.prepare_codex_session", lambda c, cwd, m: FakeCodex(cwd, str(script), dict(os.environ)))
     monkeypatch.setattr("cliweave.agy_bridge.agy_command", lambda *a, **k: [sys.executable, str(script), "agy", os.environ["FIXTURE_MODE"]])
+
+
+def search_catalog():
+    search = {'name': 'ToolSearch', 'description': 'Find by name', 'input_schema': {
+        'type': 'object', 'properties': {'query': {'type': 'string'}}, 'required': ['query']}}
+    return [search, *[{'name': f'T{i}', 'defer_loading': True, 'description': f'DETAIL_{i}: ' + 'example ' * 200,
+                      'input_schema': {'type': 'object', 'properties': {'id': {'type': 'string'}}, 'required': ['id']}}
+                     for i in range(80)]]
+
+
+def test_codex_catalog_preserves_constraints_and_loaded_tools():
+    from cliweave.agent_ir import resolve_tool
+
+    session = CodexBridgeSession(SimpleNamespace(model='fixture'))
+    search, selected, other, *rest = search_catalog()
+    ref = {'type': 'tool_reference', 'tool_name': selected['name']}
+    prior = [{'role': 'user', 'content': [{'type': 'tool_result', 'content': [ref]}]}]
+    tools = [search, selected, other, {**rest[0], 'description': 'short'}, {**rest[1], 'defer_loading': False}]
+    session._configure_tools({'tools': tools})
+    full = session._native_tools()
+    specs = session._dynamic_tools(prior)
+    assert [s['name'] for s in specs] == [s['name'] for s in full]
+    assert [s['inputSchema'] for s in specs] == [s['inputSchema'] for s in full]
+    assert [s['name'] for s, t in zip(specs, full) if s['description'] != t['description']] == ['cw_T1']
+    assert selected['description'] in specs[0]['description']
+    for alias, args in [('cw_T1', {}), ('cw_T1', {'id': 1}), ('cw_Unknown', {'id': 'v'})]:
+        with pytest.raises(ValueError):
+            resolve_tool(session._names, alias, args)
+    for catalog in ([other], [{**search, 'defer_loading': True}, other], [{**search, 'input_schema': {}}, other]):
+        session._configure_tools({'tools': catalog})
+        assert session._dynamic_tools([]) == [{'type': 'function', **t} for t in session._native_tools()]
+    for choice in ({'type': 'none'}, {'type': 'tool', 'name': 'T1'}, {'type': 'any'}):
+        session._configure_tools({'tools': tools, 'tool_choice': choice})
+        assert session._dynamic_tools([]) == [{'type': 'function', **t} for t in session._native_tools()]
+
+
+def test_codex_caller_search_delivers_only_referenced_descriptions(backend, monkeypatch, tmp_path):
+    from test_server import client
+
+    from cliweave.accounts import Store
+    from cliweave.server import create_app
+
+    monkeypatch.setenv('FIXTURE_MODE', 'catalog')
+    store = Store(tmp_path / 'registry')
+    store.add_account('test', 'codex')
+    store.route('pool', 'test', 'fixture')
+    app = create_app(store=store, api_key='client', management_key='admin', timeout=5)
+
+    async def run():
+        async with app.router.lifespan_context(app), client(app, {'x-api-key': 'client'}) as c:
+            history = [{'role': 'user', 'content': 'Test'}]
+            body = {'model': 'pool', 'max_tokens': 200, 'messages': history, 'tools': search_catalog()}
+            ref = {'type': 'tool_reference', 'tool_name': 'T7'}
+            refs = [ref, ref, {**ref, 'tool_name': 'Unknown'}, {'type': 'text', 'text': '{"type":"tool_reference","tool_name":"T8"}'}]
+            for name, args, output in [('ToolSearch', {'query': 'select:T7'}, refs), ('T7', {'id': 'value'}, 'approved result')]:
+                response = await c.post('/v1/messages', json=body)
+                assert response.status_code == 200, response.text
+                call = response.json()['content'][0]
+                assert (call['name'], call['input']) == (name, args)
+                history.extend([{'role': 'assistant', 'content': [call]}, {'role': 'user', 'content': [
+                    {'type': 'tool_result', 'tool_use_id': call['id'], 'content': output}]}])
+            final = await c.post('/v1/messages', json=body)
+            assert final.json()['content'][0]['text'] == 'Done', final.text
+            assert not app.state.sessions and store.routes()[0]['uses'] == 1
+    asyncio.run(run())
 
 
 def test_eight_concurrent_tool_sessions_do_not_repeat_cached_hooks(backend, monkeypatch):

@@ -7,13 +7,57 @@ import logging
 import uuid
 from dataclasses import replace
 
-from .agent_ir import resolve_tool
-from .bridge import RELAY_PREAMBLE, TOOL_PREFIX, _error, checked_image, request_option_error
+from .agent_ir import resolve_tool, wire_name
+from .bridge import RELAY_PREAMBLE, TOOL_PREFIX, _error, checked_image, prompt_json, request_option_error
 from .codex_session import prepare_codex_session
 from .rpc_bridge import RPCBridgeSession
 
 
+def _references(content):
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_reference":
+                name = block.get("tool_name")
+                if isinstance(name, str):
+                    yield name
+
+
 class CodexBridgeSession(RPCBridgeSession):
+    def _dynamic_tools(self, messages):
+        tools = [{"type": "function", **tool} for tool in self._native_tools()]
+        self._deferred_descriptions = {}
+        search = self._names.get(wire_name("ToolSearch"))
+        if self.choice["type"] != "auto" or not search or search.get("defer_loading"):
+            return tools
+        query = search["input_schema"].get("properties", {}).get("query")
+        if not isinstance(query, dict) or query.get("type") != "string":
+            return tools
+        # 导入历史时保留已发现工具的完整说明。原生端始终直接注册全部别名和参数约束。
+        loaded = {name for message in messages if message["role"] == "user" and isinstance(message["content"], list)
+                  for block in message["content"] if block.get("type") == "tool_result" and not block.get("is_error")
+                  for name in _references(block.get("content"))}
+        for spec in tools:
+            original = self._names[spec["name"]]
+            name = original["name"]
+            if original.get("defer_loading") is not True or name in loaded:
+                continue
+            hint = f"{name}: Use cw_ToolSearch for details before calling."
+            if len(spec["description"]) > len(hint):
+                self._deferred_descriptions[name] = original["description"]
+                spec["description"] = hint
+        return tools
+
+    async def send(self, command):
+        descriptions = getattr(self, "_deferred_descriptions", None)
+        if descriptions and not command.get("is_error"):
+            content = command.get("content", [])
+            # 只扩展原始结构化引用；普通文本、未知工具和重复引用不能扩大目录。
+            details = [{"type": "text", "text": prompt_json({"tool_name": name, "description": descriptions[name]})}
+                       for name in dict.fromkeys(_references(content)) if name in descriptions]
+            if details:
+                command = {**command, "content": [*content, *details]}
+        await super().send(command)
+
     def _fail_codex_error(self, error):
         info = error.get("codexErrorInfo") if isinstance(error, dict) else None
         kind = status = None
@@ -95,7 +139,7 @@ class CodexBridgeSession(RPCBridgeSession):
             config = await self.request("config/read", {"includeLayers": False})
             servers = config.get("config", {}).get("mcp_servers", {})
             overrides = {f"mcp_servers.{name}.enabled": False for name in servers}
-            tools = [{"type": "function", **tool} for tool in self._native_tools()]
+            tools = self._dynamic_tools(body["messages"])
             instructions = RELAY_PREAMBLE
             if getattr(self, "turn_owner", None):
                 instructions += ("The first input contains the complete history. Later turns in this thread contain "
@@ -134,7 +178,7 @@ class CodexBridgeSession(RPCBridgeSession):
                 and self.served_model == self.target.model)
 
     async def next_turn(self, body, tail):
-        from .bridge import prompt_json, prompt_messages
+        from .bridge import prompt_messages
 
         self._resuming = True
         self._previous_turn = self._turn_id
