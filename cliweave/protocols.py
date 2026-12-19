@@ -322,19 +322,32 @@ def is_custom(mapping, name):
     return value.get("type") == "custom" if isinstance(value, dict) else value == "custom"
 
 
-def response_item(block, index, custom):
+def _start_item(block, custom):
     if block["type"] == "text":
-        return {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "status": "completed",
-                "content": [{"type": "output_text", "text": block["text"], "annotations": []}]}
+        return {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "status": "in_progress", "content": []}
     name = block["name"]
     metadata = custom.get(name)
-    kind = metadata.get("type") if isinstance(metadata, dict) else metadata
     identity = {"name": metadata["name"], "namespace": metadata["namespace"]} if isinstance(metadata, dict) else {"name": name}
-    if kind == "custom":
+    if is_custom(custom, name):
         return {"id": "ctc_" + uuid.uuid4().hex, "type": "custom_tool_call", "call_id": block["id"], **identity,
-                "input": block["input"].get("input", ""), "status": "completed"}
+                "input": "", "status": "in_progress"}
     return {"id": "fc_" + uuid.uuid4().hex, "type": "function_call", "call_id": block["id"], **identity,
-            "arguments": json.dumps(block["input"], ensure_ascii=False), "status": "completed"}
+            "arguments": "", "status": "in_progress"}
+
+
+def _complete_item(item, block, arguments=None):
+    if item["type"] == "message":
+        item["content"] = [{"type": "output_text", "text": block["text"], "annotations": []}]
+    elif item["type"] == "custom_tool_call":
+        item["input"] = block["input"].get("input", "")
+    else:
+        item["arguments"] = arguments if arguments is not None else json.dumps(block["input"], ensure_ascii=False)
+    item["status"] = "completed"
+    return item
+
+
+def response_item(block, index, custom):
+    return _complete_item(_start_item(block, custom), block)
 
 
 def response_base(model, parallel_tool_calls=True):
@@ -345,24 +358,42 @@ def response_base(model, parallel_tool_calls=True):
 
 def openai_usage(raw):
     raw = raw if isinstance(raw, dict) else {}
-    counts = {key: raw.get(key, 0) for key in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")}
-    counts = {k: v if type(v) is int and v >= 0 else 0 for k, v in counts.items()}
-    result = {"input_tokens": counts["input_tokens"] + counts["cache_read_input_tokens"] + counts["cache_creation_input_tokens"],
-              "output_tokens": counts["output_tokens"]}
-    result["total_tokens"] = result["input_tokens"] + result["output_tokens"]
-    if "cache_read_input_tokens" in raw:
+    counts = {key: value for key, value in raw.items() if type(value) is int and value >= 0}
+    inputs = sum(counts.get(key, 0) for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    outputs = counts.get("output_tokens", 0)
+    result: dict = {"input_tokens": inputs, "output_tokens": outputs, "total_tokens": inputs + outputs}
+    if "cache_read_input_tokens" in counts:
         result["input_tokens_details"] = {"cached_tokens": counts["cache_read_input_tokens"]}
-    if type(raw.get("reasoning_tokens")) is int and raw["reasoning_tokens"] >= 0:
-        result["output_tokens_details"] = {"reasoning_tokens": raw["reasoning_tokens"]}
+    if "reasoning_tokens" in counts:
+        result["output_tokens_details"] = {"reasoning_tokens": counts["reasoning_tokens"]}
     return result
 
 
-def finish_response(base, payload, custom):
-    usage = openai_usage(payload.get("usage"))
-    status = "incomplete" if payload.get("stop_reason") == "max_tokens" else "completed"
-    return {**base, "status": status, "output": [response_item(b, i, custom) for i, b in enumerate(payload["content"])],
+def _response_result(base, reason, usage, output):
+    status = "incomplete" if reason == "max_tokens" else "completed"
+    return {**base, "status": status, "output": output,
             "incomplete_details": {"reason": "max_output_tokens"} if status == "incomplete" else None,
-            "usage": usage}
+            "usage": openai_usage(usage)}
+
+
+def finish_response(base, payload, custom):
+    output = [response_item(b, i, custom) for i, b in enumerate(payload["content"])]
+    return _response_result(base, payload.get("stop_reason"), payload.get("usage"), output)
+
+
+def _chat_usage(raw):
+    usage = openai_usage(raw)
+    result = {"prompt_tokens": usage["input_tokens"], "completion_tokens": usage["output_tokens"],
+              "total_tokens": usage["total_tokens"]}
+    if "input_tokens_details" in usage:
+        result["prompt_tokens_details"] = usage["input_tokens_details"]
+    if "output_tokens_details" in usage:
+        result["completion_tokens_details"] = usage["output_tokens_details"]
+    return result
+
+
+def _chat_reason(reason, calls):
+    return "length" if reason == "max_tokens" else "tool_calls" if calls else "stop"
 
 
 def finish_chat(payload):
@@ -371,16 +402,9 @@ def finish_chat(payload):
     message = {"role": "assistant", "content": "".join(b["text"] for b in payload["content"] if b["type"] == "text") or None}
     if calls:
         message["tool_calls"] = calls
-    usage = openai_usage(payload.get("usage"))
-    details = {}
-    if "input_tokens_details" in usage:
-        details["prompt_tokens_details"] = usage["input_tokens_details"]
-    if "output_tokens_details" in usage:
-        details["completion_tokens_details"] = usage["output_tokens_details"]
     return {"id": "chatcmpl_" + uuid.uuid4().hex, "object": "chat.completion", "created": int(time.time()), "model": payload["model"],
-            "choices": [{"index": 0, "message": message, "finish_reason": "length" if payload.get("stop_reason") == "max_tokens" else "tool_calls" if calls else "stop"}],
-            "usage": {"prompt_tokens": usage.get("input_tokens", 0), "completion_tokens": usage.get("output_tokens", 0),
-                      "total_tokens": usage["total_tokens"], **details}}
+            "choices": [{"index": 0, "message": message, "finish_reason": _chat_reason(payload.get("stop_reason"), calls)}],
+            "usage": _chat_usage(payload.get("usage"))}
 
 
 async def message_events(response):
@@ -402,9 +426,9 @@ async def message_events(response):
 
 async def translate_stream(response, protocol, model, custom, *, base=None, on_complete=None, include_usage=False):
     base = base or response_base(model)
-    payload = {"model": model, "content": [], "usage": {}, "stop_reason": None}
+    usage, stop_reason = {}, None
     blocks, output_indices, fragments, items, tool_indices = {}, {}, {}, {}, {}
-    opened, call_ids = set(), set()
+    call_ids = set()
     started = False
     sequence = 0
     native = isinstance(response, TurnStream)
@@ -443,13 +467,13 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
                 if started or event["message"].get("content"):
                     raise ProtocolError("Duplicate or non-empty message_start")
                 started = True
-                payload["usage"].update(event["message"].get("usage", {}))
+                usage.update(event["message"].get("usage", {}))
             elif kind in {"content_block_start", "content_block_delta", "content_block_stop"}:
                 index = event["index"]
-                if not started or type(index) is not int or index < 0 or payload["stop_reason"] is not None:
+                if not started or type(index) is not int or index < 0 or stop_reason is not None:
                     raise ProtocolError("Content block is outside an active message")
                 if kind == "content_block_start":
-                    if index in blocks:
+                    if index in output_indices:
                         raise ProtocolError("Duplicate content block index")
                     block = dict(event["content_block"])
                     if block["type"] not in {"text", "tool_use"}:
@@ -463,17 +487,14 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
                             raise ProtocolError("Invalid tool call identity or input")
                         call_ids.add(block["id"])
                         tool_indices[index] = len(tool_indices)
-                        fragments[index] = ""
+                        fragments[index] = []
                     blocks[index] = block
-                    output_indices[index] = output_index = len(payload["content"])
-                    payload["content"].append(block)
-                    opened.add(index)
+                    output_indices[index] = output_index = len(output_indices)
                     if protocol == "responses":
-                        item = response_item(block, output_index, custom)
-                        items[index] = item
-                        added = {**item, "status": "in_progress"}
-                        added["content" if block["type"] == "text" else "arguments" if item["type"] == "function_call" else "input"] = [] if block["type"] == "text" else ""
-                        yield encode("response.output_item.added", output_index=output_index, item=added)
+                        item = items[index] = _start_item(block, custom)
+                        if block["type"] == "text":
+                            fragments[index] = [block["text"]]
+                        yield encode("response.output_item.added", output_index=output_index, item=item)
                         if block["type"] == "text":
                             yield encode("response.content_part.added", item_id=item["id"], output_index=output_index, content_index=0,
                                          part={"type": "output_text", "text": "", "annotations": []})
@@ -485,41 +506,45 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
                         else:
                             yield chat({"content": block["text"]})
                     continue
-                if index not in opened:
+                if index not in blocks:
                     raise ProtocolError("Content block is not open or is already closed")
                 block, output_index = blocks[index], output_indices[index]
                 if kind == "content_block_delta":
                     delta = event["delta"]
                     if delta["type"] == "text_delta" and block["type"] == "text":
-                        block["text"] += delta["text"]
+                        if not isinstance(delta["text"], str):
+                            raise ProtocolError("Invalid text delta")
+                        # Chat 只发增量，不保留全文；Responses 只在块结束时合并一次。
                         if protocol == "responses":
+                            fragments[index].append(delta["text"])
                             yield encode("response.output_text.delta", item_id=items[index]["id"], output_index=output_index, content_index=0,
                                          delta=delta["text"], logprobs=[])
                         else:
                             yield chat({"content": delta["text"]})
                     elif delta["type"] == "input_json_delta" and block["type"] == "tool_use":
-                        fragments[index] += delta["partial_json"]
-                        if protocol == "chat" or not is_custom(custom, block["name"]):
+                        if not isinstance(delta["partial_json"], str):
+                            raise ProtocolError("Invalid tool argument delta")
+                        fragments[index].append(delta["partial_json"])
+                        if protocol == "chat" or items[index]["type"] == "function_call":
                             yield arguments_delta(index, delta["partial_json"])
                     else:
                         raise ProtocolError("Content delta cannot be preserved faithfully; it will not be presented as tool JSON")
                 else:
+                    del blocks[index]
+                    arguments = None
                     if block["type"] == "tool_use":
-                        if fragments[index]:
-                            block["input"] = json.loads(fragments[index])
+                        arguments = "".join(fragments.pop(index))
+                        if arguments:
+                            block["input"] = json.loads(arguments)
                             if not isinstance(block["input"], dict):
                                 raise ProtocolError("Tool input must be a JSON object")
-                        else:
-                            fragments[index] = json.dumps(block["input"], ensure_ascii=False)
-                            if protocol == "chat" or not is_custom(custom, block["name"]):
-                                yield arguments_delta(index, fragments[index])
-                    opened.remove(index)
+                        elif protocol == "chat" or items[index]["type"] == "function_call":
+                            arguments = json.dumps(block["input"], ensure_ascii=False)
+                            yield arguments_delta(index, arguments)
+                    elif protocol == "responses":
+                        block["text"] = "".join(fragments.pop(index))
                     if protocol == "responses":
-                        item = response_item(block, output_index, custom)
-                        item["id"] = items[index]["id"]
-                        if item["type"] == "function_call":
-                            item["arguments"] = fragments[index]
-                        items[index] = item
+                        item = _complete_item(items[index], block, arguments)
                         if block["type"] == "text":
                             yield encode("response.output_text.done", item_id=item["id"], output_index=output_index, content_index=0, text=block["text"], logprobs=[])
                             yield encode("response.content_part.done", item_id=item["id"], output_index=output_index, content_index=0, part=item["content"][0])
@@ -530,28 +555,28 @@ async def translate_stream(response, protocol, model, custom, *, base=None, on_c
                             yield encode("response.custom_tool_call_input.done", item_id=item["id"], output_index=output_index, input=item["input"])
                         yield encode("response.output_item.done", output_index=output_index, item=item)
             elif kind == "message_delta":
-                if not started or opened:
+                if not started or blocks:
                     raise ProtocolError("Message delta arrived before content blocks completed")
                 reason = event["delta"].get("stop_reason")
                 if reason is not None:
-                    if reason not in {"end_turn", "stop_sequence", "tool_use", "max_tokens", "refusal"} or (payload["stop_reason"] is not None and reason != payload["stop_reason"]):
+                    if reason not in {"end_turn", "stop_sequence", "tool_use", "max_tokens", "refusal"} or (stop_reason is not None and reason != stop_reason):
                         raise ProtocolError("Invalid or conflicting message stop reason")
-                    payload["stop_reason"] = reason
+                    stop_reason = reason
                 # Native usage is a cumulative snapshot: replace reported fields without adding them or losing initial cache usage.
-                payload["usage"].update(event.get("usage", {}))
+                usage.update(event.get("usage", {}))
             elif kind == "message_stop":
-                if not started or opened or not payload["stop_reason"] or (payload["stop_reason"] == "tool_use" and not tool_indices):
+                if not started or blocks or not stop_reason or (stop_reason == "tool_use" and not tool_indices):
                     raise ProtocolError("Message did not satisfy the completion contract")
                 if protocol == "responses":
-                    final = {**finish_response(base, payload, custom), "output": list(items.values())}
+                    final = _response_result(base, stop_reason, usage, list(items.values()))
                     if on_complete:
                         on_complete(final)
                     yield encode("response." + final["status"], response=final)
                 else:
-                    yield chat({}, finish_chat(payload)["choices"][0]["finish_reason"])
+                    yield chat({}, _chat_reason(stop_reason, tool_indices))
                     if include_usage:
                         yield "data: " + json.dumps({"id": base["id"].replace("resp_", "chatcmpl_"), "object": "chat.completion.chunk",
-                            "created": base["created_at"], "model": model, "choices": [], "usage": finish_chat(payload)["usage"]}) + "\n\n"
+                            "created": base["created_at"], "model": model, "choices": [], "usage": _chat_usage(usage)}) + "\n\n"
                     yield "data: [DONE]\n\n"
                 return
             # ping and future independent events do not change content or completion status.
