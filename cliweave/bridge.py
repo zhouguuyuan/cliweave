@@ -408,7 +408,8 @@ class ClaudeBridgeSession:
                 future = asyncio.get_running_loop().create_future()
                 self._waiters[call_id] = future
                 self._visible = True  # Once a tool is handed off, cross-target replay is forbidden.
-                self._queue.put_nowait({"type": "tool", "id": call_id, "name": tool["name"], "input": args})
+                self._queue.put_nowait({"type": "tool", "id": call_id, "name": tool["name"], "input": args,
+                                        "usage": self.usage})
                 disconnected = asyncio.create_task(reader.read(1))
                 try:
                     done, _ = await asyncio.wait((future, disconnected), return_when=asyncio.FIRST_COMPLETED)
@@ -535,6 +536,10 @@ class ClaudeBridgeSession:
                         if not isinstance(message, dict):
                             raise TypeError("Stream message must be an object")
                         self.served_model = message.get("model")
+                        # Anthropic reports cache counters at message_start, before a tool boundary.
+                        # Retain them so tool-use responses are measured instead of becoming unknown.
+                        if isinstance(message.get("usage"), dict):
+                            self.usage = message["usage"]
                     elif ev.get("type") == "content_block_delta":
                         delta = ev.get("delta", {})
                         if not isinstance(delta, dict):
@@ -589,7 +594,9 @@ class ClaudeBridgeSession:
                         return
                 elif kind == "result":
                     terminal = True
-                    self.usage = event.get("usage")
+                    # Keep message_start counters when this CLI omits usage on the terminal event.
+                    if isinstance(event.get("usage"), dict):
+                        self.usage = event["usage"]
                     await asyncio.wait_for(finish(), self.spec.timeout)
                     if self._failed:
                         return

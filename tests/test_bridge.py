@@ -153,6 +153,49 @@ def test_schema_external_ref_never_fetches_or_hands_out_tool(monkeypatch):
     asyncio.run(run())
 
 
+def test_message_start_cache_usage_survives_missing_terminal_usage():
+    async def run():
+        session = ClaudeBridgeSession(SimpleNamespace(model="synthetic"), timeout=3)
+        source = ('import json; print(json.dumps({"type":"stream_event","event":{"type":"message_start",'
+                  '"message":{"model":"native","usage":{"input_tokens":11,"cache_read_input_tokens":7,'
+                  '"cache_creation_input_tokens":3}}}}),flush=True); '
+                  'print(json.dumps({"type":"result","subtype":"success","is_error":False}),flush=True)')
+        session.process = await asyncio.create_subprocess_exec(sys.executable, "-I", "-c", source,
+            stdout=asyncio.subprocess.PIPE, start_new_session=True)
+        try:
+            await session._pump()
+            event = session._queue.get_nowait()
+            assert event["type"] == "done" and event["usage"] == {
+                "input_tokens": 11, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 3}
+        finally:
+            await session.close()
+    asyncio.run(run())
+
+
+def test_tool_boundary_carries_message_start_usage():
+    async def run():
+        session = ClaudeBridgeSession(SimpleNamespace(model="synthetic"))
+        session._configure_tools({"tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+                                  "tool_choice": {"type": "auto"}})
+        session.usage = {"input_tokens": 11, "cache_read_input_tokens": 7}
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'{"id":1,"method":"tools/call","params":{"name":"cw_Read","arguments":{}}}\n')
+        output = []
+
+        async def drain():
+            pass
+
+        writer = SimpleNamespace(write=output.append, drain=drain, close=lambda: None, wait_closed=drain)
+        task = asyncio.create_task(session._rpc(reader, writer))
+        event = await session._queue.get()
+        assert event["type"] == "tool" and event["usage"] == session.usage
+        await session.send({"id": event["id"], "content": [{"type": "text", "text": "ok"}]})
+        await task
+        assert json.loads(output[0])["result"]["content"][0]["text"] == "ok"
+        await session.close()
+    asyncio.run(run())
+
+
 def test_successful_result_can_wait_longer_than_five_seconds_for_real_exit():
     async def run():
         session = ClaudeBridgeSession(SimpleNamespace(model="synthetic"), timeout=8)
