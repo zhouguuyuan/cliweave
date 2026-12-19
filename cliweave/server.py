@@ -442,6 +442,8 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                     candidate = evict(idle_key)
                     if (candidate.target == target
                             and candidate.target.account.node_config == target.account.node_config
+                            and candidate.target.account.egress_mode == target.account.egress_mode
+                            and candidate.target.account.node_pool == target.account.node_pool
                             and candidate.http_controls[0] == controls[0] and candidate.http_controls[2:] == controls[2:]
                             and candidate.choice == choice and _catalog(candidate.tools) == _catalog(tools)
                             and candidate.reusable()):

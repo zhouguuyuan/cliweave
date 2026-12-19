@@ -156,6 +156,38 @@ def test_no_unsafe_reuse_or_replay(gateway, change):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("change", ["mode", "pool", "unchanged"])
+def test_idle_thread_requires_same_egress_policy(gateway, monkeypatch, change):
+    from test_nodes import enable_network_plugin
+
+    @asynccontextmanager
+    async def offline(account):
+        yield {}
+
+    monkeypatch.setattr("cliweave.bridge.node_environment", offline)
+
+    async def run():
+        async with gateway(max_sessions=1) as (c, app, sizes):
+            store = app.state.store
+            enable_network_plugin(store)
+            node = {"type": "http", "name": "East", "server": "east.invalid", "port": 443}
+            store.import_nodes([node])
+            store.configure_account("a", {"egress_mode": "random"})
+            history = [{"role": "user", "content": "LONG"}]
+            body = {"model": "m", "max_tokens": 200, "messages": history}
+            first = await c.post("/v1/messages", json=body)
+            assert first.headers["x-cliweave-thread"] == "fresh"
+            if change == "mode":
+                store.configure_account("a", {"egress_mode": "sticky"})
+            elif change == "pool":
+                store.import_nodes([{**node, "name": "West", "server": "west.invalid"}])
+            history.extend([{"role": "assistant", "content": "previous-output"}, {"role": "user", "content": "next"}])
+            reply = await c.post("/v1/messages", json=body)
+            assert reply.headers["x-cliweave-thread"] == ("reused" if change == "unchanged" else "fresh")
+            assert sizes()[1][1] == (2 if change == "unchanged" else 1)
+    asyncio.run(run())
+
+
 def test_stored_responses_stream_reuses_thread(gateway):
     async def run():
         async with gateway() as (c, app, sizes):
