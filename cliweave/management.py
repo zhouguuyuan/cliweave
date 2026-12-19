@@ -82,7 +82,7 @@ async def native_models(account):
     rpc = Catalog(SimpleNamespace(model="", account=account), timeout=20)
     try:
         rpc.setup({"messages": []})
-        await rpc.launch(agy_command(account), dict(os.environ))
+        await rpc.launch(agy_command(account), {**os.environ, **account.environment})
         init = await rpc.request("initialize", {"protocolVersion": 1, "clientCapabilities": {
             "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
         if init.get("protocolVersion") != 1 or "oauth-personal" not in {a.get("id") for a in init.get("authMethods", [])}:
@@ -259,8 +259,13 @@ def install_management(app, store, error):
     @app.post("/v0/management/accounts")
     async def add(request: Request):
         row = await body(request)
-        if set(row) - {"id", "provider", "directory", "isolated", "node_id"}:
-            raise error(400, "invalid_request_error", "Account registration accepts only id, provider, directory, isolated, and node_id; credentials are not accepted")
+        if set(row) - {"id", "provider", "directory", "isolated", "node_id", "egress_mode"}:
+            raise error(400, "invalid_request_error", "Account registration accepts only id, provider, directory, isolated, node_id, and egress_mode; credentials are not accepted")
+        if row.get("egress_mode") is not None:
+            if row["egress_mode"] not in {"sticky", "random"}:
+                raise error(400, "invalid_request_error", "egress_mode must be sticky or random")
+            if row["egress_mode"] == "random":
+                require_network()
         if type(row.get("isolated", False)) is not bool or row.get("isolated") and row.get("directory"):
             raise error(400, "invalid_request_error", "An isolated account and an existing directory cannot both be specified")
         if row.get("node_id") is not None:
@@ -278,7 +283,8 @@ def install_management(app, store, error):
                 raise error(409, "profile_exists", "Isolated directory already exists or cannot be created; it will not be overwritten") from exc
             directory = str(created)
         try:
-            account = mutate(store.add_account, row.get("id"), row.get("provider"), directory, row.get("node_id"))
+            account = mutate(store.add_account, row.get("id"), row.get("provider"), directory,
+                             row.get("node_id"), row.get("egress_mode"))
         except BaseException:
             if created:
                 created.rmdir()
@@ -292,6 +298,8 @@ def install_management(app, store, error):
             require_idle([account_id])
             if row["node_id"] is not None:
                 require_network()
+        if row.get("egress_mode") == "random":
+            require_network()
         mutate(store.configure_account, account_id, row)
         return {"id": account_id, "updated": True, **row}
 

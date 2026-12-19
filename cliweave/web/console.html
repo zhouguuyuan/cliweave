@@ -215,6 +215,13 @@ cliweave plugin test my-plugin.json '{"max_tokens":9000}'</pre>
           <select id="account-node-id"><option value="">Inherit environment</option></select>
           <small>Applies to new native sessions. Your browser uses its own network settings.</small>
         </label>
+        <label class="full-field" for="account-egress-mode" id="account-egress-mode-field">Proxy rotation
+          <select id="account-egress-mode">
+            <option value="sticky">Use selected node</option>
+            <option value="random">Random node per new session</option>
+          </select>
+          <small>Random mode picks a healthy imported pool node for each new native session; existing sessions keep their node.</small>
+        </label>
         <div class="full-field node-subscription-tools" id="account-node-tools">
           <label for="account-node-url">Import HTTPS Clash subscription<input id="account-node-url" type="password" autocomplete="off" placeholder="Subscription URL"></label>
           <div class="profile-actions">

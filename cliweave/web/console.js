@@ -291,6 +291,7 @@ function renderAccountCard(account) {
     ['Local cooldown', isNumber(account.cooldown_until) && account.cooldown_until > Date.now() / 1000 ? `Until ${epochDate(account.cooldown_until)}` : 'No active cooldown'],
     ['Generation history', isNumber(account.last_success_at) ? `Succeeded at ${epochDate(account.last_success_at)}` : 'No successful generation recorded'],
   ];
+  if (account.egress_mode === 'random') detailEntries.splice(1, 0, ['Proxy rotation', 'Random node per new session']);
   if (hasValue(account.last_error_code)) detailEntries.push(['Latest error', `${account.last_error_code}${isNumber(account.last_error_at) ? ` · ${epochDate(account.last_error_at)}` : ''}`]);
   detailEntries.forEach(([term, value]) => {
     const line = document.createElement('div');
@@ -761,7 +762,7 @@ const PLUGIN_LABELS = {
 };
 
 const CAPABILITY_WARNINGS = {
-  network: 'Account egress node selection and the node management API become active. Existing bindings keep using their node even after disabling or uninstalling this plugin.',
+  network: 'Account egress node selection, random pool rotation, and the node management API become active. Existing bindings keep using their node even after disabling or uninstalling this plugin.',
   onboarding: 'CliWeave will read only status from the local GPT login machine over loopback. Credentials are never proxied through CliWeave.',
   'account-policy': 'Scheduled policy runs can consume official provider reset credits when the weekly window is below 50%, and flag unconfirmed sign-ins for review. No accounts are removed.',
 };
@@ -1192,14 +1193,17 @@ function fillAccountForm(account) {
   const select = $('#account-node-id');
   select.replaceChildren(new Option('Inherit environment', ''));
   if (account?.node_id) select.add(new Option(account.node_name, account.node_id, false, true));
+  $('#account-egress-mode').value = account?.egress_mode === 'random' ? 'random' : 'sticky';
   $('#account-node-url').value = '';
   $('#account-node-hint').textContent = '';
   $('#account-form-error').textContent = '';
   const showNodes = networkPluginEnabled();
   const nodeField = $('#account-node-field');
   const nodeTools = $('#account-node-tools');
+  const modeField = $('#account-egress-mode-field');
   if (nodeField) nodeField.hidden = !showNodes;
   if (nodeTools) nodeTools.hidden = !showNodes;
+  if (modeField) modeField.hidden = !showNodes;
   openModal('account-modal');
   (account ? (showNodes ? select : $('#account-label')) : $('#account-id')).focus();
   if (showNodes) loadAccountNodes(nodeGeneration);
@@ -1304,6 +1308,8 @@ async function submitAccountForm(event) {
       if (showNodes) {
         const selectedNodeId = $('#account-node-id').value || null;
         if (String(account?.node_id ?? '') !== String(selectedNodeId ?? '')) patch.node_id = selectedNodeId;
+        const selectedMode = $('#account-egress-mode').value === 'random' ? 'random' : 'sticky';
+        if (String(account?.egress_mode || 'sticky') !== selectedMode) patch.egress_mode = selectedMode;
       }
       await api(`/accounts/${encodeURIComponent(state.editingAccountId)}`, 'PATCH', patch);
       closeModal('account-modal');
@@ -1316,7 +1322,10 @@ async function submitAccountForm(event) {
     const directory = String(data.get('directory') || '').trim();
     const isolated = data.get('isolated') === 'on';
     const body = { id, provider };
-    if (showNodes) body.node_id = $('#account-node-id').value || null;
+    if (showNodes) {
+      body.node_id = $('#account-node-id').value || null;
+      body.egress_mode = $('#account-egress-mode').value === 'random' ? 'random' : 'sticky';
+    }
     if (directory) body.directory = directory;
     else if (isolated) body.isolated = true;
     await api('/accounts', 'POST', body);

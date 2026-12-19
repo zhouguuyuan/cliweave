@@ -19,6 +19,8 @@ def add_commands(commands):
     add = actions.add_parser("add")
     add.add_argument("id")
     add.add_argument("--provider", choices=tuple(PROVIDERS), required=True)
+    add.add_argument("--egress-mode", choices=("sticky", "random"),
+                     help="Use one bound node or rotate over the imported node pool per new session")
     locations = add.add_mutually_exclusive_group()
     locations.add_argument("--directory", help="Absolute path to an existing native configuration directory")
     locations.add_argument("--isolated", action="store_true", help="Create an empty isolated native directory, then sign in separately")
@@ -27,6 +29,9 @@ def add_commands(commands):
         sub.add_argument("id")
         if action == "models":
             sub.add_argument("--register", action="store_true", help="Register native catalog models with provider/model aliases")
+    egress = actions.add_parser("egress")
+    egress.add_argument("id")
+    egress.add_argument("mode", choices=("sticky", "random"))
     route = commands.add_parser("route", help="Manage aliases for native accounts and models")
     route.add_argument("--home")
     actions = route.add_subparsers(dest="action", required=True)
@@ -62,8 +67,9 @@ def run(args):
                 path = store.home / "profiles" / args.id
                 path.mkdir(parents=True, mode=0o700, exist_ok=False)
                 directory = str(path)
-            account = store.add_account(args.id, args.provider, directory)
-            output = {"id": account.id, "provider": account.provider, "authentication": "unknown"}
+            account = store.add_account(args.id, args.provider, directory, egress_mode=args.egress_mode)
+            output = {"id": account.id, "provider": account.provider, "authentication": "unknown",
+                      "egress_mode": account.egress_mode}
         else:
             account = store.account(args.id)
             if args.action == "remove":
@@ -110,6 +116,9 @@ def run(args):
                           "provider_quota_reset_attempted": result["attempted"]}
             elif args.action in {"reset-state", "reset-usage"}:
                 output = store.bulk([args.id], args.action.replace("-", "_"))
+            elif args.action == "egress":
+                store.configure_account(args.id, {"egress_mode": args.mode})
+                output = {"id": args.id, "egress_mode": args.mode}
             elif args.action == "models":
                 from .management import native_models
                 output = asyncio.run(native_models(account))
@@ -120,7 +129,7 @@ def run(args):
             else:
                 if account.provider == "agy":
                     from .agy_bridge import agy_command
-                    command, env = agy_command(account, login=True), dict(os.environ)
+                    command, env = agy_command(account, login=True), {**os.environ, **account.environment}
                 else:
                     from .management import account_session
                     session = account_session(account, str(Path.cwd()))

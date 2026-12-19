@@ -205,3 +205,110 @@ conn.close()
             assert sorted(observations) == [('agy', b'agy.invalid:443'), ('codex', b'codex.invalid:443')]
             assert not app.state.sessions and os.environ['NO_PROXY'] == '*'
     asyncio.run(run())
+
+
+def test_random_pool_selection_and_fingerprint_environment(tmp_path, monkeypatch):
+    import contextlib
+    import json
+    import random as random_module
+
+    store = Store(tmp_path)
+    enable_network_plugin(store)
+    east, west = store.import_nodes(nodes.parse_nodes(SAMPLE))
+    pool = store.add_account('pool', 'codex', egress_mode='random')
+    sticky = store.add_account('sticky', 'claude', node_id=east['id'])
+    store.route('random-alias', 'pool', 'model')
+    store.route('sticky-alias', 'sticky', 'model')
+
+    target = store.select('random-alias')
+    assert target.account.egress_mode == 'random'
+    east_config = store.account('sticky').node_config
+    west_config = json.dumps(nodes.parse_nodes(SAMPLE)[1], sort_keys=True, ensure_ascii=False, allow_nan=False)
+    assert set(target.account.node_pool) == {east_config, west_config}
+    fixed = store.select('sticky-alias').account
+    assert fixed.egress_mode == 'sticky' and fixed.node_pool == ()
+    assert nodes.candidate_nodes(fixed) == [east_config]
+
+    nodes._FAILED_NODES.clear()
+    nodes._LAST_NODE.clear()
+    monkeypatch.setattr(nodes, '_RNG', random_module.Random(1234))
+    seen = {nodes.candidate_nodes(target.account)[0] for _ in range(12)}
+    assert seen == {east_config, west_config}
+
+    regional = store.import_nodes([{'type': 'http', 'name': 'JP node', 'server': 'jp.invalid', 'port': 443},
+                                   {'type': 'http', 'name': 'US node', 'server': 'us.invalid', 'port': 443}])
+    directory = tmp_path / 'global-pool'
+    directory.mkdir()
+    store.add_account('global-pool', 'claude', str(directory), egress_mode='random')
+    global_account = store.account('global-pool')
+    all_seen = set()
+    for _ in range(24):
+        all_seen.add(nodes._node_name(nodes.candidate_nodes(global_account)[0]))
+    assert {'JP node', 'US node'} <= all_seen
+
+    environment = target.account.environment
+    for key in ('TZ', 'LANG', 'LC_ALL', 'LANGUAGE'):
+        assert environment[key]
+    assert environment == target.account.environment
+    assert environment['LC_ALL'] == environment['LANG']
+
+    calls = []
+
+    @contextlib.asynccontextmanager
+    async def start(binary, config):
+        calls.append(config)
+        if 'east.invalid' in config:
+            raise ValueError('dead node')
+        yield {'HTTPS_PROXY': 'http://127.0.0.1:1'}
+
+    class FirstEast:
+        @staticmethod
+        def shuffle(items):
+            items.sort(key=lambda item: 'east.invalid' not in item)
+
+    probes = []
+    monkeypatch.setattr(nodes, '_RNG', FirstEast)
+    monkeypatch.setattr(nodes, '_start_node_proxy', start)
+    monkeypatch.setattr(nodes, '_probe_proxy', lambda url: probes.append(url) or True)
+    monkeypatch.setattr(nodes, '_binary', lambda: 'mihomo')
+
+    async def run():
+        async with nodes.node_environment(target.account) as env:
+            assert env['HTTPS_PROXY'] == 'http://127.0.0.1:1'
+        async with nodes.node_environment(target.account) as env:
+            assert env['HTTPS_PROXY'] == 'http://127.0.0.1:1'
+        assert len(calls) == 3 and 'west.invalid' in calls[-1]
+
+    asyncio.run(run())
+    assert probes
+
+
+def test_egress_mode_management_api(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    app = create_app(store=store, api_key='client', management_key='admin')
+    monkeypatch.setattr(nodes, '_binary', lambda: 'mihomo')
+    monkeypatch.setattr(nodes, '_download', lambda url: SAMPLE)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://localhost/v0/management/') as api:
+            api.headers['x-api-key'] = 'admin'
+            request = {'id': 'pool', 'provider': 'codex', 'isolated': True, 'egress_mode': 'random'}
+            assert (await api.post('accounts', json=request)).status_code == 409
+            enable_network_plugin(store)
+            assert (await api.post('nodes', json={'url': 'https://example.invalid/feed'})).status_code == 200
+            assert (await api.post('accounts', json=request)).status_code == 200
+            created = next(row for row in (await api.get('accounts')).json()['data'] if row['id'] == 'pool')
+            assert created['egress_mode'] == 'random'
+            assert (await api.patch('accounts/pool', json={'egress_mode': 'invalid'})).status_code == 400
+            assert (await api.patch('accounts/pool', json={'egress_mode': 'sticky'})).status_code == 200
+            assert store.account('pool').egress_mode == 'sticky'
+
+    asyncio.run(run())
+
+
+def test_subscription_information_rows_are_not_nodes():
+    data = '''proxies:
+  - {name: "剩余流量：1 GB", type: ss, server: "127.0.0.1", port: 1111, cipher: aes-128-gcm, password: x}
+  - {name: "Real", type: ss, server: "real.invalid", port: 8080, cipher: aes-256-gcm, password: x}
+'''.encode()
+    assert [row['name'] for row in nodes.parse_nodes(data)] == ['Real']

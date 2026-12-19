@@ -61,7 +61,10 @@ class AgyBridgeSession(RPCBridgeSession):
             prompt = self.setup(body)
             path = str(Path(self._tmp.name) / "relay.sock")
             self._server = await asyncio.start_unix_server(self._rpc, path, limit=LIMIT)
-            await self.launch(agy_command(self.execution_account), dict(os.environ))
+            environment = dict(os.environ)
+            if self.execution_account:
+                environment.update(self.execution_account.environment)
+            await self.launch(agy_command(self.execution_account), environment)
             init = await self.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "cliweave", "version": "0.2.0"},
                 "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
             if init.get("protocolVersion") != 1 or "oauth-personal" not in {a.get("id") for a in init.get("authMethods", [])}:

@@ -4,6 +4,7 @@ import stat
 
 import pytest
 
+from cliweave import nodes
 from cliweave.accounts import Store
 
 
@@ -14,7 +15,8 @@ def test_profiles_and_keys_are_private_and_persistent(tmp_path):
     secret = native / "credentials"
     secret.write_text("Do not read or modify")
     store.add_account("one", "codex", str(native))
-    assert store.account("one").environment == {"CODEX_HOME": str(native)}
+    account = store.account("one")
+    assert account.environment == {"CODEX_HOME": str(native), **nodes.fingerprint_environment(account)}
     assert store.key("client") != store.key("management")
     assert stat.S_IMODE(os.stat(store.home / "client.key").st_mode) == 0o600
     reopened = Store(store.home)

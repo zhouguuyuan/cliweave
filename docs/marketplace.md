@@ -20,7 +20,7 @@ cliweave plugin deployments weekly-guard
 cliweave plugin undeploy weekly-guard ACCOUNT
 ```
 
-- Network: manage nodes in Accounts. Disabling management preserves existing routing.
+- Network: manage nodes in Accounts. Accounts can bind one fixed node or rotate randomly across the imported node pool on every new native session, with a stable per-account locale/timezone profile and failed-node fallback. Disabling management preserves existing routing.
 - Onboarding: read only aggregate status from the local loopback service (default port 18765). Use official interactive sign-in separately.
 - Account policy: replace ACCOUNT with a registered Codex ID. Assign `auth_review` to flag an unconfirmed sign-in without deleting anything. Assign `auto_reset` alone or comma-separated with `auth_review` **only if you authorize irreversible credit use**. The server checks every 300 seconds by default. Running the plugin manually also executes the policy. Only known account-wide 10,080-minute windows strictly below 50% with a verified available credit qualify. A pending redemption blocks repeat automated attempts for that window; check native status after an interrupted request. After a successful managed Codex sign-in, an enabled account-policy plugin assigns both features to that account; failed, cancelled, expired, or unconfirmed sign-ins never do. Disable the plugin to pause all assignments; uninstall to remove them.
 
