@@ -62,6 +62,46 @@ def test_usage_is_cumulative_and_start_cache_counts_survive(protocol):
         assert raw.endswith("data: [DONE]\n\n")
 
 
+def test_interleaved_fragments_finish_in_start_order_without_rebuilding_items(monkeypatch):
+    created = []
+    new_id = protocols.uuid.uuid4
+
+    def count_ids():
+        created.append(new_id())
+        return created[-1]
+
+    monkeypatch.setattr(protocols.uuid, 'uuid4', count_ids)
+    initial, delta, stop = text(7)
+    initial['content_block']['text'] = '开头'
+    args = '{ "name" : "中文" }'
+    events = [start(), initial,
+              {'type': 'content_block_start', 'index': 3, 'content_block': {
+                  'type': 'tool_use', 'id': 'tool', 'name': 'T', 'input': {}}},
+              *[{'type': 'content_block_delta', 'index': 3, 'delta': {
+                  'type': 'input_json_delta', 'partial_json': char}} for char in args],
+              delta, {'type': 'content_block_stop', 'index': 3}, delta, stop, *end('tool_use')]
+    saved = []
+    rows, _ = convert(events, completed=saved.append)
+    final = rows[-1]['response']
+    assert saved == [final]
+    assert len(created) == 3  # 一个响应、两个输出项，结束时不生成替代 ID。
+    assert final['output'][0]['content'][0]['text'] == '开头中文中文'
+    assert final['output'][1]['arguments'] == args
+    assert [r['item'] for r in rows if r['type'] == 'response.output_item.done'] == final['output'][::-1]
+
+
+@pytest.mark.parametrize('protocol', ['responses', 'chat'])
+@pytest.mark.parametrize('tool', [False, True])
+def test_invalid_fragment_is_rejected_before_forwarding(protocol, tool):
+    block = {'type': 'tool_use', 'id': 'call', 'name': 'T', 'input': {}} if tool else {'type': 'text', 'text': ''}
+    delta = {'type': 'input_json_delta', 'partial_json': 123} if tool else {'type': 'text_delta', 'text': 123}
+    rows, raw = convert([start(), {'type': 'content_block_start', 'index': 0, 'content_block': block},
+                         {'type': 'content_block_delta', 'index': 0, 'delta': delta}, *text()[2:], *end()], protocol)
+    assert rows[-1].get('type') == 'response.failed' if protocol == 'responses' else 'error' in rows[-1]
+    assert '[DONE]' not in raw and 'response.completed' not in raw
+    assert not any(r.get('delta') == 123 for r in rows)
+
+
 def test_sparse_source_indices_map_to_dense_output_and_keep_item_identity():
     rows, raw = convert([start(), {"type": "future_notice", "detail": "extension"}, *text(4), *end()])
     assert rows[-1]["type"] == "response.completed", raw
@@ -160,6 +200,20 @@ def test_max_tokens_is_not_reported_as_normal_tool_completion(protocol):
         assert rows[-2]["choices"][0]["finish_reason"] == "length"
     plain = finish_chat({"model": "m", "content": [{"type": "tool_use", "id": "call", "name": "probe", "input": {}}], "stop_reason": "max_tokens"})
     assert plain["choices"][0]["finish_reason"] == "length"
+
+
+@pytest.mark.parametrize('cached', [None, False, -1, '0', 0, 7])
+def test_unknown_cache_read_is_not_reported_as_zero(cached):
+    event = start()
+    usage = event['message']['usage']
+    usage['cache_read_input_tokens'] = cached
+    expected = {'cached_tokens': cached} if type(cached) is int and cached >= 0 else None
+    rows, _ = convert([event, *text(), *end()])
+    assert rows[-1]['response']['usage'].get('input_tokens_details') == expected
+    chat, _ = convert([event, *text(), *end()], 'chat')
+    assert chat[-1]['usage'].get('prompt_tokens_details') == expected
+    plain = finish_chat({'model': 'm', 'content': [], 'usage': {**usage, 'output_tokens': 4}})
+    assert plain['usage'] == chat[-1]['usage']
 
 
 def test_sse_limit_applies_per_frame_not_per_transport_chunk(monkeypatch):
