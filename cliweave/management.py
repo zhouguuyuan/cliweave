@@ -522,7 +522,7 @@ def install_management(app, store, error):
     @app.get("/v0/management/usage")
     async def usage():
         return {"data": store.statistics(), "stores_prompts": False, "stores_credentials": False,
-                "unknown_tokens_counted_as": "not_reported"}
+                "codex_turns": app.state.codex_turns, "unknown_tokens_counted_as": "not_reported"}
 
     @app.get("/v0/management/capabilities")
     async def capabilities():

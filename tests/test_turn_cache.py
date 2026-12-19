@@ -111,6 +111,11 @@ def test_long_tool_chain_then_text_turn_and_stream(gateway):
             assert rows[0][2] > 100000 and max(row[2] for row in rows[1:]) < 300
             stats = next(r for r in app.state.store.statistics() if r["outcome"] == "success")
             assert (stats["cache_known_count"], stats["cache_measured_input_tokens"], stats["cache_read_input_tokens"]) == (3, 300, 180)
+            report = (await c.get('/v0/management/usage', headers={'x-api-key': 'admin'})).json()['codex_turns']
+            assert report['fresh/full'] == {'completed': 1, 'measured': 1, 'input_tokens': 100,
+                'cached_input_tokens': 0, 'output_tokens': 3, 'tool_calls': 1, 'search_calls': 0}
+            assert report['reused/full'] == {'completed': 2, 'measured': 2, 'input_tokens': 200,
+                'cached_input_tokens': 180, 'output_tokens': 6, 'tool_calls': 0, 'search_calls': 0}
             print("turn/start bytes:", [row[2] for row in rows])
     asyncio.run(run())
 
@@ -310,6 +315,25 @@ def test_cache_key_alone_never_retains_native_state(gateway):
             assert res.status_code == 200 and not app.state.idle_threads
             assert "x-cliweave-thread" not in res.headers
     asyncio.run(run())
+
+
+def test_turn_measurement_needs_both_boundaries_and_a_post_tool_total():
+    from cliweave.turn_cache import CodexTurnUsage
+
+    groups = {}
+    first = CodexTurnUsage(None, 'shared', False)
+    first.observe({'inputTokens': 120, 'cachedInputTokens': 100, 'outputTokens': 7})
+    first.tool('Lookup')
+    first.record(groups)
+    assert groups['shared/full']['measured'] == 0
+    previous = first
+    for total, cached in [(300, 210), (400, 280), (410, 300), (420, False), (500, 310)]:
+        turn = CodexTurnUsage(previous, 'shared', False)
+        turn.observe({'inputTokens': total, 'cachedInputTokens': cached, 'outputTokens': total // 10})
+        turn.record(groups)
+        previous = turn
+    assert groups['reused/full'] == {'completed': 5, 'measured': 1, 'input_tokens': 100,
+        'cached_input_tokens': 70, 'output_tokens': 10, 'tool_calls': 0, 'search_calls': 0}
 
 
 def test_unknown_cache_counts_are_not_misses(tmp_path):

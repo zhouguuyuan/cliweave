@@ -11,6 +11,7 @@ from .agent_ir import resolve_tool, wire_name
 from .bridge import RELAY_PREAMBLE, TOOL_PREFIX, _error, checked_image, prompt_json, request_option_error
 from .codex_session import prepare_codex_session
 from .rpc_bridge import RPCBridgeSession
+from .turn_cache import CodexTurnUsage
 
 
 def _references(content):
@@ -24,6 +25,7 @@ def _references(content):
 
 class CodexBridgeSession(RPCBridgeSession):
     prefixes = None
+    codex_turn_usage = None
 
     def _dynamic_tools(self, messages):
         tools = [{"type": "function", **tool} for tool in self._native_tools()]
@@ -174,6 +176,8 @@ class CodexBridgeSession(RPCBridgeSession):
         if effort:
             turn["effort"] = effort
         self._turn_id = None
+        self.codex_turn_usage = CodexTurnUsage(self.codex_turn_usage, getattr(self, 'prefix_status', None),
+                                               bool(self._deferred_descriptions))
         result = await self.request("turn/start", turn)
         self._turn_id = result.get("turn", {}).get("id")
         if getattr(self, "_resuming", False) and (
@@ -226,11 +230,14 @@ class CodexBridgeSession(RPCBridgeSession):
             counters = params.get("tokenUsage", {})
             usage = counters.get("last", {})
             cumulative = counters.get("total")
+            if self.codex_turn_usage is not None:
+                self.codex_turn_usage.observe(cumulative)
             if isinstance(cumulative, dict) and "inputTokens" in cumulative and "outputTokens" in cumulative:
-                previous = getattr(self, "_reported_total", {})
-                usage = {k: v - previous.get(k, 0) for k, v in cumulative.items()
-                         if type(v) is int and v >= previous.get(k, 0)}
-                self._current_total = {k: v for k, v in cumulative.items() if type(v) is int}
+                previous = getattr(self, "_reported_total", None)
+                self._current_total = {k: v for k, v in cumulative.items() if type(v) is int and v >= 0}
+                # Only a new thread starts at zero. Missing counters have no delta until the next baseline.
+                usage = self._current_total if previous is None else {
+                    k: v - previous[k] for k, v in self._current_total.items() if k in previous and v >= previous[k]}
                 if not any(usage.values()):
                     self.usage = None
                     return
@@ -274,6 +281,8 @@ class CodexBridgeSession(RPCBridgeSession):
         call_id = TOOL_PREFIX + uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self._waiters[call_id] = future
+        if self.codex_turn_usage is not None:
+            self.codex_turn_usage.tool(tool['name'])
         self._visible = True
         self._queue.put_nowait({"type": "tool", "id": call_id, "name": tool["name"], "input": args,
                                 "usage": self._take_usage()})

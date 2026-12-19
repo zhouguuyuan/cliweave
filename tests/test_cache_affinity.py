@@ -207,6 +207,21 @@ def test_codex_tool_usage_is_settled_only_once(timing):
     asyncio.run(run())
 
 
+def test_codex_missing_cache_baseline_does_not_credit_prior_reads():
+    async def run():
+        session = codex_bridge.CodexBridgeSession(SimpleNamespace(model='m'))
+        for total, cached, expected in [(100, None, None), (300, 150, None), (400, 230, 80)]:
+            counters = {'inputTokens': total, 'outputTokens': total // 10}
+            if cached is not None:
+                counters['cachedInputTokens'] = cached
+            await session.native_event({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {'total': counters}}})
+            usage = session._take_usage()
+            assert usage.get('cache_read_input_tokens') == expected
+            assert usage['input_tokens'] == (200 if total == 300 else 100) - (expected or 0)
+        await session.close()
+    asyncio.run(run())
+
+
 def test_codex_delivers_tools_before_usage_that_depends_on_their_results():
     async def run():
         session = codex_bridge.CodexBridgeSession(SimpleNamespace(model='m'))

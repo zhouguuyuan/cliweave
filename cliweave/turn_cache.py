@@ -12,6 +12,45 @@ def _extend(state, messages):
         state.update(b"\n")
 
 
+class CodexTurnUsage:
+    """Measure a completed native turn, not each HTTP fragment of its tool loop."""
+
+    def __init__(self, previous, prefix_status, deferred):
+        mode = 'reused' if previous is not None else prefix_status or 'fresh'
+        self.group = mode + ('/deferred' if deferred else '/full')
+        self.start = previous.end if previous is not None else (0, 0, 0)
+        self.end = None
+        self.calls = self.searches = 0
+
+    def tool(self, name):
+        self.calls += 1
+        self.searches += name == 'ToolSearch'
+        # A report before this tool cannot cover the subsequent sampling step.
+        self.end = None
+
+    def observe(self, total):
+        self.end = None
+        if isinstance(total, dict):
+            values = tuple(total.get(k) for k in ('inputTokens', 'cachedInputTokens', 'outputTokens'))
+            if all(type(v) is int and v >= 0 for v in values) and values[1] <= values[0]:
+                self.end = values
+
+    def record(self, groups):
+        row = groups.setdefault(self.group, dict(completed=0, measured=0, input_tokens=0,
+            cached_input_tokens=0, output_tokens=0, tool_calls=0, search_calls=0))
+        row['completed'] += 1
+        row['tool_calls'] += self.calls
+        row['search_calls'] += self.searches
+        if self.start is None or self.end is None:
+            return
+        total, cached, output = (new - old for new, old in zip(self.end, self.start))
+        if total > 0 and 0 <= cached <= total and output >= 0:
+            row['measured'] += 1
+            row['input_tokens'] += total
+            row['cached_input_tokens'] += cached
+            row['output_tokens'] += output
+
+
 class TurnPrefix:
     """Only retain a digest across turns, not another copy of the visible transcript."""
 

@@ -295,6 +295,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
     app = FastAPI(title="CliWeave", lifespan=lifespan)
     app.state.sessions = sessions
     app.state.idle_threads = idle
+    app.state.codex_turns = {}
     app.state.store = store
 
     @app.middleware("http")
@@ -572,6 +573,8 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                             if (not keep and not session.completed(event)) or choice["type"] in {"any", "tool"} and not session.tool_seen:
                                 raise ValueError("Terminal state did not satisfy the success or tool call contract")
                             stop = event.get("stop_reason") or "end_turn"
+                            if turn_usage := getattr(session, 'codex_turn_usage', None):
+                                turn_usage.record(app.state.codex_turns)
                         outcome = "tool_use" if kind == "tool" else "success"
                         measured_usage = event.get("usage")
                         if keep:
