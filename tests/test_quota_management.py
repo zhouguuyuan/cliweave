@@ -41,6 +41,38 @@ def test_native_quota_parsers_do_not_guess_missing_percentages():
     assert observed["windows"][0]["remaining_percent"] is None
 
 
+def test_passive_codex_limits_are_registration_scoped_and_never_change_admission(tmp_path):
+    from cliweave.codex_bridge import CodexBridgeSession
+
+    store = Store(tmp_path)
+    store.add_account('a', 'codex')
+    store.route('m', 'a', 'test')
+    target = store.select('m')
+    old, new = CodexBridgeSession(target), CodexBridgeSession(target)
+
+    async def update(session, percent, meter='codex'):
+        await session.native_event({'method': 'account/rateLimits/updated', 'params': {'rateLimits': {
+            'limitId': meter, 'primary': {'usedPercent': percent, 'windowDurationMins': 300}}}})
+
+    async def run():
+        await update(old, 11)
+        await update(new, 12)
+        await update(new, True)
+        await update(new, 97, 'other')
+        store.save_quota('a', codex_snapshot(False))
+        store.observe_session(new)
+        store.observe_session(old)
+        assert store.codex_rate_limits()['a']['windows'][0]['used_percent'] == 12
+        with pytest.raises(ValueError):
+            store.select('m')
+        store.remove('a')
+        store.add_account('a', 'codex')
+        await update(old, 13)
+        store.observe_session(old)
+        assert store.codex_rate_limits() == {}
+    asyncio.run(run())
+
+
 def test_state_reset_never_overrides_provider_limits_or_enable(tmp_path):
     store = Store(tmp_path)
     store.add_account("a", "codex")

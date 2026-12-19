@@ -247,6 +247,14 @@ class CodexBridgeSession(RPCBridgeSession):
                 self.usage.update(input_tokens=total - cached, cache_read_input_tokens=cached)
             if type(usage.get("reasoningOutputTokens")) is int and usage["reasoningOutputTokens"] >= 0:
                 self.usage["reasoning_tokens"] = usage["reasoningOutputTokens"]
+        elif method == "account/rateLimits/updated":
+            limits = params.get('rateLimits') if isinstance(params, dict) else None
+            if isinstance(limits, dict) and limits.get('limitId') == 'codex':
+                from .quotas import codex_quota
+                report = codex_quota({'rateLimits': limits})
+                if report['windows']:
+                    self.codex_limits = {'source': 'codex:account/rateLimits/updated',
+                                         'checked_at': report['checked_at'], 'windows': report['windows']}
         elif method == "model/rerouted":
             self.served_model = params.get("toModel")
         elif method == "item/started":

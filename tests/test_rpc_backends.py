@@ -126,6 +126,7 @@ for line in sys.stdin:
  elif mode=='catalog' and i=='selected':
   assert row['result']['contentItems']==[{'type':'inputText','text':'approved result'}]
   send({'method':'thread/tokenUsage/updated','params':{'tokenUsage':{'total':{'inputTokens':300,'cachedInputTokens':170,'outputTokens':9}}}})
+  send({'method':'account/rateLimits/updated','params':{'rateLimits':{'limitId':'codex','primary':{'usedPercent':14,'windowDurationMins':300,'resetsAt':1900000000},'credits':'not-for-export'}}})
   done()
  elif mode=='parallel' and i in ('first','second'):
   parts=row['result']['contentItems']
@@ -237,7 +238,12 @@ def test_codex_caller_search_delivers_only_referenced_descriptions(backend, monk
             assert final.json()['content'][0]['text'] == 'Done', final.text
             assert not app.state.sessions and store.routes()[0]['uses'] == 1
             assert final.json()['usage']['cache_read_input_tokens'] == 150
-            report = (await c.get(url, headers=admin)).json()['codex_turns']
+            observed = (await c.get(url, headers=admin)).json()
+            limits = observed['codex_rate_limits']['test']
+            assert limits['source'] == 'codex:account/rateLimits/updated' and limits['checked_at'] > 0
+            assert limits['windows'][0]['used_percent'] == 14 and 'not-for-export' not in str(observed)
+            assert store.accounts()[0]['quota'] is None
+            report = observed['codex_turns']
             assert report == {'fresh/deferred': {'completed': 1, 'measured': 1, 'input_tokens': 300,
                 'cached_input_tokens': 170, 'output_tokens': 9, 'tool_calls': 2, 'search_calls': 1}}
     asyncio.run(run())

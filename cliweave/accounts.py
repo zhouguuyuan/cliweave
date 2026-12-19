@@ -8,6 +8,7 @@ import re
 import secrets
 import sqlite3
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -71,6 +72,7 @@ class UnsupportedRouteOption(ValueError):
 
 class Store:
     def __init__(self, home=None):
+        self._codex_limits = OrderedDict()
         self.home = Path(home or state_home()).expanduser().absolute()
         if self.home.is_symlink():
             raise ValueError("State directory must not be a symlink")
@@ -479,7 +481,24 @@ class Store:
                 DO UPDATE SET quota=excluded.quota""", (account_id, json.dumps(value, ensure_ascii=False)))
         return value
 
+    def codex_rate_limits(self):
+        if not self._codex_limits:
+            return {}
+        with self.db() as db:
+            active = db.execute("SELECT id,created FROM accounts WHERE provider='codex'")
+            return {name: self._codex_limits[name, created] for name, created in active
+                    if (name, created) in self._codex_limits}
+
     def observe_session(self, session):
+        # Passive reports can omit windows and admission flags. Never replace routing quota with them.
+        if report := getattr(session, 'codex_limits', None):
+            key = session.target.account.id, session.target.registered_at
+            previous = self._codex_limits.get(key)
+            if not previous or report['checked_at'] > previous['checked_at']:
+                self._codex_limits[key] = report
+                self._codex_limits.move_to_end(key)
+                if len(self._codex_limits) > 256:
+                    self._codex_limits.popitem(last=False)
         if getattr(session, "rate_limits", None) and session.target.account.provider == "claude":
             from .quotas import claude_observation
             with self.db() as db:
