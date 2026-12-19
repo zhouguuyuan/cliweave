@@ -23,6 +23,39 @@ def test_namespaced_tool_ids_names_and_raw_input_roundtrip(kind):
         assert restored["arguments"] == '{"path": "test"}'
 
 
+def test_lite_prefix_matches_classic_namespace_and_keeps_caller_rules():
+    tool = {"type": "namespace", "name": "functions", "tools": [{"type": "function", "name": "wait", "strict": False}]}
+    prefix = {"type": "additional_tools", "role": "developer", "id": "at_1", "tools": [tool]}
+    identity = ("You are Codex, an agent based on GPT-6. You and the user share one workspace, and your job is to "
+                "collaborate with them until their intended goal is completely handled.")
+    def developer(text):
+        return {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]}
+    user = {"role": "user", "content": identity}
+    messages = [developer(identity + "\nkeep rules"), developer(identity), user]
+    choice = {"type": "function", "namespace": "functions", "name": "wait"}
+    lite = normalize({"input": [prefix, *messages], "tool_choice": choice}, "responses")
+    assert lite == normalize({"tools": [tool], "input": [developer("keep rules"), *messages[1:]], "tool_choice": choice}, "responses")
+    assert messages[0] == developer(identity + "\nkeep rules")
+    assert lite[0]["messages"][-1] == user
+    assert lite[0]["messages"][1]["content"][0]["text"] == identity
+
+
+def test_lite_tools_are_checked_before_execution():
+    tool = {"type": "function", "name": "one"}
+    prefix = {"type": "additional_tools", "role": "developer", "tools": [tool]}
+    user = {"role": "user", "content": "x"}
+    with pytest.raises(ProtocolError, match="Duplicate"):
+        normalize({"input": [prefix, user], "tools": [tool]}, "responses")
+    for items in ([user, prefix], [prefix, prefix, user], [prefix], [{**prefix, "role": "user"}, user],
+                  [{**prefix, "tools": {}}, user], [{**prefix, "content": "policy"}, user],
+                  [{**prefix, "tools": [{"type": "tool_search"}]}, user], [prefix, {"type": "item_reference"}, user]):
+        with pytest.raises(ProtocolError):
+            normalize({"input": items}, "responses")
+    grammar = {"type": "custom", "name": "exec", "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"}}
+    with pytest.raises(ProtocolError, match="grammar"):
+        normalize({"input": [{**prefix, "tools": [{"type": "namespace", "name": "functions", "tools": [grammar]}]}, user]}, "responses")
+
+
 @pytest.mark.parametrize("extra", [{"store": "yes"}, {"background": True}, {"n": 2},
     {"text": {"format": {"type": "json_schema"}}}, {"response_format": {"type": "json_object"}},
     {"modalities": ["audio"]}, {"tools": [{"type": "web_search"}]}])

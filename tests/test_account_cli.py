@@ -1,5 +1,6 @@
 """Verify account lifecycle and temporary frontend bindings through user-facing commands."""
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -62,6 +63,7 @@ def test_frontend_uses_native_permissions_without_leaking_key_in_argv(tmp_path, 
         assert json.loads(path.read_text())["env"]["ANTHROPIC_API_KEY"] == key
         assert path.stat().st_mode & 0o077 == 0
         return 0
+    monkeypatch.setattr("subprocess.run", lambda *a, **kw: subprocess.CompletedProcess(a, 2))
     monkeypatch.setattr("cliweave.account_cli.os.execvpe", execute)
     monkeypatch.setattr("subprocess.call", call)
     monkeypatch.chdir(tmp_path)
@@ -80,6 +82,32 @@ def test_frontend_uses_native_permissions_without_leaking_key_in_argv(tmp_path, 
     else:
         assert env["ANTHROPIC_API_KEY"] == key
         assert not list(store.home.glob("frontend-*.json"))
+
+
+def test_codex_direct_catalog_is_private_and_only_for_the_selected_model(tmp_path, monkeypatch):
+    store = Store(tmp_path / "state")
+    store.add_account("backend", "codex")
+    store.route("coding", "backend", "native-fixture")
+    native = {"slug": "native-fixture", "tool_mode": "code_mode_only", "supports_search_tool": True,
+              "apply_patch_tool_type": "freeform", "guardian": {"mandatory": True}, "base_instructions": "keep"}
+    def bundled(command, **kw):
+        assert command == ["/native/codex", "debug", "models", "--bundled"] and "env" not in kw
+        return subprocess.CompletedProcess(command, 0, json.dumps({"models": [{"slug": "other"}, native]}))
+    def launch(command, cwd, env):
+        path = Path(json.loads(next(a.split("=", 1)[1] for a in command if a.startswith("model_catalog_json="))))
+        assert path.stat().st_mode & 0o077 == 0
+        assert json.loads(path.read_text())["models"] == [{**native, "slug": "coding", "display_name": "coding",
+            "tool_mode": "direct", "apply_patch_tool_type": None, "supports_search_tool": False}]
+        assert "features.apps=false" in command and "exec" in command and cwd == str(tmp_path)
+        assert env["CLIWEAVE_CLIENT_KEY"] == store.key("client") and store.key("client") not in " ".join(command)
+        assert not any("approval" in a or "sandbox" in a or "bypass" in a for a in command)
+        return 17
+    monkeypatch.setattr("cliweave.account_cli.shutil.which", lambda _: "/native/codex")
+    monkeypatch.setattr(subprocess, "run", bundled)
+    monkeypatch.setattr(subprocess, "call", launch)
+    assert cli.main(["front", "--client", "codex", "--home", str(store.home), "--model", "coding", "--cwd", str(tmp_path),
+                     "--print", "--prompt", "OK"]) == 17
+    assert not list(store.home.glob("frontend-*.json"))
 
 
 def test_frontend_rejects_remote_origin_before_launch(tmp_path, monkeypatch):

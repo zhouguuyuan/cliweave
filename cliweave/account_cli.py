@@ -5,6 +5,9 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -47,7 +50,30 @@ def add_commands(commands):
     front.add_argument("--print", dest="print_mode", action="store_true", help="Print a single turn from the native frontend")
     front.add_argument("--prompt")
     front.add_argument("--reuse-thread", action="store_true",
-                       help="Allow matching Codex backend turns to retain an idle native thread for up to 120 seconds")
+                       help="Allow matching Codex backend turns to retain an idle native thread until the server idle timeout")
+
+
+def _codex_front_model(store, alias, executable):
+    # 只使用本机客户端随附的同款模型定义，不查询账号或替其他模型猜测能力。
+    targets = {(store.account(r["account_id"]).provider, r["model"]) for r in store.routes()
+               if r["alias"] == alias and r["enabled"]}
+    if len(targets) != 1:
+        return None
+    provider, model = targets.pop()
+    if provider != "codex":
+        return None
+    try:
+        result = subprocess.run([executable, "debug", "models", "--bundled"], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=10)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Codex bundled model lookup timed out; frontend not started") from exc
+    if result.returncode:
+        return None  # 旧客户端没有离线目录命令，保留原生请求路径。
+    for entry in json.loads(result.stdout)["models"]:
+        if entry["slug"] == model and entry.get("tool_mode") in ("code_mode", "code_mode_only"):
+            return {**entry, "slug": alias, "display_name": alias, "tool_mode": "direct",
+                    "apply_patch_tool_type": None, "supports_search_tool": False}
+    return None
 
 
 def run(args):
@@ -165,8 +191,6 @@ def run(args):
                 headers = env.get("ANTHROPIC_CUSTOM_HEADERS", "")
                 binding["ANTHROPIC_CUSTOM_HEADERS"] = "\n".join(filter(None, (headers, "x-cliweave-thread-reuse: 1")))
             env.update(binding)
-            import subprocess
-            import tempfile
             # Keep the gateway key out of argv and process listings; remove temporary settings files on exit.
             with tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix="frontend-", dir=store.home) as settings:
                 json.dump({"apiKeyHelper": "", "env": binding}, settings)
@@ -190,6 +214,15 @@ def run(args):
                 command += ["exec", "--json", "--ephemeral"]
             if args.prompt is not None:
                 command += ["--", args.prompt]
+        model = _codex_front_model(store, args.model, executable)
+        if model:
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix="frontend-", dir=store.home) as catalog:
+                json.dump({"models": [model]}, catalog)
+                catalog.flush()
+                command[1:1] = ["-c", f"model_catalog_json={json.dumps(catalog.name)}", "-c", "features.apps=false"]
+                print("CliWeave: using Codex direct tools for this session; Code Mode, freeform apply_patch, "
+                      "tool search and Apps are unavailable.", file=sys.stderr)
+                return subprocess.call(command, cwd=args.cwd, env=env)
         os.chdir(args.cwd)
         os.execvpe(executable, command, env)
         return 0

@@ -94,6 +94,23 @@ def test_response_history_owner_and_visible_continuation(app):
     asyncio.run(run())
 
 
+def test_lite_tools_are_per_turn_not_stored_history(app):
+    gateway, capture = app
+    def request(name):
+        return [{"type": "additional_tools", "role": "developer", "tools": [{"type": "function", "name": name}]},
+                {"role": "user", "content": "question"}]
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(gateway), base_url="http://127.0.0.1") as c:
+            first = await c.post("/v1/responses", json={"model": "m", "input": request("one"), "store": True})
+            previous = first.json()["id"]
+            for items in (request("two"), "no tools"):
+                result = await c.post("/v1/responses", json={"previous_response_id": previous, "input": items})
+                assert result.status_code == 200, result.text
+                assert [m["role"] for m in capture.bodies[-1]["messages"]] == ["user", "assistant", "user"]
+            assert [[t["name"] for t in b["tools"]] for b in capture.bodies] == [["one"], ["two"], []]
+    asyncio.run(run())
+
+
 def test_response_history_accepts_and_rejects_equivalent_native_session_headers(app):
     gateway, capture = app
     async def run():
