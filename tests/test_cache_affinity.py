@@ -164,18 +164,26 @@ def test_openai_cache_key_pins_route_without_becoming_owner(tmp_path, monkeypatc
     asyncio.run(run())
 
 
-def test_codex_tool_usage_is_settled_only_once():
+@pytest.mark.parametrize('timing', ['before', 'after', 'late', 'missing'])
+def test_codex_tool_usage_is_settled_only_once(timing):
     async def run():
         session = codex_bridge.CodexBridgeSession(SimpleNamespace(model='m'))
         session._configure_tools({'tools': [{'name': 'Lookup', 'input_schema': {'type': 'object'}}]})
         async def update(total, cached, output):
             await session.native_event({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {
                 'total': {'inputTokens': total, 'cachedInputTokens': cached, 'outputTokens': output}}}})
-        await update(120, 100, 7)
+        if timing == 'before':
+            await update(120, 100, 7)
         await session.native_event({'id': 'req', 'method': 'item/tool/call',
                                     'params': {'tool': 'cw_Lookup', 'arguments': {}}})
-        event = session._queue.get_nowait()
-        assert event['usage'] == {'input_tokens': 20, 'cache_read_input_tokens': 100, 'output_tokens': 7}
+        assert session._waiters and not session._queue.empty()
+        pending = asyncio.create_task(session.prefetch())
+        if timing == 'after':
+            await asyncio.sleep(0.005)
+            assert not pending.done()
+            await update(120, 100, 7)
+        assert (await asyncio.wait_for(pending, 2))['type'] == 'ready'
+        event = await session.event()
         replies = []
         async def capture(row):
             replies.append(row)
@@ -183,11 +191,20 @@ def test_codex_tool_usage_is_settled_only_once():
         await session.send({'id': event['id'], 'content': [{'type': 'text', 'text': 'ok'}]})
         await asyncio.wait_for(asyncio.gather(*session._tasks), 2)
         assert len(replies) == 1 and replies[0]['id'] == 'req' and not session._waiters
-        await update(120, 100, 7)
-        assert session._take_usage() is None
+        if timing in ('late', 'missing'):
+            assert event['usage'] is None
+        else:
+            assert event['usage'] == {'input_tokens': 20, 'cache_read_input_tokens': 100, 'output_tokens': 7}
+        if timing != 'missing':
+            await update(120, 100, 7)
         await update(280, 230, 10)
         await session.native_event({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}})
-        assert session._queue.get_nowait()['usage'] == {'input_tokens': 30, 'cache_read_input_tokens': 130, 'output_tokens': 3}
+        done = session._queue.get_nowait()['usage']
+        settled = [u for u in (event['usage'], done) if u]
+        # Every provider token is counted exactly once across the tool and final responses.
+        assert sum(u['input_tokens'] + u['cache_read_input_tokens'] for u in settled) == 280
+        assert sum(u['cache_read_input_tokens'] for u in settled) == 230
+        assert sum(u['output_tokens'] for u in settled) == 10
         await session.close()
     asyncio.run(run())
 

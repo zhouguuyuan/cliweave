@@ -88,6 +88,10 @@ def test_codex_direct_catalog_is_private_and_only_for_the_selected_model(tmp_pat
     store = Store(tmp_path / "state")
     store.add_account("backend", "codex")
     store.route("coding", "backend", "native-fixture")
+    store.add_account("disabled", "claude")
+    store.route("coding", "disabled", "other")
+    store.enable("disabled", False)
+    assert store.frontend_targets("coding") == {("codex", "native-fixture")}
     native = {"slug": "native-fixture", "tool_mode": "code_mode_only", "supports_search_tool": True,
               "apply_patch_tool_type": "freeform", "guardian": {"mandatory": True}, "base_instructions": "keep"}
     def bundled(command, **kw):

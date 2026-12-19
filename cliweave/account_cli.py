@@ -22,6 +22,8 @@ def add_commands(commands):
     add = actions.add_parser("add")
     add.add_argument("id")
     add.add_argument("--provider", choices=tuple(PROVIDERS), required=True)
+    add.add_argument("--egress-mode", choices=("sticky", "random"),
+                     help="Use one bound node or rotate over the imported node pool per new session")
     locations = add.add_mutually_exclusive_group()
     locations.add_argument("--directory", help="Absolute path to an existing native configuration directory")
     locations.add_argument("--isolated", action="store_true", help="Create an empty isolated native directory, then sign in separately")
@@ -30,6 +32,9 @@ def add_commands(commands):
         sub.add_argument("id")
         if action == "models":
             sub.add_argument("--register", action="store_true", help="Register native catalog models with provider/model aliases")
+    egress = actions.add_parser("egress")
+    egress.add_argument("id")
+    egress.add_argument("mode", choices=("sticky", "random"))
     route = commands.add_parser("route", help="Manage aliases for native accounts and models")
     route.add_argument("--home")
     actions = route.add_subparsers(dest="action", required=True)
@@ -50,16 +55,14 @@ def add_commands(commands):
     front.add_argument("--print", dest="print_mode", action="store_true", help="Print a single turn from the native frontend")
     front.add_argument("--prompt")
     front.add_argument("--reuse-thread", action="store_true",
-                       help="Allow matching Codex backend turns to retain an idle native thread until the server idle timeout")
+                       help="Allow matching Codex backend turns to retain an idle native thread for up to 600 seconds (automatic with a Claude Code session ID)")
 
 
-def _codex_front_model(store, alias, executable):
+def _codex_front_model(targets, alias, executable):
     # 只使用本机客户端随附的同款模型定义，不查询账号或替其他模型猜测能力。
-    targets = {(store.account(r["account_id"]).provider, r["model"]) for r in store.routes()
-               if r["alias"] == alias and r["enabled"]}
     if len(targets) != 1:
         return None
-    provider, model = targets.pop()
+    (provider, model), = targets
     if provider != "codex":
         return None
     try:
@@ -88,8 +91,9 @@ def run(args):
                 path = store.home / "profiles" / args.id
                 path.mkdir(parents=True, mode=0o700, exist_ok=False)
                 directory = str(path)
-            account = store.add_account(args.id, args.provider, directory)
-            output = {"id": account.id, "provider": account.provider, "authentication": "unknown"}
+            account = store.add_account(args.id, args.provider, directory, egress_mode=args.egress_mode)
+            output = {"id": account.id, "provider": account.provider, "authentication": "unknown",
+                      "egress_mode": account.egress_mode}
         else:
             account = store.account(args.id)
             if args.action == "remove":
@@ -136,6 +140,9 @@ def run(args):
                           "provider_quota_reset_attempted": result["attempted"]}
             elif args.action in {"reset-state", "reset-usage"}:
                 output = store.bulk([args.id], args.action.replace("-", "_"))
+            elif args.action == "egress":
+                store.configure_account(args.id, {"egress_mode": args.mode})
+                output = {"id": args.id, "egress_mode": args.mode}
             elif args.action == "models":
                 from .management import native_models
                 output = asyncio.run(native_models(account))
@@ -146,7 +153,7 @@ def run(args):
             else:
                 if account.provider == "agy":
                     from .agy_bridge import agy_command
-                    command, env = agy_command(account, login=True), dict(os.environ)
+                    command, env = agy_command(account, login=True), {**os.environ, **account.environment}
                 else:
                     from .management import account_session
                     session = account_session(account, str(Path.cwd()))
@@ -181,7 +188,8 @@ def run(args):
         executable = shutil.which(args.client)
         if not executable:
             raise ValueError("Selected native frontend not found")
-        if args.model not in store.models():
+        targets = store.frontend_targets(args.model)
+        if not targets:
             raise ValueError("Model alias is not configured or has no enabled accounts")
         key, env = store.key("client"), dict(os.environ)
         url = args.url.rstrip("/")
@@ -214,7 +222,7 @@ def run(args):
                 command += ["exec", "--json", "--ephemeral"]
             if args.prompt is not None:
                 command += ["--", args.prompt]
-        model = _codex_front_model(store, args.model, executable)
+        model = _codex_front_model(targets, args.model, executable)
         if model:
             with tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix="frontend-", dir=store.home) as catalog:
                 json.dump({"models": [model]}, catalog)

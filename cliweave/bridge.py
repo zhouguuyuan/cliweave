@@ -155,6 +155,33 @@ def readonly_snapshot(body, results, tools, choice):
     return question and recoverable_history(body, results)
 
 
+def history_result_item(item):
+    """Structured references are data, never additional tool registrations."""
+    if not isinstance(item, dict):
+        return False
+    if item.get("type") == "tool_reference":
+        name = item.get("tool_name")
+        return isinstance(name, str) and bool(name.strip())
+    return item.get("type") == "text" and isinstance(item.get("text"), str)
+
+
+def codex_result_error(results, *, live):
+    for result in results:
+        content = result.get("content", "")
+        if isinstance(content, str):
+            continue
+        if not isinstance(content, list):
+            return "Invalid tool result content"
+        for item in content:
+            if history_result_item(item):
+                continue
+            # Live images have already passed inline base64 validation at the HTTP boundary.
+            if live and isinstance(item, dict) and item.get("type") == "image":
+                continue
+            return "Codex requires text or tool_reference results; inline images require a live tool call"
+    return None
+
+
 def request_option_error(body, provider=None):
     """Reject controls the native client cannot enforce before authentication or process startup."""
     for field in ("temperature", "top_p", "top_k", "stop", "stop_sequences"):
@@ -166,10 +193,10 @@ def request_option_error(body, provider=None):
     if provider == "codex":
         for message in body.get("messages", []):
             content = message.get("content") if isinstance(message, dict) else None
-            if isinstance(content, list) and any(isinstance(block, dict) and block.get("type") == "tool_result"
-                    and isinstance(block.get("content"), list) and any(not isinstance(item, dict)
-                    or item.get("type") not in {"text", "image"} for item in block["content"]) for block in content):
-                return "Native Codex bridge supports only text and inline image tool results; model not started"
+            if isinstance(content, list):
+                results = (b for b in content if isinstance(b, dict) and b.get("type") == "tool_result")
+                if error := codex_result_error(results, live=False):
+                    return f"{error}; model not started"
     config = body.get("output_config", {})
     if not isinstance(config, dict):
         return "output_config must be an object; model not started"
@@ -273,6 +300,8 @@ class ClaudeBridgeSession:
         self.ready = False
         self.served_model = None
         self.usage = None
+        self._message_usage = None
+        self._reported_usage = {}
         self.rate_limits = []
         self._queue = EventChannel()
         self._first = None
@@ -432,7 +461,13 @@ class ClaudeBridgeSession:
                 future = asyncio.get_running_loop().create_future()
                 self._waiters[call_id] = future
                 self._visible = True  # Once a tool is handed off, cross-target replay is forbidden.
-                self._queue.put_nowait({"type": "tool", "id": call_id, "name": tool["name"], "input": args})
+                # 同一条模型消息可以触发多个 MCP 调用，只有第一个调用结算本条消息。
+                usage, self._message_usage = self._message_usage, None
+                for key, value in (usage or {}).items():
+                    if type(value) is int and value >= 0:
+                        self._reported_usage[key] = self._reported_usage.get(key, 0) + value
+                self._queue.put_nowait({"type": "tool", "id": call_id, "name": tool["name"], "input": args,
+                                        "usage": usage})
                 disconnected = asyncio.create_task(reader.read(1))
                 try:
                     done, _ = await asyncio.wait((future, disconnected), return_when=asyncio.FIRST_COMPLETED)
@@ -550,6 +585,13 @@ class ClaudeBridgeSession:
                         if not isinstance(message, dict):
                             raise TypeError("Stream message must be an object")
                         self.served_model = message.get("model")
+                        # 起始事件的输出数只是初值；后续 delta 为本条消息的累计值。
+                        usage = message.get("usage")
+                        self._message_usage = dict(usage) if isinstance(usage, dict) else {}
+                        self._message_usage.pop("output_tokens", None)
+                    elif ev.get("type") == "message_delta" and self._message_usage is not None:
+                        if isinstance(ev.get("usage"), dict):
+                            self._message_usage.update(ev["usage"])
                     elif ev.get("type") == "content_block_delta":
                         delta = ev.get("delta", {})
                         if not isinstance(delta, dict):
@@ -604,7 +646,14 @@ class ClaudeBridgeSession:
                         return
                 elif kind == "result":
                     terminal = True
-                    self.usage = event.get("usage")
+                    # CLI 的 result 汇总整个回合；已经随工具返回的计数不能再加一次。
+                    remaining = self._message_usage or {}
+                    if isinstance(event.get("usage"), dict):
+                        for key, total in event["usage"].items():
+                            reported = self._reported_usage.get(key, 0)
+                            if type(total) is int and total >= reported:
+                                remaining[key] = total - reported
+                    self.usage = remaining or None
                     await asyncio.wait_for(finish(), self.spec.timeout)
                     if self._failed:
                         return

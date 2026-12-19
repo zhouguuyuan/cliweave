@@ -35,13 +35,18 @@ class Account:
     directory: str | None
     enabled: bool = True
     node_config: str | None = field(default=None, repr=False, compare=False)
+    node_pool: tuple[str, ...] = field(default=(), repr=False, compare=False)
+    egress_mode: str = field(default="sticky", compare=False)
 
     @property
     def environment(self):
-        if not self.directory:
-            return {}
-        key = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "agy": "CLIWEAVE_AGY_DATA_DIR"}[self.provider]
-        return {key: self.directory}
+        environment = {}
+        if self.directory:
+            key = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "agy": "CLIWEAVE_AGY_DATA_DIR"}[self.provider]
+            environment[key] = self.directory
+        from .nodes import fingerprint_environment
+        environment.update(fingerprint_environment(self))
+        return environment
 
 
 @dataclass(frozen=True)
@@ -90,7 +95,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS account_settings(
                     account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
                     label TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]',
-                    priority INTEGER NOT NULL DEFAULT 0, weight INTEGER NOT NULL DEFAULT 1);
+                    priority INTEGER NOT NULL DEFAULT 0, weight INTEGER NOT NULL DEFAULT 1,
+                    egress_mode TEXT NOT NULL DEFAULT 'sticky');
                 CREATE TABLE IF NOT EXISTS account_state(
                     account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
                     auth TEXT, auth_checked REAL, quota TEXT,
@@ -130,6 +136,9 @@ class Store:
             for column in ("known_usage_count", "cache_known_count", "cache_measured_input_tokens", "cache_read_input_tokens"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE usage ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
+            settings_columns = {row[1] for row in db.execute("PRAGMA table_info(account_settings)")}
+            if "egress_mode" not in settings_columns:
+                db.execute("ALTER TABLE account_settings ADD COLUMN egress_mode TEXT NOT NULL DEFAULT 'sticky'")
 
     @contextmanager
     def db(self):
@@ -169,6 +178,16 @@ class Store:
                 raise ValueError("Account egress nodes require an enabled network plugin")
             return [dict(row) for row in db.execute("SELECT id,name FROM nodes ORDER BY rowid")]
 
+    @staticmethod
+    def _node_pool(db):
+        return tuple(row[0] for row in db.execute("SELECT config FROM nodes ORDER BY rowid"))
+
+    @staticmethod
+    def _check_egress_mode(mode):
+        if mode not in {"sticky", "random"}:
+            raise ValueError("egress_mode must be sticky or random")
+        return mode
+
     def import_nodes(self, nodes):
         with self.db() as db:
             if not self._network_enabled(db):
@@ -203,10 +222,12 @@ class Store:
             raise ValueError("Node does not exist; refresh the node list")
         db.execute("INSERT OR REPLACE INTO account_nodes VALUES(?,?)", (account_id, node_id))
 
-    def add_account(self, account_id, provider, directory=None, node_id=None):
+    def add_account(self, account_id, provider, directory=None, node_id=None, egress_mode=None):
         identifier(account_id)
         if provider not in PROVIDERS:
             raise ValueError("provider must be claude, codex, or agy")
+        if egress_mode is not None:
+            self._check_egress_mode(egress_mode)
         if directory is not None:
             if not isinstance(directory, str) or not Path(directory).expanduser().is_absolute():
                 raise ValueError("Native account directory must be an absolute path")
@@ -220,6 +241,12 @@ class Store:
                 if db.execute("SELECT 1 FROM accounts WHERE provider=? AND directory IS ?", (provider, directory)).fetchone():
                     raise ValueError("This native directory is already registered; accounts are not duplicated")
                 db.execute("INSERT INTO accounts VALUES(?,?,?,?,?)", (account_id, provider, directory, 1, time.time()))
+                if egress_mode == "random" and not self._network_enabled(db):
+                    raise ValueError("Random egress requires an enabled network plugin")
+                if egress_mode is not None:
+                    db.execute("INSERT INTO account_settings(account_id,egress_mode) VALUES(?,?) "
+                               "ON CONFLICT(account_id) DO UPDATE SET egress_mode=excluded.egress_mode",
+                               (account_id, egress_mode))
                 if node_id is not None:
                     self._bind_node(db, account_id, node_id)
         except sqlite3.IntegrityError as exc:
@@ -228,17 +255,20 @@ class Store:
 
     def account(self, account_id):
         with self.db() as db:
-            row = db.execute("""SELECT a.*,n.config FROM accounts a
+            row = db.execute("""SELECT a.*,n.config,COALESCE(s.egress_mode,'sticky') AS egress_mode FROM accounts a
                 LEFT JOIN account_nodes b ON b.account_id=a.id LEFT JOIN nodes n ON n.id=b.node_id
-                WHERE a.id=?""", (account_id,)).fetchone()
-        if row is None:
-            raise ValueError("Account does not exist")
+                LEFT JOIN account_settings s ON s.account_id=a.id WHERE a.id=?""", (account_id,)).fetchone()
+            if row is None:
+                raise ValueError("Account does not exist")
+            mode = self._check_egress_mode(row["egress_mode"] or "sticky")
+            pool = self._node_pool(db) if mode == "random" else ()
         return Account(row["id"], row["provider"], row["directory"], bool(row["enabled"]),
-                       row["config"])
+                       row["config"], pool, mode)
 
     def accounts(self):
         with self.db() as db:
-            rows = db.execute("""SELECT a.*,s.label,s.tags,s.priority,s.weight,t.auth,t.auth_checked,t.quota,
+            rows = db.execute("""SELECT a.*,s.label,s.tags,s.priority,s.weight,COALESCE(s.egress_mode,'sticky') AS egress_mode,
+                t.auth,t.auth_checked,t.quota,
                 t.cooldown_until,t.last_error_code,t.last_error_at,t.last_success_at,n.id AS node_id,n.name AS node_name FROM accounts a
                 LEFT JOIN account_nodes b ON b.account_id=a.id LEFT JOIN nodes n ON n.id=b.node_id
                 LEFT JOIN account_settings s ON s.account_id=a.id LEFT JOIN account_state t ON t.account_id=a.id
@@ -309,6 +339,7 @@ class Store:
             # Active processes are owned by the serving app, not the persistent affinity table.
             db.create_function("live_sessions", 1, (live_load or {}).get, deterministic=True)
             candidates = db.execute("""SELECT r.*,a.provider,a.directory,a.created,t.quota,t.cooldown_until,n.config,
+                COALESCE(s.egress_mode,'sticky') AS egress_mode,
                 CASE WHEN :sid IS NOT NULL THEN (SELECT count(*) FROM route_bindings b
                     WHERE b.alias=r.alias AND b.account_id=a.id AND b.model=r.model) END AS binding_count
                 FROM routes r LEFT JOIN route_bindings pinned ON pinned.alias=r.alias
@@ -320,9 +351,17 @@ class Store:
                     COALESCE(live_sessions(a.id),0),binding_count,
                     CAST(r.uses AS REAL)/COALESCE(s.weight,1),a.id""", {"alias": alias, "sid": sid})
             incompatible = {}
+            node_pool = None
             for row in candidates:
+                mode = self._check_egress_mode(row["egress_mode"] or "sticky")
+                if mode == "random":
+                    if node_pool is None:
+                        node_pool = self._node_pool(db)
+                    pool = node_pool
+                else:
+                    pool = ()
                 account = Account(row["account_id"], row["provider"], row["directory"],
-                                  node_config=row["config"])
+                                  node_config=row["config"], node_pool=pool, egress_mode=mode)
                 target = Target(row["model"], account, alias, row["created"])
                 # Rebuilding under the same name is not the original registration; verify within the same transaction before accounting.
                 if required is not None and target != required:
@@ -342,6 +381,12 @@ class Store:
             if incompatible:
                 raise UnsupportedRouteOption("; ".join(incompatible.values()))
             raise ValueError("Model alias does not exist, or its account is disabled, cooling down locally, or restricted by native quota")
+
+    def frontend_targets(self, alias):
+        # 前端只需已启用的模型身份，不应提前选账号、加载节点或增加路由计数。
+        with self.db() as db:
+            return {(r[0], r[1]) for r in db.execute("""SELECT DISTINCT a.provider,r.model FROM routes r
+                JOIN accounts a ON a.id=r.account_id WHERE r.alias=? AND r.enabled=1 AND a.enabled=1""", (alias,))}
 
     def models(self):
         with self.db() as db:
@@ -387,8 +432,10 @@ class Store:
 
     def configure_account(self, account_id, changes):
         self.account(account_id)
-        if not isinstance(changes, dict) or set(changes) - {"label", "tags", "priority", "weight", "enabled", "node_id"}:
-            raise ValueError("Account fields are limited to label, tags, priority, weight, enabled, and node_id")
+        if not isinstance(changes, dict) or set(changes) - {"label", "tags", "priority", "weight", "enabled", "node_id", "egress_mode"}:
+            raise ValueError("Account fields are limited to label, tags, priority, weight, enabled, node_id, and egress_mode")
+        if "egress_mode" in changes:
+            self._check_egress_mode(changes["egress_mode"])
         if "label" in changes and (not isinstance(changes["label"], str) or not 0 <= len(changes["label"]) <= 120):
             raise ValueError("label must be text of at most 120 characters; leave blank to use the account ID")
         if "tags" in changes and (not isinstance(changes["tags"], list) or len(changes["tags"]) > 16
@@ -400,6 +447,8 @@ class Store:
         if "enabled" in changes and type(changes["enabled"]) is not bool:
             raise ValueError("enabled must be a boolean")
         with self.db() as db:
+            if changes.get("egress_mode") == "random" and not self._network_enabled(db):
+                raise ValueError("Random egress requires an enabled network plugin")
             db.execute("INSERT OR IGNORE INTO account_settings(account_id) VALUES(?)", (account_id,))
             for key, value in changes.items():
                 if key == "node_id":

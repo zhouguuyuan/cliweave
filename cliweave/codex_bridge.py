@@ -14,6 +14,10 @@ from .rpc_bridge import RPCBridgeSession
 
 
 class CodexBridgeSession(RPCBridgeSession):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._usage_ready = asyncio.Event()
+
     def _fail_codex_error(self, error):
         info = error.get("codexErrorInfo") if isinstance(error, dict) else None
         kind = status = None
@@ -46,7 +50,21 @@ class CodexBridgeSession(RPCBridgeSession):
         if hasattr(self, "_current_total"):
             self._reported_total = self._current_total
         usage, self.usage = self.usage, None
+        self._usage_ready.clear()
         return usage
+
+    async def event(self, deadline=None):
+        # 注册和入队必须保持原生顺序；只在首次消费工具事件时等计数，不阻塞 RPC 读取。
+        prefetched = self._first is not None
+        event = await super().event(deadline)
+        if not prefetched and event["type"] == "tool" and event["usage"] is None and not self._failed:
+            try:
+                async with asyncio.timeout(0.05):
+                    await self._usage_ready.wait()
+            except TimeoutError:
+                pass
+            event["usage"] = self._take_usage()
+        return event
 
     async def start(self, body):
         if error := request_option_error(body, "codex"):
@@ -134,6 +152,7 @@ class CodexBridgeSession(RPCBridgeSession):
         self._native_done = self._visible = self.tool_seen = False
         self._finished_turn = None
         self.usage = None
+        self._usage_ready.clear()
         # Keep cumulative token baselines: the app-server reports totals for the entire thread.
         prompt = "Continue the same conversation. Only new ordered messages follow:\n" + prompt_json(
             {"messages": prompt_messages(tail), "tool_choice": self.choice, "max_output_tokens_hint": body["max_tokens"]})
@@ -177,6 +196,7 @@ class CodexBridgeSession(RPCBridgeSession):
                 self.usage.update(input_tokens=total - cached, cache_read_input_tokens=cached)
             if type(usage.get("reasoningOutputTokens")) is int and usage["reasoningOutputTokens"] >= 0:
                 self.usage["reasoning_tokens"] = usage["reasoningOutputTokens"]
+            self._usage_ready.set()
         elif method == "model/rerouted":
             self.served_model = params.get("toModel")
         elif method == "item/started":

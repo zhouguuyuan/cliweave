@@ -1,10 +1,10 @@
 {
   "api_version": "1",
   "id": "egress-nodes",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "name": "Account egress nodes",
   "author": "CliWeave contributors",
   "license": "MIT",
-  "description": "Manage account node bindings. Existing bindings remain enforced when management is disabled.",
+  "description": "Manage account egress: bind one imported node or rotate randomly across the imported node pool for every new native session, with per-account locale and timezone isolation plus failed-node fallback. Existing bindings remain enforced when management is disabled.",
   "hook": "network"
 }

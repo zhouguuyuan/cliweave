@@ -9,7 +9,7 @@ import signal
 import tempfile
 from pathlib import Path
 
-from .bridge import LIMIT, ClaudeBridgeSession, _error, prompt_json, prompt_messages, prompt_system
+from .bridge import LIMIT, ClaudeBridgeSession, _error, history_result_item, prompt_json, prompt_messages, prompt_system
 
 
 def history_prompt(body):
@@ -21,8 +21,8 @@ def history_prompt(body):
                 if not isinstance(block, dict) or block.get("type") not in {"text", "tool_use", "tool_result"}:
                     raise ValueError("This native bridge accepts only text, thinking, and client tool history")
                 if block.get("type") == "tool_result" and isinstance(block.get("content"), list) and any(
-                        not isinstance(nested, dict) or nested.get("type") != "text" for nested in block["content"]):
-                    raise ValueError("A fresh native process accepts only text in historical tool results")
+                        not history_result_item(nested) for nested in block["content"]):
+                    raise ValueError("Historical tool results require text or tool references")
     return prompt_json({"system": prompt_system(body.get("system", [])), "messages": messages,
                         "tool_choice": body.get("tool_choice", {"type": "auto"}),
                         "max_output_tokens_hint": body.get("max_tokens")})

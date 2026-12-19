@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import hashlib
 import ipaddress
 import json
+import random
 import secrets
 import shutil
 import socket
 import tempfile
+import time
 import ssl
 from http.client import HTTPConnection, HTTPException
 from urllib.request import getproxies_environment
@@ -84,6 +88,7 @@ def parse_nodes(data):
             port = str(row.get('port'))
             if (not isinstance(name, str) or not 1 <= len(name.strip()) <= 200 or '://' in name
                     or any(ord(c) < 32 for c in name) or 'token=' in name.lower()
+                    or any(marker in name for marker in ('剩余流量', '距离下次', '套餐到期', '官网地址', '不支持', '请更换'))
                     or not isinstance(row.get('server'), str) or not row['server']
                     or not port.isdecimal() or len(port) > 5 or not 1 <= int(port) <= 65535):
                 continue
@@ -114,13 +119,105 @@ def subscription(url):
     return parse_nodes(_download(url))
 
 
+REGION_PROFILES = {
+    "US": (("en_US.UTF-8",), ("America/Phoenix", "America/New_York", "America/Los_Angeles")),
+    "JP": (("ja_JP.UTF-8",), ("Asia/Tokyo",)),
+    "SG": (("en_SG.UTF-8",), ("Asia/Singapore",)),
+    "HK": (("zh_HK.UTF-8",), ("Asia/Hong_Kong",)),
+    "TW": (("zh_TW.UTF-8",), ("Asia/Taipei",)),
+    "KR": (("ko_KR.UTF-8",), ("Asia/Seoul",)),
+    "GB": (("en_GB.UTF-8",), ("Europe/London",)),
+    "DE": (("de_DE.UTF-8",), ("Europe/Berlin",)),
+}
+REGION_KEYWORDS = (
+    ("JP", ("日本", "japan", "tokyo", "osaka", "🇯🇵")),
+    ("US", ("美国", "united states", "usa", "phoenix", "new york", "los angeles", "san jose", "🇺🇸")),
+    ("SG", ("新加坡", "singapore", "🇸🇬")),
+    ("HK", ("香港", "hong kong", "hkbn", "🇭🇰")),
+    ("TW", ("台湾", "taiwan", "🇹🇼")),
+    ("KR", ("韩国", "korea", "seoul", "🇰🇷")),
+    ("GB", ("英国", "united kingdom", "london", "🇬🇧")),
+    ("DE", ("德国", "germany", "frankfurt", "🇩🇪")),
+)
+_RNG = random.SystemRandom()
+_LAST_NODE = {}
+_FAILED_NODES = {}
+FAILURE_COOLDOWN = 60.0
+
+
+def _node_name(config):
+    try:
+        value = json.loads(config)
+    except (TypeError, ValueError):
+        return ""
+    name = value.get("name") if isinstance(value, dict) else None
+    return name if isinstance(name, str) else ""
+
+
+def detect_region(name):
+    lower = name.lower()
+    for code, keywords in REGION_KEYWORDS:
+        if any(keyword in lower for keyword in keywords):
+            return code
+    return ""
+
+
+def fingerprint_region(account):
+    """Stable per-account region used for the locale/timezone environment profile."""
+    mode = getattr(account, "egress_mode", "sticky") or "sticky"
+    node_config = getattr(account, "node_config", None)
+    if mode != "random" and node_config:
+        region = detect_region(_node_name(node_config))
+        if region:
+            return region
+    if mode == "random":
+        pool = getattr(account, "node_pool", ()) or ()
+        regions = sorted({region for region in (detect_region(_node_name(config)) for config in pool) if region})
+        if regions:
+            digest = hashlib.sha256(("cliweave-egress-region:" + account.id).encode()).digest()
+            return regions[digest[0] % len(regions)]
+    if node_config:
+        region = detect_region(_node_name(node_config))
+        if region:
+            return region
+    digest = hashlib.sha256(("cliweave-egress-region:" + account.id).encode()).digest()
+    return sorted(REGION_PROFILES)[digest[0] % len(REGION_PROFILES)]
+
+
+def fingerprint_environment(account):
+    """Deterministic locale/timezone environment that keeps one account's device profile stable."""
+    region = fingerprint_region(account)
+    locales, timezones = REGION_PROFILES[region]
+    digest = hashlib.sha256(("cliweave-egress-profile:" + account.id).encode()).digest()
+    locale = locales[digest[0] % len(locales)]
+    timezone = timezones[digest[1] % len(timezones)]
+    language = locale.split("_")[0].split(".")[0]
+    return {"TZ": timezone, "LANG": locale, "LC_ALL": locale, "LANGUAGE": language}
+
+
+def candidate_nodes(account):
+    """Ordered node configurations to try for one new native session."""
+    mode = getattr(account, "egress_mode", "sticky") or "sticky"
+    if mode == "random":
+        pool = list(getattr(account, "node_pool", ()) or ())
+        if not pool:
+            raise ValueError("Random egress requires at least one imported node")
+        now = time.monotonic()
+        fresh = [config for config in pool if _FAILED_NODES.get(config, 0) <= now]
+        stale = [config for config in pool if _FAILED_NODES.get(config, 0) > now]
+        _RNG.shuffle(fresh)
+        _RNG.shuffle(stale)
+        last = _LAST_NODE.get(account.id)
+        if len(fresh) > 1 and fresh[0] == last:
+            fresh[0], fresh[1] = fresh[1], fresh[0]
+        return fresh + stale
+    if account.node_config is not None:
+        return [account.node_config]
+    return []
+
+
 @contextlib.asynccontextmanager
-async def node_environment(account):
-    config = account.node_config if account else None
-    if config is None:
-        yield {}
-        return
-    binary = _binary()
+async def _start_node_proxy(binary, config):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
@@ -159,3 +256,68 @@ async def node_environment(account):
             else:
                 await process.stdout.read()
             await process.wait()
+
+
+def _probe_proxy(proxy_url, timeout=6.0):
+    """Check that a freshly started local proxy can reach an HTTPS endpoint."""
+    parts = urlsplit(proxy_url)
+    if parts.scheme != 'http' or not parts.hostname or not parts.port:
+        return False
+    headers = {}
+    if parts.username is not None:
+        credentials = f'{parts.username}:{parts.password or ""}'.encode()
+        headers['Proxy-Authorization'] = 'Basic ' + base64.b64encode(credentials).decode()
+    connection = HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+    try:
+        connection.set_tunnel('www.gstatic.com', 443, headers)
+        connection.connect()
+        connection.sock = ssl.create_default_context().wrap_socket(connection.sock, server_hostname='www.gstatic.com')
+        connection.request('GET', '/generate_204', headers={'Host': 'www.gstatic.com', 'Connection': 'close'})
+        with connection.getresponse() as response:
+            response.read(64)
+            return response.status in (200, 204)
+    except (OSError, ValueError, HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+@contextlib.asynccontextmanager
+async def node_environment(account):
+    if account is None:
+        yield {}
+        return
+    candidates = candidate_nodes(account)
+    if not candidates:
+        yield {}
+        return
+    binary = _binary()
+    last_error = None
+    for config in candidates:
+        proxy = _start_node_proxy(binary, config)
+        try:
+            environment = await proxy.__aenter__()
+        except ValueError as exc:
+            last_error = exc
+            _FAILED_NODES[config] = time.monotonic() + FAILURE_COOLDOWN
+            continue
+        if getattr(account, "egress_mode", "sticky") == "random":
+            reachable = False
+            for _ in range(2):
+                if await asyncio.to_thread(_probe_proxy, environment['HTTPS_PROXY']):
+                    reachable = True
+                    break
+                await asyncio.sleep(0.2)
+            if not reachable:
+                _FAILED_NODES[config] = time.monotonic() + FAILURE_COOLDOWN
+                await proxy.__aexit__(None, None, None)
+                last_error = ValueError('Selected node did not pass the egress connectivity probe')
+                continue
+        _LAST_NODE[account.id] = config
+        _FAILED_NODES.pop(config, None)
+        try:
+            yield environment
+        finally:
+            await proxy.__aexit__(None, None, None)
+        return
+    raise last_error or ValueError('Cannot start the selected node. Check its configuration and mihomo version.')
