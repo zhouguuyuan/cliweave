@@ -54,6 +54,8 @@ def add_commands(commands):
     front.add_argument("--cwd", default=str(Path.cwd()))
     front.add_argument("--print", dest="print_mode", action="store_true", help="Print a single turn from the native frontend")
     front.add_argument("--prompt")
+    front.add_argument("--cache-prefix", action="store_true",
+                       help="Codex only: persist an empty native template including tool descriptions and schemas for independent starts")
     front.add_argument("--reuse-thread", action="store_true",
                        help="Allow matching Codex backend turns to retain an idle native thread for up to 600 seconds (automatic with a Claude Code session ID)")
 
@@ -191,6 +193,8 @@ def run(args):
         targets = store.frontend_targets(args.model)
         if not targets:
             raise ValueError("Model alias is not configured or has no enabled accounts")
+        if args.cache_prefix and (args.client != "codex" or {provider for provider, _ in targets} != {"codex"}):
+            raise ValueError("--cache-prefix requires a Codex frontend and a Codex-only model alias")
         key, env = store.key("client"), dict(os.environ)
         url = args.url.rstrip("/")
         if args.client == "claude":
@@ -223,13 +227,21 @@ def run(args):
             if args.prompt is not None:
                 command += ["--", args.prompt]
         model = _codex_front_model(targets, args.model, executable)
-        if model:
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix="frontend-", dir=store.home) as catalog:
-                json.dump({"models": [model]}, catalog)
-                catalog.flush()
-                command[1:1] = ["-c", f"model_catalog_json={json.dumps(catalog.name)}", "-c", "features.apps=false"]
-                print("CliWeave: using Codex direct tools for this session; Code Mode, freeform apply_patch, "
-                      "tool search and Apps are unavailable.", file=sys.stderr)
+        if model or args.cache_prefix:
+            from contextlib import ExitStack
+
+            with ExitStack() as files:
+                if args.cache_prefix:
+                    from .codex_prefix import permit
+                    env["CLIWEAVE_PREFIX"] = files.enter_context(permit(store.home, args.model, args.cwd))
+                    command[1:1] = ["-c", 'model_providers.cliweave.env_http_headers.x-cliweave-cache-prefix="CLIWEAVE_PREFIX"']
+                if model:
+                    catalog = files.enter_context(tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix="frontend-", dir=store.home))
+                    json.dump({"models": [model]}, catalog)
+                    catalog.flush()
+                    command[1:1] = ["-c", f"model_catalog_json={json.dumps(catalog.name)}", "-c", "features.apps=false"]
+                    print("CliWeave: using Codex direct tools for this session; Code Mode, freeform apply_patch, "
+                          "tool search and Apps are unavailable.", file=sys.stderr)
                 return subprocess.call(command, cwd=args.cwd, env=env)
         os.chdir(args.cwd)
         os.execvpe(executable, command, env)

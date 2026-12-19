@@ -32,6 +32,7 @@ from .bridge import (
     readonly_snapshot,
     request_option_error,
 )
+from .codex_prefix import CodexPrefixes, permitted_project
 from .protocols import coalesce_messages, frontend_identity, frontend_session
 from .turn_cache import TurnPrefix
 from .turn_stream import Ping, Stop, Text, ToolCall, TurnStream
@@ -243,6 +244,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
     sessions = {}
     validated = OrderedDict()
     idle = OrderedDict()
+    templates = CodexPrefixes()
 
     def evict(owner):
         session = idle.pop(owner)
@@ -348,6 +350,15 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             raise
         except (ValueError, TypeError, KeyError, SchemaError) as exc:
             raise RequestError(400, "invalid_request_error", "Invalid request format; check messages, tools, system, and token limits") from exc
+        prefix_project = None
+        marker = request.headers.get("x-cliweave-cache-prefix")
+        if marker is not None:
+            if store is None or frontend != "responses":
+                raise RequestError(400, "unsupported_request_option", "--cache-prefix requires Codex front")
+            try:
+                prefix_project = permitted_project(store.home, body["model"], marker)
+            except ValueError as exc:
+                raise RequestError(403, "invalid_cache_prefix", str(exc)) from exc
         scope = (body["model"], frontend_identity(request.headers, body))
         snapshot = readonly_snapshot(body, results, tools, choice)
         ids = set() if snapshot else {b["tool_use_id"] for b in results}
@@ -390,7 +401,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             session_id = _routing_session(request.headers, body)
             if session_id and session_id.strip():
                 owner = (scope, session_id, body.get("metadata", {}).get("user_id"),
-                         request.headers.get("x-claude-code-session-id"))
+                         request.headers.get("x-claude-code-session-id"), prefix_project)
         prefix = None
         reused = False
         discard = None
@@ -428,6 +439,8 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                     if required is not None:
                         raise RequestError(409, "history_target_unavailable", "Original account or model changed or is unavailable; history was not forwarded") from exc
                     raise RequestError(404, "model_not_found", str(exc)) from exc
+                if prefix_project and target.account.provider != "codex":
+                    raise RequestError(400, "unsupported_request_option", "--cache-prefix requires a Codex backend")
                 if target.account.provider == "codex":
                     from .codex_bridge import CodexBridgeSession
                     factory = CodexBridgeSession
@@ -453,6 +466,9 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             if previous is None and len(sessions) + len(idle) >= max_sessions:
                 discard = evict(next(iter(idle)))
             session = candidate if reused else factory(target, timeout=timeout)
+            if prefix_project and not reused:
+                session.prefix_project = prefix_project
+                session.prefixes = templates
             if not reused and workspace_root is not None:
                 # Anonymous requests keep weighted routing; reuse only empty path slots on the selected target.
                 identity = [body["model"], routing_session, target.model]
@@ -593,8 +609,10 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         if getattr(session.target, "account", None):
             headers["x-cliweave-account"] = session.target.account.id
             headers["x-cliweave-token-limit"] = "native" if session.target.account.provider == "claude" else "advisory"
-        if prefix is not None:
+        if prefix is not None or prefix_project:
             headers["x-cliweave-thread"] = "continued" if continuing else "reused" if reused else "fresh"
+        if not continuing and not reused and getattr(session, "prefix_status", None):
+            headers["x-cliweave-cache-prefix"] = session.prefix_status
         if session.served_model:
             headers["x-cliweave-model"] = session.served_model
         turn = TurnStream(await anext(iterator), headers, iterator)

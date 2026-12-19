@@ -14,6 +14,8 @@ from .rpc_bridge import RPCBridgeSession
 
 
 class CodexBridgeSession(RPCBridgeSession):
+    prefixes = None
+
     def _fail_codex_error(self, error):
         info = error.get("codexErrorInfo") if isinstance(error, dict) else None
         kind = status = None
@@ -101,11 +103,18 @@ class CodexBridgeSession(RPCBridgeSession):
                 instructions += ("The first input contains the complete history. Later turns in this thread contain "
                                  "only new ordered messages. Continue from the existing conversation.\n")
             instructions += "Use only the declared dynamic tools."
-            # An empty environment list suppresses native environment tools, including model-provided apply_patch.
-            thread = await self.request("thread/start", {"model": self.target.model, "cwd": self.cwd, "environments": [],
-                "ephemeral": True, "sandbox": "workspace-write", "approvalPolicy": "never", "config": overrides,
-                "baseInstructions": instructions, "dynamicTools": tools,
-                **({"developerInstructions": system} if system else {})})
+            params = {"model": self.target.model, "cwd": self.cwd, "sandbox": "workspace-write",
+                      "approvalPolicy": "never", "config": overrides, "baseInstructions": instructions}
+            developer = {"developerInstructions": system} if system else {}
+            if self.prefixes is None:
+                thread = await self.request("thread/start", {**params, **developer, "environments": [],
+                                                             "ephemeral": True, "dynamicTools": tools})
+            else:
+                try:
+                    thread = await self.prefixes.fork(self, params, tools, developer, auth["account"], config["config"])
+                except (ValueError, TypeError, KeyError, OSError, TimeoutError):
+                    return _error("native_start_failed", "Cannot verify an empty Codex prefix or safe fork; check Codex version, "
+                                  "template and policy, or omit --cache-prefix. Inference not started.")
             self.served_model = thread.get("model")
             self._thread = thread["thread"]["id"]
             return await self._start_turn(prompt, body)
@@ -114,6 +123,9 @@ class CodexBridgeSession(RPCBridgeSession):
 
     async def _start_turn(self, prompt, body):
         turn = {"threadId": self._thread, "input": [{"type": "text", "text": prompt}]}
+        if self.prefixes is not None:
+            # thread/fork 没有 environments 参数，每轮都显式关闭本地环境工具。
+            turn["environments"] = []
         effort = body.get("output_config", {}).get("effort")
         if effort:
             turn["effort"] = effort

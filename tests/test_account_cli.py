@@ -75,6 +75,7 @@ def test_frontend_uses_native_permissions_without_leaking_key_in_argv(tmp_path, 
     assert ('model_providers.cliweave.http_headers.x-cliweave-thread-reuse="1"' in argv) == (reuse and client == "codex")
     assert (env.get("ANTHROPIC_CUSTOM_HEADERS") == "x-cliweave-thread-reuse: 1") == (reuse and client == "claude")
     assert key not in " ".join(argv)
+    assert not any("x-cliweave-cache-prefix" in arg for arg in argv)
     assert not any("skip-permissions" in arg or "bypass" in arg for arg in argv)
     if client == "codex":
         assert env["CLIWEAVE_CLIENT_KEY"] == key
@@ -112,6 +113,38 @@ def test_codex_direct_catalog_is_private_and_only_for_the_selected_model(tmp_pat
     assert cli.main(["front", "--client", "codex", "--home", str(store.home), "--model", "coding", "--cwd", str(tmp_path),
                      "--print", "--prompt", "OK"]) == 17
     assert not list(store.home.glob("frontend-*.json"))
+
+
+def test_prefix_requires_explicit_codex_front_and_private_live_permit(tmp_path, monkeypatch):
+    from cliweave.codex_prefix import permitted_project
+
+    store = Store(tmp_path / "state")
+    store.add_account("a", "codex")
+    store.route("m", "a", "fixture")
+    monkeypatch.setattr("cliweave.account_cli.shutil.which", lambda name: "/native/" + name)
+    monkeypatch.setattr("cliweave.account_cli._codex_front_model", lambda *a: None)
+    markers = []
+
+    def launch(command, cwd, env):
+        marker = env["CLIWEAVE_PREFIX"]
+        markers.append(marker)
+        assert 'model_providers.cliweave.env_http_headers.x-cliweave-cache-prefix="CLIWEAVE_PREFIX"' in command
+        assert marker not in " ".join(command) and not (store.home / marker).stat().st_mode & 0o077
+        assert permitted_project(store.home, "m", marker)
+        with pytest.raises(ValueError):
+            permitted_project(store.home, "other", marker)
+        return 17
+
+    monkeypatch.setattr(subprocess, "call", launch)
+    args = ["front", "--cache-prefix", "--home", str(store.home), "--model", "m", "--cwd", str(tmp_path), "--client"]
+    assert cli.main([*args, "claude"]) == 2
+    assert cli.main([*args, "codex"]) == 17
+    with pytest.raises(ValueError):
+        permitted_project(store.home, "m", markers[0])
+    store.add_account("b", "claude")
+    store.route("m", "b", "other")
+    assert cli.main([*args, "codex"]) == 2
+    assert len(markers) == 1
 
 
 def test_frontend_rejects_remote_origin_before_launch(tmp_path, monkeypatch):
