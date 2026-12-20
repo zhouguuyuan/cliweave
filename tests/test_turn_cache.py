@@ -122,7 +122,8 @@ def test_long_tool_chain_then_text_turn_and_stream(gateway):
 
 
 @pytest.mark.parametrize('case', [
-    'result_only', 'reordered', 'edited_result', 'edited_array', 'edited_type', 'edited_history', 'opt_out', 'partial',
+    'result_only', 'reordered', 'explicit_success', 'omitted_success', 'edited_result', 'edited_array', 'edited_type',
+    'edited_history', 'edited_error', 'numeric_error', 'extra_field', 'opt_out', 'partial',
 ])
 def test_tool_result_preserves_only_matching_history(gateway, case):
     async def run():
@@ -134,7 +135,10 @@ def test_tool_result_preserves_only_matching_history(gateway, case):
             result = {'type': 'tool_result', 'tool_use_id': call['id'], 'content': 'answer'}
             history.extend([{'role': 'assistant', 'content': [call]}, {'role': 'user', 'content': [result]}])
             sent = history[-1:]
-            if case == 'reordered':
+            if case == 'omitted_success':
+                result['is_error'] = False
+                sent = history
+            elif case == 'reordered':
                 call['input']['query'] = {'b': [2, 3], 'a': 1}
                 sent = history
             elif case == 'partial':
@@ -144,7 +148,17 @@ def test_tool_result_preserves_only_matching_history(gateway, case):
             assert reply.status_code == 200 and reply.json()['stop_reason'] == 'end_turn'
             assert bool(app.state.idle_threads) == (case not in ('opt_out', 'partial'))
             history.extend([{'role': 'assistant', 'content': reply.json()['content']}, {'role': 'user', 'content': 'next'}])
-            if case == 'edited_result':
+            if case == 'explicit_success':
+                result['is_error'] = False
+            elif case == 'omitted_success':
+                del result['is_error']
+            elif case == 'edited_error':
+                result['is_error'] = True
+            elif case == 'numeric_error':
+                result['is_error'] = 0
+            elif case == 'extra_field':
+                result['metadata'] = {'note': 'different'}
+            elif case == 'edited_result':
                 result['content'] = 'different'
             elif case == 'edited_array':
                 call['input']['query']['b'].reverse()
@@ -154,7 +168,7 @@ def test_tool_result_preserves_only_matching_history(gateway, case):
                 history[0]['content'] += ' edited'
             final = await c.post('/v1/messages', json={**body, 'messages': history})
             assert final.status_code == 200
-            reused = case in ('result_only', 'reordered')
+            reused = case in ('result_only', 'reordered', 'explicit_success', 'omitted_success')
             assert final.headers['x-cliweave-thread'] == ('reused' if reused else 'fresh')
             before, after = sizes()
             assert (before[0] == after[0]) == reused
@@ -233,6 +247,39 @@ def test_idle_thread_requires_same_egress_policy(gateway, monkeypatch, change):
             reply = await c.post("/v1/messages", json=body)
             assert reply.headers["x-cliweave-thread"] == ("reused" if change == "unchanged" else "fresh")
             assert sizes()[1][1] == (2 if change == "unchanged" else 1)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('protocol', ['chat', 'responses'])
+def test_tool_result_preserves_thread_across_protocols(gateway, protocol):
+    async def run():
+        async with gateway() as (c, app, sizes):
+            user = {'role': 'user', 'content': 'LONG' * 25000}
+            schema = {'type': 'object'}
+            body = {'model': 'm', 'max_tokens': 200, 'tools': [{'name': 'T', 'input_schema': schema}]}
+            first = await c.post('/v1/messages', json={**body, 'messages': [user]})
+            call, = first.json()['content']
+            result = {'type': 'tool_result', 'tool_use_id': call['id'], 'content': 'answer'}
+            reply = await c.post('/v1/messages', json={**body, 'messages': [{'role': 'user', 'content': [result]}]})
+            assert reply.headers['x-cliweave-thread'] == 'continued'
+            tail = [{'role': 'assistant', 'content': reply.json()['content'][0]['text']}, {'role': 'user', 'content': 'next'}]
+            spec = {'name': call['name'], 'parameters': schema}
+            args = {'name': call['name'], 'arguments': json.dumps(call['input'])}
+            if protocol == 'chat':
+                tool = {'id': call['id'], 'type': 'function', 'function': args}
+                history = [user, {'role': 'assistant', 'content': None, 'tool_calls': [tool]},
+                           {'role': 'tool', 'tool_call_id': call['id'], 'content': 'answer'}, *tail]
+                final = await c.post('/v1/chat/completions', json={'model': 'm', 'max_tokens': 200, 'messages': history,
+                    'tools': [{'type': 'function', 'function': spec}]})
+            else:
+                history = [user, {'type': 'function_call', 'call_id': call['id'], **args},
+                           {'type': 'function_call_output', 'call_id': call['id'], 'output': 'answer'}, *tail]
+                final = await c.post('/v1/responses', json={'model': 'm', 'max_output_tokens': 200, 'input': history,
+                    'tools': [{'type': 'function', **spec}]})
+            assert final.status_code == 200
+            assert final.headers['x-cliweave-thread'] == 'reused'
+            before, after = sizes()
+            assert before[0] == after[0] and before[2] > 100000 and after[2] < 300
     asyncio.run(run())
 
 

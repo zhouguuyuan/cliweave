@@ -15,6 +15,11 @@ def _extend(state, messages):
             for block in message["content"]:
                 if block["type"] == "tool_use" and "input" in block:
                     block["input"] = stable_json(block["input"])
+        elif message["role"] == "user" and isinstance(message["content"], list):
+            # Chat and Responses supply the success default that Messages may omit.
+            for block in message["content"]:
+                if block["type"] == "tool_result" and "status" not in block and block.get("is_error") is False:
+                    del block["is_error"]
         state.update(prompt_json(message).encode())
         state.update(b"\n")
 
