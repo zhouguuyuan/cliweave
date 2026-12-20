@@ -124,6 +124,9 @@ class CodexBridgeSession(RPCBridgeSession):
                 "features.apply_patch_freeform": False, "features.stable_environment_tools": False,
                 "sandbox_workspace_write.writable_roots": [], "sandbox_workspace_write.network_access": False,
                 "sandbox_workspace_write.exclude_slash_tmp": True, "sandbox_workspace_write.exclude_tmpdir_env_var": True,
+                # Do not advertise host skills or native actions the caller cannot dispatch.
+                "skills.include_instructions": False, "features.goals": False,
+                "tools.experimental_request_user_input.enabled": False, "tools.update_plan.enabled": False,
                 "features.multi_agent": False,
                 "features.multi_agent_v2": False, "features.js_repl": False,
                 "features.code_mode": False, "features.web_search": False,

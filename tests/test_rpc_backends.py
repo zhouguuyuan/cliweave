@@ -53,6 +53,11 @@ for line in sys.stdin:
    assert 'project-rule' not in p['baseInstructions'] and 'Tool mappings' not in p['baseInstructions']
    assert [tool['name'] for tool in p['dynamicTools']]==['cw_Read']
   if mode=='catalog':
+   settings=dict(arg.split('=',1) for arg in sys.argv[3:])
+   for key in ('skills.include_instructions','features.goals','tools.experimental_request_user_input.enabled',
+               'tools.update_plan.enabled','sandbox_workspace_write.network_access'):
+    assert settings[key]=='false'
+   assert 'features.hooks' not in settings and 'include_permissions_instructions' not in settings
    tools={t['name']:t for t in p['dynamicTools']}
    assert len(tools)==81 and all(t['type']=='function' for t in tools.values())
    assert 'ToolSearch' in tools['cw_T7']['description'] and 'DETAIL_' not in json.dumps(tools)
@@ -160,7 +165,7 @@ class FakeCodex:
     overrides: tuple = ()
 
     def command(self, *args):
-        return [sys.executable, self.executable, "codex", os.environ["FIXTURE_MODE"]]
+        return [sys.executable, self.executable, "codex", os.environ["FIXTURE_MODE"], *self.overrides]
 
 
 @pytest.fixture
