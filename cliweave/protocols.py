@@ -163,7 +163,7 @@ def _responses_envelope(body):
 
 def normalize(body, protocol):
     if protocol == "responses" and isinstance(body, dict):
-        body = _responses_envelope(body)
+        return _normalize(_responses_envelope(body), protocol, ResponseToolContext())
     return _normalize(body, protocol)
 
 
@@ -177,22 +177,46 @@ def _tool_identity(kind, name, namespace):
     return namespace + "/" + name, {"type": kind, "namespace": namespace, "name": name}
 
 
+class ToolResultConflict(ProtocolError):
+    pass
+
+
 class ResponseToolContext:
-    """Keep wire identities out of model prompts and session controls."""
+    """按调用 ID 核对可见历史；只保留当前批次用于后续原生等待器校验。"""
     def __init__(self):
         self.catalog = {}
         self.calls = {}
         self.outputs = {}
 
-    def matches(self, call_id, identity):
-        kind, name, namespace = identity
-        if call_id in self.calls and self.calls[call_id] != identity:
-            return False
-        if call_id not in self.outputs:
-            return True  # Chat-style result: no Responses output type to compare.
-        output_kind, output_name, output_namespace = self.outputs[call_id]
+    def call(self, call_id, identity):
+        if self.outputs:
+            self.calls.clear()
+            self.outputs.clear()
+        if not isinstance(call_id, str) or not call_id:
+            raise ProtocolError("Tool calls require a non-empty call ID")
+        if call_id in self.calls:
+            raise ToolResultConflict("Duplicate call ID in one assistant tool batch")
+        self.calls[call_id] = identity
+
+    def output(self, call_id, identity):
+        if not isinstance(call_id, str) or not call_id or call_id in self.outputs:
+            raise ProtocolError("Tool result IDs must be unique non-empty strings")
+        if call_id in self.calls and not self._compatible(self.calls[call_id], identity):
+            raise ToolResultConflict("Tool result type, name or namespace differs from the supplied call")
+        self.outputs[call_id] = identity
+
+    @staticmethod
+    def _compatible(call, output):
+        if output is None:
+            return True  # Chat 风格的结果没有 Responses 类型标签。
+        kind, name, namespace = call
+        output_kind, output_name, output_namespace = output
         return (output_kind == kind and output_name in (None, name)
                 and output_namespace in (None, namespace))
+
+    def matches(self, call_id, identity):
+        return (self.calls.get(call_id, identity) == identity
+                and self._compatible(identity, self.outputs[call_id]))
 
 
 def _normalize(body, protocol, wire=None):
@@ -304,14 +328,15 @@ def _normalize(body, protocol, wire=None):
             args = {"input": item.get("input")} if kind == "custom_tool_call" else parse_arguments(item.get("arguments"))
             tool_name, _ = _tool_identity(kind, item.get("name"), item.get("namespace"))
             if wire is not None:
-                wire.calls[item.get("call_id")] = (kind, item["name"], item.get("namespace"))
+                wire.call(item.get("call_id"), (kind, item["name"], item.get("namespace")))
             result["messages"].append({"role": "assistant", "content": [{"type": "tool_use", "id": item.get("call_id"), "name": tool_name, "input": args}]})
         elif kind in {"function_call_output", "custom_tool_call_output"} or (kind == "message" and role == "tool"):
             chat_result = kind == "message" and role == "tool"
             output = item.get("content" if chat_result else "output")
             call_id = item.get("tool_call_id" if chat_result else "call_id")
-            if wire is not None and not chat_result:
-                wire.outputs[call_id] = (kind.removesuffix("_output"), item.get("name"), item.get("namespace"))
+            if wire is not None:
+                identity = None if chat_result else (kind.removesuffix("_output"), item.get("name"), item.get("namespace"))
+                wire.output(call_id, identity)
             content = text_content(output) if chat_result else tool_content(output)
             result["messages"].append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id,
                     "content": content, "is_error": item.get("is_error", False)}]})
@@ -329,6 +354,8 @@ def _normalize(body, protocol, wire=None):
                     content = [{"type": "text", "text": content}] if isinstance(content, str) and content else list(content or [])
                     for call in item["tool_calls"]:
                         spec = call.get("function", {})
+                        if wire is not None:
+                            wire.call(call.get("id"), ("function_call", spec.get("name"), None))
                         content.append({"type": "tool_use", "id": call.get("id"), "name": spec.get("name"), "input": parse_arguments(spec.get("arguments"))})
                 result["messages"].append({"role": role, "content": content})
         else:
@@ -669,6 +696,8 @@ def install_protocols(app, execute, request_error):
                 cache_key.encode("utf-8")
             if len(json.dumps(normalized, ensure_ascii=False).encode()) > LIMIT:
                 raise request_error(413, "request_too_large", "Expanded ordered history exceeds 8 MiB; model not started")
+        except ToolResultConflict as exc:
+            raise request_error(409, "invalid_tool_result", str(exc)) from exc
         except HistoryError as exc:
             raise request_error(409, "invalid_previous_response", str(exc)) from exc
         except request_error:

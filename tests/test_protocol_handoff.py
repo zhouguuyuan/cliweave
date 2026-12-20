@@ -155,6 +155,38 @@ def test_id_only_result_matches_original_wire_identity(gateway, monkeypatch, cus
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('path', ['recovery', 'snapshot', 'earlier'])
+def test_imported_results_match_calls_before_routing(gateway, path):
+    app, store = gateway
+    first = {'type': 'function_call', 'call_id': 'a', 'name': 'read', 'namespace': 'files', 'arguments': '{}'}
+    second = {'type': 'custom_tool_call', 'call_id': 'b', 'name': 'patch', 'namespace': 'files', 'input': 'raw'}
+    read = {'type': 'function_call_output', 'call_id': 'a', 'name': 'read', 'namespace': 'files', 'output': 'ok'}
+    patch = {'type': 'custom_tool_call_output', 'call_id': 'b', 'output': ''}
+    tail = {'recovery': [], 'snapshot': [{'role': 'user', 'content': 'new question'}],
+            'earlier': [{'role': 'assistant', 'content': 'done'}, {'role': 'user', 'content': 'next'}]}[path]
+
+    async def run():
+        async with app.router.lifespan_context(app), client(app, {'x-api-key': 'client-secret'}) as c:
+            async def post(outputs, stream=False):
+                items = [{'role': 'user', 'content': 'task'}, first, second, *outputs, *tail]
+                return await c.post('/v1/responses', json={'model': 'codex', 'input': items, 'store': True, 'stream': stream})
+
+            for outputs in ([{**patch, 'type': 'function_call_output'}, read],
+                            [patch, {**read, 'type': 'custom_tool_call_output'}],
+                            [patch, {**read, 'name': 'files/read'}], [patch, {**read, 'namespace': 'wrong'}]):
+                bad = await post(outputs, stream=True)
+                assert bad.status_code == 409 and bad.json()['error']['type'] == 'invalid_tool_result', bad.text[:160]
+            assert not FakeSession.instances and not app.state.response_history.entries
+            assert sum(r['uses'] for r in store.routes()) == 0
+            good = await post([patch, read])
+            assert good.status_code == 200 and good.json()['store'], good.text
+            session, = FakeSession.instances
+            assert session.closed and not session.sent
+            blocks = session.started['messages'][2]['content']
+            assert [b['tool_use_id'] for b in blocks] == ['b', 'a']
+    asyncio.run(run())
+
+
 def test_responses_import_visible_history_only(gateway):
     app, _ = gateway
 

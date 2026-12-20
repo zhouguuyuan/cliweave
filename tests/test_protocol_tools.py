@@ -9,7 +9,11 @@ def test_namespaced_tool_ids_names_and_raw_input_roundtrip(kind):
     tool = {"type": kind, "name": "patch", "parameters": {"type": "object"}}
     item = {"type": "custom_tool_call" if kind == "custom" else "function_call", "name": "patch", "namespace": "files",
             "call_id": "stable-call", "arguments": '{"path":"test"}', "input": "raw patch"}
-    body, mapping = normalize({"model": "alias", "input": [item, {"type": "function_call_output", "call_id": "stable-call", "output": "ok"}],
+    output = {"type": item["type"] + "_output", "call_id": "stable-call", "output": "ok"}
+    wrong = "function_call_output" if kind == "custom" else "custom_tool_call_output"
+    with pytest.raises(ProtocolError, match="differs from the supplied call"):
+        normalize({"input": [item, {**output, "type": wrong}]}, "responses")
+    body, mapping = normalize({"model": "alias", "input": [item, output],
                                "tools": [{"type": "namespace", "name": "files", "tools": [tool]}]}, "responses")
     assert body["tools"][0]["name"] == "files/patch"
     call = body["messages"][0]["content"][0]
@@ -21,6 +25,19 @@ def test_namespaced_tool_ids_names_and_raw_input_roundtrip(kind):
         assert restored["input"] == "raw patch"
     else:
         assert restored["arguments"] == '{"path": "test"}'
+
+
+def test_mixed_tool_history_scopes_repeated_ids_to_their_batch():
+    chat = {"role": "assistant", "tool_calls": [{"id": "local-1", "type": "function",
+            "function": {"name": "read", "arguments": "{}"}}]}
+    result = {"role": "tool", "tool_call_id": "local-1", "content": "first"}
+    call = {"type": "custom_tool_call", "name": "patch", "call_id": "local-1", "input": "raw"}
+    output = {"type": "custom_tool_call_output", "call_id": "local-1", "output": "second"}
+    body, _ = normalize({"input": [chat, result, call, output]}, "responses")
+    assert [m["content"][0]["name"] for m in body["messages"] if m["role"] == "assistant"] == ["read", "patch"]
+    for items in ([chat, output], [chat, call, output], [call, output, output], [chat, result, result]):
+        with pytest.raises(ProtocolError):
+            normalize({"input": items}, "responses")
 
 
 @pytest.mark.parametrize("kind", ["function", "custom"])
