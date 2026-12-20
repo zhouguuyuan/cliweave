@@ -225,27 +225,32 @@ async def _start_node_proxy(binary, config):
     settings = {'port': port, 'allow-lan': False, 'authentication': [f'local:{password}'],
                 'proxies': [{**json.loads(config), 'name': 'selected'}], 'rules': ['MATCH,selected']}
     with tempfile.TemporaryDirectory(prefix='cliweave-node-') as directory:
+        # Read fd 0 directly: uvloop uses a socket which cannot be reopened via /dev/stdin.
         process = await asyncio.create_subprocess_exec(
-            binary, '-d', directory, '-f', '/dev/stdin', cwd=directory,
+            binary, '-d', directory, '-f', '-', cwd=directory,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             env={'HOME': directory, 'PATH': '/usr/bin:/bin'}, start_new_session=True)
+        stdin, stdout = process.stdin, process.stdout
+        assert stdin is not None and stdout is not None
         drain = None
         try:
             async with asyncio.timeout(5):
-                process.stdin.write(json.dumps(settings).encode())
-                process.stdin.close()
+                if stdin.is_closing():
+                    raise ValueError('Mihomo exited before reading the node configuration')
+                stdin.write(json.dumps(settings).encode())
+                stdin.close()
                 ready = f'HTTP proxy listening at: 127.0.0.1:{port}'.encode()
-                while line := await process.stdout.readline():
+                while line := await stdout.readline():
                     if ready in line:
                         break
                 else:
                     raise ValueError('Cannot start the selected node. Check its configuration and mihomo version.')
             async def discard_logs():
-                while await process.stdout.read(65536):
+                while await stdout.read(65536):
                     pass
             drain = asyncio.create_task(discard_logs())
             url = f'http://local:{password}@127.0.0.1:{port}'
-            env = dict.fromkeys(('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'), url)
+            env: dict[str, str] = dict.fromkeys(('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'), url)
             env['NO_PROXY'] = '127.0.0.1,localhost,::1'
             yield {**env, **{key.lower(): value for key, value in env.items()}}
         finally:
@@ -254,7 +259,7 @@ async def _start_node_proxy(binary, config):
             if drain:
                 await drain
             else:
-                await process.stdout.read()
+                await stdout.read()
             await process.wait()
 
 
@@ -301,21 +306,19 @@ async def node_environment(account):
             last_error = exc
             _FAILED_NODES[config] = time.monotonic() + FAILURE_COOLDOWN
             continue
-        if getattr(account, "egress_mode", "sticky") == "random":
-            reachable = False
-            for _ in range(2):
-                if await asyncio.to_thread(_probe_proxy, environment['HTTPS_PROXY']):
-                    reachable = True
-                    break
-                await asyncio.sleep(0.2)
-            if not reachable:
-                _FAILED_NODES[config] = time.monotonic() + FAILURE_COOLDOWN
-                await proxy.__aexit__(None, None, None)
-                last_error = ValueError('Selected node did not pass the egress connectivity probe')
-                continue
-        _LAST_NODE[account.id] = config
-        _FAILED_NODES.pop(config, None)
         try:
+            if getattr(account, "egress_mode", "sticky") == "random":
+                for attempt in range(2):
+                    if attempt:
+                        await asyncio.sleep(0.2)
+                    if await asyncio.to_thread(_probe_proxy, environment['HTTPS_PROXY']):
+                        break
+                else:
+                    _FAILED_NODES[config] = time.monotonic() + FAILURE_COOLDOWN
+                    last_error = ValueError('Selected node did not pass the egress connectivity probe')
+                    continue
+            _LAST_NODE[account.id] = config
+            _FAILED_NODES.pop(config, None)
             yield environment
         finally:
             await proxy.__aexit__(None, None, None)

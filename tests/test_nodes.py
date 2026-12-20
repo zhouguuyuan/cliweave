@@ -141,7 +141,8 @@ def test_unavailable_node_never_inherits_global_proxy(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not shutil.which('mihomo'), reason='Requires standalone mihomo')
-def test_concurrent_native_turns_use_their_own_nodes(tmp_path, monkeypatch):
+@pytest.mark.parametrize('loop', ['asyncio', 'uvloop'])
+def test_concurrent_native_turns_use_their_own_nodes(tmp_path, monkeypatch, loop):
     from test_rpc_backends import SCRIPT
 
     # 模拟官方 CLI，通过原生子进程获得的代理环境发起实际 CONNECT。
@@ -204,7 +205,8 @@ conn.close()
                     assert response.json()['output'][0]['content'][0]['text'] == 'Done'
             assert sorted(observations) == [('agy', b'agy.invalid:443'), ('codex', b'codex.invalid:443')]
             assert not app.state.sessions and os.environ['NO_PROXY'] == '*'
-    asyncio.run(run())
+    runner = asyncio if loop == 'asyncio' else pytest.importorskip('uvloop')
+    runner.run(run())
 
 
 def test_random_pool_selection_and_fingerprint_environment(tmp_path, monkeypatch):
@@ -214,9 +216,9 @@ def test_random_pool_selection_and_fingerprint_environment(tmp_path, monkeypatch
 
     store = Store(tmp_path)
     enable_network_plugin(store)
-    east, west = store.import_nodes(nodes.parse_nodes(SAMPLE))
-    pool = store.add_account('pool', 'codex', egress_mode='random')
-    sticky = store.add_account('sticky', 'claude', node_id=east['id'])
+    east, _ = store.import_nodes(nodes.parse_nodes(SAMPLE))
+    store.add_account('pool', 'codex', egress_mode='random')
+    store.add_account('sticky', 'claude', node_id=east['id'])
     store.route('random-alias', 'pool', 'model')
     store.route('sticky-alias', 'sticky', 'model')
 
@@ -235,8 +237,8 @@ def test_random_pool_selection_and_fingerprint_environment(tmp_path, monkeypatch
     seen = {nodes.candidate_nodes(target.account)[0] for _ in range(12)}
     assert seen == {east_config, west_config}
 
-    regional = store.import_nodes([{'type': 'http', 'name': 'JP node', 'server': 'jp.invalid', 'port': 443},
-                                   {'type': 'http', 'name': 'US node', 'server': 'us.invalid', 'port': 443}])
+    store.import_nodes([{'type': 'http', 'name': 'JP node', 'server': 'jp.invalid', 'port': 443},
+                        {'type': 'http', 'name': 'US node', 'server': 'us.invalid', 'port': 443}])
     directory = tmp_path / 'global-pool'
     directory.mkdir()
     store.add_account('global-pool', 'claude', str(directory), egress_mode='random')
@@ -281,6 +283,36 @@ def test_random_pool_selection_and_fingerprint_environment(tmp_path, monkeypatch
 
     asyncio.run(run())
     assert probes
+
+
+def test_cancelled_probe_closes_node_before_returning(monkeypatch):
+    import contextlib
+    from types import SimpleNamespace
+
+    closed = []
+
+    @contextlib.asynccontextmanager
+    async def start(binary, config):
+        try:
+            yield {'HTTPS_PROXY': 'http://127.0.0.1:1'}
+        finally:
+            closed.append(config)
+
+    async def cancel(*args):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(nodes, '_binary', lambda: 'mihomo')
+    monkeypatch.setattr(nodes, '_start_node_proxy', start)
+    monkeypatch.setattr(asyncio, 'to_thread', cancel)
+
+    async def run():
+        account = SimpleNamespace(id='fixture', egress_mode='random', node_pool=('only',))
+        with pytest.raises(asyncio.CancelledError):
+            async with nodes.node_environment(account):
+                pytest.fail('A cancelled probe cannot admit a native session')
+        assert closed == ['only']
+
+    asyncio.run(run())
 
 
 def test_egress_mode_management_api(tmp_path, monkeypatch):
