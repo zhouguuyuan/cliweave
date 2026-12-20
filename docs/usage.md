@@ -132,6 +132,10 @@ The new host adapter accepts only `claude-official` / `codex-official`. The agy 
 
 Publish through the instance's established `orchestra publish` process, not by overwriting running configuration. Default `orchestra super` connects the frontend to the full Super pool; explicit `--target`/`--channel` remains a single-target entry point. Without the switch enabled, CLI-only targets must not be presented as available HTTP models.
 
+### Native Codex built-in tools
+
+Each relay app-server process disables native actions the caller cannot dispatch, through process-level `-c` overrides only. Host CLI settings are not changed. Some bundled models select native multi-agent v2 in their metadata, which overrides the `features.multi_agent*` flags, so the relay also sets `agents.enabled=false` and `features.sleep_tool=false`. With Codex 0.162.1 and `gpt-6-astra`, this removes the `collaboration` sub-agent tools, the `clock.sleep` tool and the multi-agent role prompts, shrinking the first request on a local mock provider from 24,658 to 15,800 bytes. Model instructions, permission instructions and caller tools are unchanged.
+
 ### Load long Codex tool descriptions on demand
 
 For Messages clients that implement [ToolSearch](https://code.claude.com/docs/en/agent-sdk/tool-search), send the full catalog on every request. With `tool_choice: {"type":"auto"}` (the default), provide a non-deferred client tool named `ToolSearch` whose schema has a string `query` property. Mark infrequently used tools with `"defer_loading": true`. Keep tools with essential up-front instructions non-deferred. The client must return structured references such as `{"type":"tool_reference","tool_name":"Read"}` in a successful `tool_result`, not JSON inside a text block.

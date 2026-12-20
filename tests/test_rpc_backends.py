@@ -55,7 +55,8 @@ for line in sys.stdin:
   if mode=='catalog':
    settings=dict(arg.split('=',1) for arg in sys.argv[3:])
    for key in ('skills.include_instructions','features.goals','tools.experimental_request_user_input.enabled',
-               'tools.update_plan.enabled','sandbox_workspace_write.network_access'):
+               'tools.update_plan.enabled','sandbox_workspace_write.network_access',
+               'agents.enabled','features.sleep_tool','features.multi_agent_v2'):
     assert settings[key]=='false'
    assert 'features.hooks' not in settings and 'include_permissions_instructions' not in settings
    tools={t['name']:t for t in p['dynamicTools']}

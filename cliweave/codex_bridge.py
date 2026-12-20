@@ -142,7 +142,9 @@ class CodexBridgeSession(RPCBridgeSession):
                 # Do not advertise host skills or native actions the caller cannot dispatch.
                 "skills.include_instructions": False, "features.goals": False,
                 "tools.experimental_request_user_input.enabled": False, "tools.update_plan.enabled": False,
-                "features.multi_agent": False,
+                # Models whose metadata selects multi-agent v2 ignore the feature flags; only
+                # agents.enabled=false overrides them and drops native sub-agent tools and prompts.
+                "features.multi_agent": False, "agents.enabled": False, "features.sleep_tool": False,
                 "features.multi_agent_v2": False, "features.js_repl": False,
                 "features.code_mode": False, "features.web_search": False,
                 "web_search": "disabled", "apps._default.enabled": False,
