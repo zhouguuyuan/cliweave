@@ -26,6 +26,48 @@ def visible_items(items):
             yield {"role": "assistant", "content": [{"type": "output_text", "text": block["text"]} for block in summary]}
 
 
+def _blank_message(item):
+    # 只识别空文本消息。空工具结果有实际含义，其他格式交给协议解码器校验。
+    if (not isinstance(item, dict) or item.get("type", "message") != "message"
+            or item.get("role") not in ("user", "assistant", "developer", "system")
+            or item.get("role") == "assistant" and item.get("tool_calls")):
+        return False
+    content = item.get("content", "")
+    if isinstance(content, str):
+        return not content.strip()
+    return isinstance(content, list) and all(
+        isinstance(block, dict) and block.get("type") in ("text", "input_text", "output_text")
+        and isinstance(block.get("text"), str) and not block["text"].strip() for block in content)
+
+
+def _fields(value, *keys):
+    return {key: value[key] for key in keys if key in value}
+
+
+def _snapshot_item(item):
+    """仅保留重建可见历史需要的协议字段；不递归改写调用方的工具参数。"""
+    kind = item.get("type", "message")
+    if kind in ("function_call", "custom_tool_call"):
+        payload = "arguments" if kind == "function_call" else "input"
+        return _fields(item, "type", "id", "status", "call_id", "name", "namespace", payload)
+    if kind in ("function_call_output", "custom_tool_call_output"):
+        field = "output"
+        saved = _fields(item, "type", "id", "status", "call_id", "is_error", field)
+    else:
+        field = "content"
+        saved = _fields(item, "type", "id", "role", field)
+        if item.get("role") == "tool":
+            saved.update(_fields(item, "tool_call_id", "is_error", "status"))
+        elif item.get("role") == "assistant" and item.get("tool_calls"):
+            saved["tool_calls"] = [{**_fields(call, "id", "type"),
+                                    "function": _fields(call["function"], "name", "arguments")}
+                                   for call in item["tool_calls"]]
+    if isinstance(saved.get(field), list):
+        saved[field] = [_fields(block, "type", "image_url") if block.get("type") in ("input_image", "image_url")
+                        else _fields(block, "type", "text") for block in saved[field]]
+    return saved
+
+
 @dataclass(frozen=True, slots=True)
 class _Segment:
     data: bytes
@@ -80,7 +122,7 @@ class ResponseHistory:
         if not isinstance(inputs, list):
             raise HistoryError("input must be text or ordered items")
         # 不能让旧消息替空请求通过非空校验。先验证新增项，再展开已授权的历史。
-        if body.get("input") == "" or next(visible_items(inputs), None) is None:
+        if all(_blank_message(item) for item in visible_items(inputs)):
             raise HistoryError("Continuation requires new visible input or a completed tool result")
         segments = row["segments"]
         history = segments[0].decode()
@@ -94,7 +136,8 @@ class ResponseHistory:
         """只编码本轮可见输入与输出；不可变前缀由 restore 提供，不来自请求字段。"""
         if body.get("store") is not True or response.get("status") not in {"completed", "incomplete"}:
             return
-        items = list(visible_items(self.items(body.get("input", []))))
+        incoming = body.get("input", [])
+        items = self.items(incoming) if isinstance(incoming, str) else [_snapshot_item(item) for item in visible_items(incoming)]
         items.extend(response["output"])
         if not items:
             return

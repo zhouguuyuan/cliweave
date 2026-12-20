@@ -23,6 +23,34 @@ def test_namespaced_tool_ids_names_and_raw_input_roundtrip(kind):
         assert restored["arguments"] == '{"path": "test"}'
 
 
+@pytest.mark.parametrize("kind", ["function", "custom"])
+@pytest.mark.parametrize("namespace", [None, "files"])
+def test_forced_tool_choice_binds_type_name_and_namespace(kind, namespace):
+    tool = {"type": kind, "name": "read"}
+    declaration = {"type": "namespace", "name": namespace, "tools": [tool]} if namespace else tool
+    choice = {**tool, "namespace": namespace} if namespace else tool
+    request = {"input": "x", "tools": [declaration]}
+    body, _ = normalize({**request, "tool_choice": choice}, "responses")
+    assert body["tool_choice"] == {"type": "tool", "name": "files/read" if namespace else "read"}
+    for invalid in ({**choice, "type": "custom" if kind == "function" else "function"},
+                    {**choice, "type": "web_search"}, {**choice, "name": "other"},
+                    {"name": "read"}, {**choice, "function": {"name": "read"}},
+                    {**tool, "name": "files/read"}, {**choice, "namespace": "other"}):
+        with pytest.raises(ProtocolError):
+            normalize({**request, "tool_choice": invalid}, "responses")
+
+
+def test_chat_choice_uses_only_nested_function_identity():
+    tool = {"type": "function", "function": {"name": "read"}}
+    request = {"messages": [{"role": "user", "content": "x"}], "tools": [tool]}
+    assert normalize({**request, "tool_choice": tool}, "chat")[0]["tool_choice"] == {"type": "tool", "name": "read"}
+    for invalid in ({**tool, "type": "custom"}, {**tool, "name": "other"}, {"type": "function", "name": "read"}):
+        with pytest.raises(ProtocolError):
+            normalize({**request, "tool_choice": invalid}, "chat")
+    with pytest.raises(ProtocolError):
+        normalize({**request, "tools": [{**tool, "type": "custom"}]}, "chat")
+
+
 def test_lite_prefix_matches_classic_namespace_and_keeps_caller_rules():
     tool = {"type": "namespace", "name": "functions", "tools": [{"type": "function", "name": "wait", "strict": False}]}
     prefix = {"type": "additional_tools", "role": "developer", "id": "at_1", "tools": [tool]}

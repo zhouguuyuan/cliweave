@@ -101,7 +101,11 @@ def test_continuation_without_new_input_never_replays_history(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(gateway), base_url="http://127.0.0.1") as c:
             first = await c.post("/v1/responses", json={"model": "m", "input": "first", "store": True})
             ref = {"previous_response_id": first.json()["id"]}
-            for change in ({}, {"input": []}, {"input": ""},
+            for change in ({}, {"input": []}, {"input": ""}, {"input": " \r\n\t"},
+                           {"input": [{"role": "user"}]}, {"input": [{"role": "user", "content": []}]},
+                           {"input": [{"role": "developer", "content": ""}, {"role": "user", "content": [
+                               {"type": "input_text", "text": ""}, {"type": "text", "text": "　"}]}]},
+                           {"input": [{"type": "reasoning", "summary": [{"type": "summary_text", "text": " "}]}]},
                            {"input": [{"type": "reasoning", "summary": [], "encrypted_content": "opaque"}]},
                            {"input": [{"type": "additional_tools", "role": "developer", "tools": []}]},
                            {"input": "new", "previous_response_id": False, "model": "m"}):
@@ -110,6 +114,48 @@ def test_continuation_without_new_input_never_replays_history(app):
             assert len(capture.bodies) == 1
             assert (await c.post("/v1/responses", json={**ref, "input": "new"})).status_code == 200
     asyncio.run(run())
+
+
+def test_snapshots_exclude_envelope_extras_but_keep_visible_payloads(app):
+    gateway, capture = app
+    cache = gateway.state.response_history
+    cache.max_bytes = 2048
+    private = "opaque-sentinel" * 2048
+    text = "  signature and encrypted_content are caller text  "
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(gateway), base_url="http://127.0.0.1") as c:
+            first = await c.post("/v1/responses", json={"model": "m", "store": True, "input": [
+                {"role": "developer", "content": "keep project rules", "provider_state": private},
+                {"role": "user", "encrypted_content": private, "content": [
+                    {"type": "input_text", "text": text, "signature": private}]}]})
+            assert first.json()["store"] is True
+            follow = {"previous_response_id": first.json()["id"], "input": [
+                {"role": "user", "content": ""}, {"role": "user", "content": "  next  "}]}
+            assert private not in json.dumps(cache.expand(follow, None))
+            assert (await c.post("/v1/responses", json=follow)).status_code == 200
+            restored = capture.bodies[-1]["messages"]
+            assert restored[:2] == capture.bodies[0]["messages"]
+            assert restored[1]["content"][0]["text"] == text
+            assert restored[-1]["content"] == "  next  "
+    asyncio.run(run())
+
+
+def test_history_tool_envelopes_keep_arguments_not_provider_extras():
+    cache = ResponseHistory()
+    args = '{"signature":"user data", "encrypted_content":"payload"}'
+    items = [
+        {"type": "function_call", "call_id": "a", "name": "read", "namespace": "files", "arguments": args},
+        {"type": "function_call_output", "call_id": "a", "output": [{"type": "input_text", "text": "failed"}], "is_error": True},
+        {"type": "custom_tool_call", "call_id": "b", "name": "patch", "input": " raw text "},
+        {"type": "custom_tool_call_output", "call_id": "b", "output": ""},
+        {"role": "assistant", "tool_calls": [{"type": "function", "id": "c", "function": {"name": "read", "arguments": args}}]},
+        {"role": "tool", "tool_call_id": "c", "content": "ok"}]
+    incoming = [{**item, "signature": "ignored"} for item in items]
+    incoming[1]["output"] = [{**items[1]["output"][0], "encrypted_content": "ignored"}]
+    incoming[4]["tool_calls"] = [{**items[4]["tool_calls"][0], "signature": "ignored"}]
+    assert cache.save({"store": True, "model": "m", "input": incoming}, {"id": "one", "status": "completed", "output": []}, None)
+    assert cache.expand({"previous_response_id": "one", "input": "next"}, None)["input"][:-1] == items
 
 
 def test_stored_branches_share_bytes_not_controls_or_mutable_history(app):
@@ -202,7 +248,8 @@ def test_response_history_body_owner_matches_execution_scope(app, identity):
     asyncio.run(run())
 
 
-def test_response_history_tool_and_stream_continuation(app):
+@pytest.mark.parametrize("output", ["tool result", "", []])
+def test_response_history_tool_and_stream_continuation(app, output):
     gateway, capture = app
     async def run():
         FakeSession.mode = "tool"
@@ -213,7 +260,7 @@ def test_response_history_tool_and_stream_continuation(app):
             result = rows[-1]["response"]
             assert result["store"] is True
             second = await c.post("/v1/responses", json={"previous_response_id": result["id"], "tools": [tool], "input": [
-                {"type": "function_call_output", "call_id": result["output"][0]["call_id"], "output": "tool result"}]})
+                {"type": "function_call_output", "call_id": result["output"][0]["call_id"], "output": output}]})
             assert second.status_code == 200, second.text
             assert len(capture.instances) == 1 and capture.instances[0].sent[0]["id"] == "toolu_cw_synthetic"
     asyncio.run(run())
