@@ -254,6 +254,29 @@ def test_codex_repeated_references_keep_originals_and_refresh_after_compaction()
     asyncio.run(run())
 
 
+def test_codex_caller_search_shares_only_identical_descriptions():
+    async def run():
+        import json
+
+        search, first, other, last, unrequested, *_ = search_catalog()
+        shared = 'shared instructions\n' * 1000
+        for tool in (first, last, unrequested):
+            tool['description'] = shared
+        other['description'] = shared + ' '
+        session = CodexBridgeSession(SimpleNamespace(model='fixture'))
+        session._configure_tools({'tools': [search, first, other, last, unrequested]})
+        session._dynamic_tools([])
+        refs = [{'type': 'tool_reference', 'tool_name': t['name']} for t in (last, other, first)]
+        waiter = asyncio.get_running_loop().create_future()
+        session._waiters['pending'] = waiter
+        await session.send({'id': 'pending', 'content': refs})
+        blocks = [json.loads(b['text']) for b in (await waiter)['content']]
+        assert blocks == [*refs, {'tool_names': [last['name'], first['name']], 'description': shared},
+                          {'tool_name': other['name'], 'description': shared + ' '}]
+        await session.close()
+    asyncio.run(run())
+
+
 def test_codex_caller_search_delivers_only_referenced_descriptions(backend, monkeypatch, tmp_path):
     from test_server import client
 

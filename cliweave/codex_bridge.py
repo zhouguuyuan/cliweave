@@ -23,6 +23,16 @@ def _references(content):
                     yield name
 
 
+def _reference_details(names, descriptions):
+    # Keep the first occurrence order and never infer membership from unrequested tools.
+    groups = {}
+    for name in names:
+        groups.setdefault(descriptions[name], []).append(name)
+    for description, tools in groups.items():
+        target = {"tool_name": tools[0]} if len(tools) == 1 else {"tool_names": tools}
+        yield {"type": "text", "text": prompt_json({**target, "description": description})}
+
+
 class CodexBridgeSession(RPCBridgeSession):
     prefixes = None
     codex_turn_usage = None
@@ -63,9 +73,7 @@ class CodexBridgeSession(RPCBridgeSession):
                     and all(block.keys() == {"type", "tool_name"} for block in content)):
                 batch = names
             if names and (batch is None or batch != self._last_reference_batch):
-                details = [{"type": "text", "text": prompt_json({"tool_name": name, "description": descriptions[name]})}
-                           for name in names]
-                command = {**command, "content": [*content, *details]}
+                command = {**command, "content": [*content, *_reference_details(names, descriptions)]}
         await super().send(command)
         self._last_reference_batch = batch
 
