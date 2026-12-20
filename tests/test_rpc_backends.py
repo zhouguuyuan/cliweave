@@ -98,7 +98,7 @@ for line in sys.stdin:
    done()
   elif mode=='catalog':
    index,history=p['input']
-   assert json.loads(index['text'])=={'tool_search':tools['cw_ToolSearch'],'deferred_tools':sorted('T'+str(j) for j in range(80))}
+   assert json.loads(index['text'])=={'tools':[tools['cw_ToolSearch']],'deferred_tools':sorted('T'+str(j) for j in range(80))}
    assert json.loads(history['text'])['messages'][-1]['role']=='user'
    send({'id':'search','method':'item/tool/call','params':{'tool':'cw_ToolSearch','arguments':{'query':'select:T7'}}})
   elif mode=='parallel':
@@ -216,7 +216,7 @@ def test_codex_catalog_preserves_constraints_and_loaded_tools():
         assert session._dynamic_tools([]) == [{'type': 'function', **t} for t in session._native_tools()]
 
 
-def test_codex_code_mode_index_requires_an_entirely_deferred_catalog():
+def test_codex_code_mode_index_preserves_upfront_tools_within_hint_budget():
     import json
 
     session = CodexBridgeSession(SimpleNamespace(model='fixture'))
@@ -241,6 +241,17 @@ def test_codex_code_mode_index_requires_an_entirely_deferred_catalog():
     prior = [{'role': 'user', 'content': [{'type': 'tool_result', 'content': [
         {'type': 'tool_reference', 'tool_name': 'T1'}]}]}]
     assert index([search, *tools], prior) is None
+    # A short tool, a previously loaded tool and a mandatory tool must stay complete.
+    tools[0]['description'] = 'brief'
+    tools[1]['description'] = 'retrieved ' * 10
+    tools[2].update(name='always-on', defer_loading=False, description='Keep me visible')
+    result = index([search, *tools], prior)
+    assert result is not None and result == index([*reversed(tools), search], prior)
+    mixed = json.loads(result)
+    session._configure_tools({'tools': [search, *tools[:3]]})
+    assert mixed['tools'] == [{'type': 'function', **t} for t in session._native_tools()]
+    assert mixed['deferred_tools'] == sorted(t['name'] for t in tools[3:])
+    search, *tools = search_catalog()
     tools[0]['name'] = 'encoded-name'
     result = index([search, *tools])
     assert result == index([*reversed(tools), search])

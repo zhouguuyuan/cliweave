@@ -68,20 +68,28 @@ class CodexBridgeSession(RPCBridgeSession):
         return tools
 
     def _code_mode_index(self, tools):
-        # Strict Code Mode defers the entire dynamic catalog, including ToolSearch.
-        # Never hide a preloaded tool. Keep the search contract in caller input, not policy.
+        # Strict Code Mode defers the entire catalog. Keep every upfront declaration
+        # (including ToolSearch and imported references) in caller input, not policy.
         names = self._deferred_descriptions
-        if not names or len(names) != len(tools) - 1:
+        if not names:
             return None
-        search = next(tool for tool in tools if tool["name"] == wire_name("ToolSearch"))
-        index = prompt_json({"tool_search": search, "deferred_tools": list(names)})
-        # Direct models still see every schema. Pay for the index out of repeated hint bytes alone.
-        overhead = len(prompt_json({"type": "input_text", "text": index}).encode()) + len(prompt_json(_INDEX_GUIDE))
-        if overhead >= len(names) * (len(_SEARCH_HINT) - len(_INDEX_HINT)):
-            return None
+        upfront, deferred = [], []
         for tool in tools:
-            if tool is not search:
-                tool["description"] = self._names[tool["name"]]["name"] + _INDEX_HINT
+            name = self._names[tool["name"]]["name"]
+            if name in names:
+                deferred.append((tool, name))
+            else:
+                upfront.append(tool)
+        # Direct models still see every schema. Pay for the index out of repeated hint bytes alone.
+        budget = len(names) * (len(_SEARCH_HINT) - len(_INDEX_HINT))
+        if sum(len(tool["description"]) for tool in upfront) >= budget:
+            return None
+        index = prompt_json({"tools": upfront, "deferred_tools": list(names)})
+        overhead = len(prompt_json({"type": "input_text", "text": index}).encode()) + len(prompt_json(_INDEX_GUIDE))
+        if overhead >= budget:
+            return None
+        for tool, name in deferred:
+            tool["description"] = name + _INDEX_HINT
         return index
 
     async def send(self, command):
