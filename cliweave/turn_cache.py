@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass, field
 
 from .agent_ir import stable_json
 from .bridge import prompt_json, prompt_messages
@@ -55,6 +56,16 @@ class CodexTurnUsage:
             row['input_tokens'] += total
             row['cached_input_tokens'] += cached
             row['output_tokens'] += output
+
+
+@dataclass(frozen=True)
+class IdleThreadKey:
+    owner: tuple
+    history: bytes | None
+    limits: tuple
+    # Compare the validated mappings exactly, without serializing a large catalog again.
+    choice: dict = field(hash=False, repr=False)
+    catalog: dict = field(hash=False, repr=False)
 
 
 class TurnPrefix:

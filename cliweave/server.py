@@ -34,7 +34,7 @@ from .bridge import (
 )
 from .codex_prefix import CodexPrefixes, permitted_project
 from .protocols import call_identity, coalesce_messages, frontend_identity, frontend_session
-from .turn_cache import TurnPrefix
+from .turn_cache import IdleThreadKey, TurnPrefix
 from .turn_stream import Ping, Stop, Text, ToolCall, TurnStream
 
 
@@ -418,6 +418,10 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             if session_id and session_id.strip():
                 owner = (scope, session_id, body.get("metadata", {}).get("user_id"),
                          request.headers.get("x-claude-code-session-id"), prefix_project)
+
+        def thread_key(history):
+            return IdleThreadKey(owner, history, controls[2:], choice, catalog)
+
         prefix = None
         reused = False
         discard = None
@@ -465,17 +469,14 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                     factory = AgyBridgeSession
             if owner and target.account.provider == "codex" and hasattr(factory, "next_turn"):
                 prefix = TurnPrefix(body, controls[0])
-                # 同一前端会话可交错处理多条历史；只领取当前可见前缀对应的线程。
-                idle_key = (owner, prefix.prior)
+                idle_key = thread_key(prefix.prior)
                 if previous is None and not ids and idle_key in idle and prefix.user_turn():
                     candidate = evict(idle_key)
                     if (candidate.target == target
                             and candidate.target.account.node_config == target.account.node_config
                             and candidate.target.account.egress_mode == target.account.egress_mode
                             and candidate.target.account.node_pool == target.account.node_pool
-                            and candidate.http_controls[0] == controls[0] and candidate.http_controls[2:] == controls[2:]
-                            and candidate.choice == choice and candidate.http_catalog == catalog
-                            and candidate.reusable()):
+                            and candidate.http_controls[0] == controls[0] and candidate.reusable()):
                         reused = True
                     else:
                         discard = candidate
@@ -581,7 +582,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                             keep = (prefix is not None and bool(answer) and event.get("status") == "success"
                                     and event.get("stop_reason") == "end_turn" and session.reusable())
                             if keep:
-                                idle_key = (owner, prefix.answered(answer, event).digest())
+                                idle_key = thread_key(prefix.answered(answer, event).digest())
                                 keep = idle_key not in idle
                             if not keep:
                                 await session.wait_runner(5)

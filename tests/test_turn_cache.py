@@ -45,7 +45,7 @@ for line in sys.stdin:
         if "pause" in text:
             import time
             time.sleep(0.1)
-        if tools and n == 1:
+        if tools and n == 1 and 'text-only' not in text:
             args = {"query":{"a":1,"b":[2,3]}} if "nested-call" in text else {}
             emit(id="tool", method="item/tool/call", params={"tool":"cw_T","arguments":args})
             continue
@@ -320,6 +320,33 @@ def test_interleaved_histories_keep_their_own_native_threads(gateway):
             assert [r[0] for r in rows] == [rows[0][0], rows[1][0]] * 3
             assert max(r[2] for r in rows[2:]) < 300
             print("interleaved turn/start bytes:", [r[2] for r in rows])
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('variant', ['effort', 'limit', 'choice', 'schema'])
+def test_identical_history_keeps_distinct_thread_variants(gateway, variant):
+    async def run():
+        async with gateway(max_sessions=2) as (c, app, sizes):
+            def tools(value):
+                return [{'name': 'T', 'input_schema': {'type': 'object', 'properties': {'v': {'const': value}}}}]
+
+            original = {'model': 'm', 'max_tokens': 200, 'tools': tools(True)}
+            changed = {**original, **{
+                'effort': {'output_config': {'effort': 'high'}}, 'limit': {'max_tokens': 400},
+                'choice': {'tool_choice': {'type': 'none'}}, 'schema': {'tools': tools(1)},
+            }[variant]}
+            history = [{'role': 'user', 'content': 'text-only ' + 'LONG' * 25000}]
+            for step in range(3):
+                for body in (original, changed):
+                    r = await c.post('/v1/messages', json={**body, 'messages': history})
+                    assert r.status_code == 200 and r.json()['content'][0]['text'] == 'previous-output'
+                    assert r.headers['x-cliweave-thread'] == ('reused' if step else 'fresh')
+                assert len(app.state.idle_threads) == 2
+                history.extend([{'role': 'assistant', 'content': 'previous-output'}, {'role': 'user', 'content': 'next'}])
+            rows = sizes()
+            assert rows[0][0] != rows[1][0]
+            assert [pid for pid, _, _ in rows] == [rows[0][0], rows[1][0]] * 3
+            assert max(size for _, _, size in rows[2:]) < 300
     asyncio.run(run())
 
 
