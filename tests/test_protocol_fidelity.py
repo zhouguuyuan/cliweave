@@ -94,6 +94,64 @@ def test_response_history_owner_and_visible_continuation(app):
     asyncio.run(run())
 
 
+def test_continuation_without_new_input_never_replays_history(app):
+    gateway, capture = app
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(gateway), base_url="http://127.0.0.1") as c:
+            first = await c.post("/v1/responses", json={"model": "m", "input": "first", "store": True})
+            ref = {"previous_response_id": first.json()["id"]}
+            for change in ({}, {"input": []}, {"input": ""},
+                           {"input": [{"type": "reasoning", "summary": [], "encrypted_content": "opaque"}]},
+                           {"input": [{"type": "additional_tools", "role": "developer", "tools": []}]},
+                           {"input": "new", "previous_response_id": False, "model": "m"}):
+                reply = await c.post("/v1/responses", json={**ref, **change, "stream": True})
+                assert reply.status_code == 409 and reply.json()["error"]["type"] == "invalid_previous_response"
+            assert len(capture.bodies) == 1
+            assert (await c.post("/v1/responses", json={**ref, "input": "new"})).status_code == 200
+    asyncio.run(run())
+
+
+def test_stored_branches_share_bytes_not_controls_or_mutable_history(app):
+    gateway, capture = app
+    cache = gateway.state.response_history
+    cache.ttl = 120
+    cache.max_entries = 2
+    long_text = "工具🚀" * 6000
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(gateway), base_url="http://127.0.0.1") as c:
+            first = await c.post("/v1/responses", json={"model": "m", "input": long_text, "store": True, "instructions": "old"})
+            root = first.json()["id"]
+            assert first.json()["metadata"]["cliweave_history_ttl_seconds"] == "120"
+            head, = cache.entries[root]["segments"]
+            children = []
+            for name in ("left", "right"):
+                reply = await c.post("/v1/responses", json={"previous_response_id": root, "store": True, "stream": True,
+                    "input": [{"type": "reasoning", "summary": [], "encrypted_content": "not saved"},
+                              {"role": "user", "content": name}]})
+                final = [json.loads(line[6:]) for line in reply.text.splitlines() if line.startswith("data: ")][-1]["response"]
+                children.append(final["id"])
+                assert cache.entries[final["id"]]["segments"][0] is head
+                assert not capture.bodies[-1]["system"]
+            assert list(cache.entries) == children
+            logical = 0
+            for child, name in zip(children, ("left", "right")):
+                query = {"previous_response_id": child, "input": "next"}
+                stored = cache.expand(query, None)["input"][:-1]
+                assert len(stored) == 4 and stored[0]["content"] == long_text and stored[2]["content"] == name
+                logical += len(json.dumps(stored, ensure_ascii=False).encode())
+                stored[0].clear()
+            assert cache.bytes == logical
+            again = await c.post("/v1/responses", json={"previous_response_id": children[1], "input": "next", "store": True})
+            assert again.json()["store"] is True
+            assert [m["role"] for m in capture.bodies[-1]["messages"]] == ["user", "assistant", "user", "assistant", "user"]
+            cache.max_bytes = logical // 4
+            over = await c.post("/v1/responses", json={"previous_response_id": again.json()["id"], "input": "last", "store": True})
+            assert over.status_code == 200 and over.json()["store"] is False and "metadata" not in over.json()
+    asyncio.run(run())
+
+
 def test_lite_tools_are_per_turn_not_stored_history(app):
     gateway, capture = app
     def request(name):
@@ -215,7 +273,8 @@ def test_large_history_keeps_uncompressed_budget_and_owner():
     logical = len(json.dumps(ResponseHistory.items(text), ensure_ascii=False).encode())
     cache = ResponseHistory(max_bytes=logical)
     assert cache.save(body, response, "one")
-    assert len(cache.entries["a"]["history"]) < logical == cache.bytes
+    part, = cache.entries["a"]["segments"]
+    assert len(part.data) < logical == part.size == cache.bytes
     query = {"previous_response_id": "a", "input": "more"}
     with pytest.raises(HistoryError):
         cache.expand(query, "two")

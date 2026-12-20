@@ -5,6 +5,7 @@ import json
 import time
 import zlib
 from collections import OrderedDict
+from dataclasses import dataclass
 
 
 class HistoryError(ValueError):
@@ -23,6 +24,18 @@ def visible_items(items):
             raise ValueError("Invalid reasoning summary")
         if summary:
             yield {"role": "assistant", "content": [{"type": "output_text", "text": block["text"]} for block in summary]}
+
+
+@dataclass(frozen=True, slots=True)
+class _Segment:
+    data: bytes
+    size: int
+
+    def decode(self):
+        return json.loads(zlib.decompress(self.data) if len(self.data) < self.size else self.data)
+
+
+_PACK_AT = 32 * 1024
 
 
 class ResponseHistory:
@@ -54,10 +67,10 @@ class ResponseHistory:
     def restore(self, body, owner):
         self._expire()
         previous = body.get("previous_response_id")
-        if not previous:
-            return body, None
-        if not isinstance(previous, str):
-            raise HistoryError("previous_response_id must be a string")
+        if previous is None:
+            return body, None, ()
+        if not isinstance(previous, str) or not previous.strip():
+            raise HistoryError("previous_response_id must be a non-empty string")
         row = self.entries.get(previous)
         if row is None or row["owner"] != owner:
             raise HistoryError("previous_response_id expired, was not stored, or belongs to another session; recovery will not be fabricated")
@@ -66,32 +79,45 @@ class ResponseHistory:
         inputs = self.items(body.get("input", []))
         if not isinstance(inputs, list):
             raise HistoryError("input must be text or ordered items")
-        # Tool policy and instructions are not inherited; callers specify this turn’s options as in standard Responses.
-        data = row["history"]
-        history = json.loads(zlib.decompress(data) if len(data) < row["size"] else data)
+        # 不能让旧消息替空请求通过非空校验。先验证新增项，再展开已授权的历史。
+        if body.get("input") == "" or next(visible_items(inputs), None) is None:
+            raise HistoryError("Continuation requires new visible input or a completed tool result")
+        segments = row["segments"]
+        history = segments[0].decode()
+        for segment in segments[1:]:
+            history.extend(segment.decode())
         history.extend(inputs)
-        return {**body, "model": row["model"], "input": history, "previous_response_id": None}, row["target"]
+        expanded = {**body, "model": row["model"], "input": history, "previous_response_id": None}
+        return expanded, row["target"], segments
 
-    def save(self, body, response, owner, *, target=None):
+    def save(self, body, response, owner, *, target=None, prefix=()):
+        """只编码本轮可见输入与输出；不可变前缀由 restore 提供，不来自请求字段。"""
         if body.get("store") is not True or response.get("status") not in {"completed", "incomplete"}:
             return
-        # Reuse the immutable metering snapshot; do not store a mutable object tree; decode each continuation separately.
-        items = list(visible_items(self.items(body.get("input", [])))) + response["output"]
-        history = json.dumps(items, ensure_ascii=False).encode()
-        if len(history) > self.max_bytes:
+        items = list(visible_items(self.items(body.get("input", []))))
+        items.extend(response["output"])
+        if not items:
+            return
+        data = json.dumps(items, ensure_ascii=False).encode()
+        # 两个非空 JSON 数组拼接时，'][' 正好替换成 ', '。共享不减免每个快照的逻辑配额。
+        size = sum(part.size for part in prefix) + len(data)
+        if size > self.max_bytes:
             return
         self._expire()
         key = response["id"]
         if key in self.entries:
             self._drop(key)
-        # Apply capacity and eviction rules to uncompressed bytes; compression must not increase the recovery budget.
-        size = len(history)
-        if size >= 32 * 1024:
-            packed = zlib.compress(history, level=1)
-            if len(packed) < size:
-                history = packed
-        self.entries[key] = {"owner": owner, "model": body["model"], "target": target, "history": history,
-                             "size": size, "created": time.monotonic()}
+        # 把短轮次合到未压缩的末段，避免长链需要逐轮解码。已封存的段永不重压。
+        if prefix and prefix[-1].size < _PACK_AT and len(data) < _PACK_AT:
+            data = b"".join((prefix[-1].data[:-1], b", ", data[1:]))
+            prefix = prefix[:-1]
+        logical = len(data)
+        if logical >= _PACK_AT:
+            packed = zlib.compress(data, level=1)
+            if len(packed) < logical:
+                data = packed
+        self.entries[key] = {"owner": owner, "model": body["model"], "target": target,
+                             "segments": (*prefix, _Segment(data, logical)), "size": size, "created": time.monotonic()}
         self.bytes += size
         while len(self.entries) > self.max_entries or self.bytes > self.max_bytes:
             self._drop(next(iter(self.entries)))
