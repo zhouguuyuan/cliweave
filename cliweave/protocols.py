@@ -167,6 +167,16 @@ def normalize(body, protocol):
     return _normalize(body, protocol)
 
 
+def _tool_identity(kind, name, namespace):
+    if not isinstance(name, str) or not name:
+        raise ProtocolError("A non-empty tool name is required")
+    if namespace is None:
+        return name, kind
+    if not isinstance(namespace, str) or not namespace:
+        raise ProtocolError("Invalid tool namespace")
+    return namespace + "/" + name, {"type": kind, "namespace": namespace, "name": name}
+
+
 def _normalize(body, protocol):
     if not isinstance(body, dict):
         raise ProtocolError("Request must be a JSON object")
@@ -211,14 +221,16 @@ def _normalize(body, protocol):
             raise ProtocolError("Invalid tool definition")
         kind = tool.get("type", "function")
         spec = tool.get("function", {}) if protocol == "chat" else tool
-        if kind not in {"function", "custom"} or not isinstance(spec, dict) or not isinstance(spec.get("name"), str):
+        if protocol == "chat" and kind != "function":
+            raise ProtocolError("Chat supports only function tools")
+        if kind not in ("function", "custom") or not isinstance(spec, dict):
             raise ProtocolError("Only function/custom client tools are supported; namespace/server tools require explicit adaptation")
         if spec.get("strict") is not None and (type(spec["strict"]) is not bool or spec["strict"]):
             raise ProtocolError("Native strict tool generation guarantees are unsupported; post-hoc validation is not a substitute")
-        name = namespace + "/" + spec["name"] if namespace else spec["name"]
+        name, identity = _tool_identity(kind, spec.get("name"), namespace)
         if name in mapping:
             raise ProtocolError("Duplicate or ambiguous tool name; no tools registered")
-        mapping[name] = {"type": kind, "namespace": namespace, "name": spec["name"]} if namespace else kind
+        mapping[name] = identity
         schema = ({"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"], "additionalProperties": False}
                   if kind == "custom" else spec.get("parameters", {"type": "object", "properties": {}}))
         description = spec.get("description", "")
@@ -233,15 +245,19 @@ def _normalize(body, protocol):
             raise ProtocolError("tool_choice is invalid")
         result["tool_choice"] = {"type": "any" if choice == "required" else choice}
     elif isinstance(choice, dict):
-        spec = choice.get("function", choice)
-        name = spec.get("name")
-        namespace = spec.get("namespace")
-        if namespace:
-            name = namespace + "/" + name
-        metadata = mapping.get(name)
-        if (metadata.get("namespace") if isinstance(metadata, dict) else None) != namespace:
-            raise ProtocolError("Tool choice does not match the declared namespace")
-        result["tool_choice"] = {"type": "tool", "name": name}
+        if protocol == "chat":
+            spec = choice.get("function")
+            if (choice.keys() != {"type", "function"} or choice["type"] != "function"
+                    or not isinstance(spec, dict) or spec.keys() != {"name"}):
+                raise ProtocolError("Chat tool_choice requires a named function")
+        else:
+            if choice.keys() - {"type", "name", "namespace"}:
+                raise ProtocolError("Responses tool_choice requires a top-level tool name")
+            spec = choice
+        key, identity = _tool_identity(choice.get("type"), spec.get("name"), spec.get("namespace"))
+        if choice.get("type") not in ("function", "custom") or mapping.get(key) != identity:
+            raise ProtocolError("tool_choice must match the declared tool type, namespace and name")
+        result["tool_choice"] = {"type": "tool", "name": key}
     else:
         raise ProtocolError("tool_choice is invalid")
     system = []
@@ -268,11 +284,9 @@ def _normalize(body, protocol):
                 raise ProtocolError("Only completed client tool calls and outputs can be continued")
         if kind in {"function_call", "custom_tool_call"}:
             args = {"input": item.get("input")} if kind == "custom_tool_call" else parse_arguments(item.get("arguments"))
-            tool_name = item.get("name")
-            if item.get("namespace"):
-                tool_name = item["namespace"] + "/" + tool_name
+            tool_name, _ = _tool_identity(kind, item.get("name"), item.get("namespace"))
             result["messages"].append({"role": "assistant", "content": [{"type": "tool_use", "id": item.get("call_id"), "name": tool_name, "input": args}]})
-        elif kind in {"function_call_output", "custom_tool_call_output"} or role == "tool":
+        elif kind in {"function_call_output", "custom_tool_call_output"} or (kind == "message" and role == "tool"):
             chat_result = kind == "message" and role == "tool"
             output = item.get("content" if chat_result else "output")
             call_id = item.get("tool_call_id" if chat_result else "call_id")
