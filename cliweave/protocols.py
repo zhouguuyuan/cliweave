@@ -608,12 +608,19 @@ def install_protocols(app, execute, request_error):
             raw.extend(chunk)
         try:
             body = json.loads(raw)
+            del raw
             if not isinstance(body, dict):
                 raise ProtocolError("Request must be a JSON object")
             owner = frontend_identity(request.headers, body)
-            required = None
+            required, prefix, turn = None, (), None
             if protocol == "responses":
-                body, required = history.restore(_responses_envelope(body), owner)
+                incoming = _responses_envelope(body)
+                body, required, prefix = history.restore(incoming, owner)
+                if incoming.get("store") is True:
+                    turn = {"model": body.get("model"), "store": True, "input": incoming.get("input", [])}
+                else:
+                    prefix = ()
+                del incoming
             normalized, custom = _normalize(body, protocol)
             cache_key = body.get("prompt_cache_key")
             if cache_key is not None:
@@ -629,19 +636,21 @@ def install_protocols(app, execute, request_error):
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             raise request_error(400, "invalid_request_error", str(exc) if isinstance(exc, ProtocolError) else "Invalid protocol request format") from exc
         base = response_base(normalized["model"], normalized.get("parallel_tool_calls", True))
-        base["store"] = protocol == "responses" and body.get("store") is True
+        base["store"] = turn is not None
         # Account binding stays process-local and is never accepted from request bodies or client headers.
         implicit_limit = not any(key in body for key in ("max_output_tokens", "max_completion_tokens", "max_tokens"))
+        include_usage = body.get("stream_options", {}).get("include_usage", False)
+        del body
         response, target = await execute(request, normalized, required=required, implicit_limit=implicit_limit,
                                          cache_key=cache_key, frontend=protocol)
         def completed(output):
-            output["store"] = bool(history.save(body, output, owner, target=target))
-            if body.get("store") is True:
-                output["metadata"] = {"cliweave_history": "memory-visible-only", "cliweave_history_ttl_seconds": "900"}
+            if turn is not None:
+                output["store"] = bool(history.save(turn, output, owner, target=target, prefix=prefix))
+                if output["store"]:
+                    output["metadata"] = {"cliweave_history": "memory-visible-only", "cliweave_history_ttl_seconds": str(history.ttl)}
         if isinstance(response, TurnStream):
             return StreamingResponse(translate_stream(response, protocol, normalized["model"], custom, base=base,
-                on_complete=completed if protocol == "responses" else None,
-                include_usage=body.get("stream_options", {}).get("include_usage", False)),
+                on_complete=completed if turn is not None else None, include_usage=include_usage),
                 media_type="text/event-stream", headers=dict(response.headers))
         payload, headers = response
         output = finish_response(base, payload, custom) if protocol == "responses" else finish_chat(payload)
