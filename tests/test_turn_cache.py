@@ -46,7 +46,8 @@ for line in sys.stdin:
             import time
             time.sleep(0.1)
         if tools and n == 1:
-            emit(id="tool", method="item/tool/call", params={"tool":"cw_T","arguments":{}})
+            args = {"query":{"a":1,"b":[2,3]}} if "nested-call" in text else {}
+            emit(id="tool", method="item/tool/call", params={"tool":"cw_T","arguments":args})
             continue
     if method != "turn/start" and row.get("id") != "tool":
         emit(id=row["id"], result=result)
@@ -117,6 +118,48 @@ def test_long_tool_chain_then_text_turn_and_stream(gateway):
             assert report['reused/full'] == {'completed': 2, 'measured': 2, 'input_tokens': 200,
                 'cached_input_tokens': 180, 'output_tokens': 6, 'tool_calls': 0, 'search_calls': 0}
             print("turn/start bytes:", [row[2] for row in rows])
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', [
+    'result_only', 'reordered', 'edited_result', 'edited_array', 'edited_type', 'edited_history', 'opt_out', 'partial',
+])
+def test_tool_result_preserves_only_matching_history(gateway, case):
+    async def run():
+        async with gateway() as (c, app, sizes):
+            history = [{'role': 'user', 'content': 'nested-call ' + 'LONG' * 25000}]
+            body = {'model': 'm', 'max_tokens': 200, 'tools': [{'name': 'T', 'input_schema': {'type': 'object'}}]}
+            first = await c.post('/v1/messages', json={**body, 'messages': history})
+            call, = first.json()['content']
+            result = {'type': 'tool_result', 'tool_use_id': call['id'], 'content': 'answer'}
+            history.extend([{'role': 'assistant', 'content': [call]}, {'role': 'user', 'content': [result]}])
+            sent = history[-1:]
+            if case == 'reordered':
+                call['input']['query'] = {'b': [2, 3], 'a': 1}
+                sent = history
+            elif case == 'partial':
+                sent = [{'role': 'user', 'content': 'extra'}, *sent]
+            headers = {'x-cliweave-thread-reuse': '0'} if case == 'opt_out' else {}
+            reply = await c.post('/v1/messages', headers=headers, json={**body, 'messages': sent})
+            assert reply.status_code == 200 and reply.json()['stop_reason'] == 'end_turn'
+            assert bool(app.state.idle_threads) == (case not in ('opt_out', 'partial'))
+            history.extend([{'role': 'assistant', 'content': reply.json()['content']}, {'role': 'user', 'content': 'next'}])
+            if case == 'edited_result':
+                result['content'] = 'different'
+            elif case == 'edited_array':
+                call['input']['query']['b'].reverse()
+            elif case == 'edited_type':
+                call['input']['query']['a'] = True
+            elif case == 'edited_history':
+                history[0]['content'] += ' edited'
+            final = await c.post('/v1/messages', json={**body, 'messages': history})
+            assert final.status_code == 200
+            reused = case in ('result_only', 'reordered')
+            assert final.headers['x-cliweave-thread'] == ('reused' if reused else 'fresh')
+            before, after = sizes()
+            assert (before[0] == after[0]) == reused
+            assert after[2] < 300 if reused else after[2] > 100000
+            print(case, 'turn/start bytes:', before[2], after[2])
     asyncio.run(run())
 
 

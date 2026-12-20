@@ -3,11 +3,17 @@ from __future__ import annotations
 
 import hashlib
 
+from .agent_ir import stable_json
 from .bridge import prompt_json, prompt_messages
 
 
 def _extend(state, messages):
     for message in prompt_messages(messages):
+        # Match pending-call semantics on the projected blocks, not the caller's payload.
+        if message["role"] == "assistant":
+            for block in message["content"]:
+                if block["type"] == "tool_use" and "input" in block:
+                    block["input"] = stable_json(block["input"])
         state.update(prompt_json(message).encode())
         state.update(b"\n")
 
@@ -54,14 +60,21 @@ class CodexTurnUsage:
 class TurnPrefix:
     """Only retain a digest across turns, not another copy of the visible transcript."""
 
-    def __init__(self, body, comparable_system):
+    def __init__(self, body, comparable_system, *, pending=None):
         messages = body["messages"]
-        cut = next((i + 1 for i in range(len(messages) - 1, -1, -1)
-                    if messages[i]["role"] == "assistant"), 0)
-        self.state = hashlib.sha256(prompt_json(comparable_system).encode() + b"\n")
-        _extend(self.state, messages[:cut])
-        self.prior = self.state.digest() if cut else None
-        self.tail = messages[cut:]
+        match messages:
+            case [{"role": "user", "content": [{"type": "tool_result"}]}] if pending is not None:
+                # Only the verified live waiter can supply the omitted prefix.
+                self.state = pending.copy()
+                self.prior = pending.digest()
+                self.tail = messages
+            case _:
+                cut = next((i + 1 for i in range(len(messages) - 1, -1, -1)
+                            if messages[i]["role"] == "assistant"), 0)
+                self.state = hashlib.sha256(prompt_json(comparable_system).encode() + b"\n")
+                _extend(self.state, messages[:cut])
+                self.prior = self.state.digest() if cut else None
+                self.tail = messages[cut:]
         _extend(self.state, self.tail)
 
     def user_turn(self):
@@ -78,4 +91,4 @@ class TurnPrefix:
         if event["type"] == "tool":
             content.append({"type": "tool_use", **{k: event[k] for k in ("id", "name", "input")}})
         _extend(self.state, [{"role": "assistant", "content": content}])
-        return self.state.digest()
+        return self.state

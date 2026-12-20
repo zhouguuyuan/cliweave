@@ -129,15 +129,15 @@ class ToolRegistry(dict):
         for alias, raw_tool in self.items():
             tool = cast(dict, raw_tool)
             result.append({"name": alias, "description": tool["name"] + ": " + tool.get("description", ""),
-                           "inputSchema": _stable_schema(tool["input_schema"])})
+                           "inputSchema": stable_json(tool["input_schema"])})
         return result
 
 
-def _stable_schema(value):
+def stable_json(value):
     if isinstance(value, dict):
-        return {key: _stable_schema(value[key]) for key in sorted(value)}
+        return {key: stable_json(value[key]) for key in sorted(value)}
     if isinstance(value, list):
-        return [_stable_schema(item) for item in value]
+        return [stable_json(item) for item in value]
     return value
 
 

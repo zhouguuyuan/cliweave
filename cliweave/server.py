@@ -430,8 +430,8 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                 if error := codex_result_error(results, live=True):
                     raise RequestError(400, "invalid_tool_result", f"{error}; no tool results sent")
             if owner and getattr(session, "turn_owner", None) == owner:
-                prefix = TurnPrefix(body, controls[0])
-                if not prefix.prior or prefix.prior != session.answer_digest:
+                prefix = TurnPrefix(body, controls[0], pending=session.answer_state)
+                if prefix.prior != session.answer_state.digest():
                     prefix = None
             updates = _system_context_updates(before, controls, body["messages"]) if controls != before else []
         else:
@@ -573,7 +573,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                             session.tool_seen = True
                             yield ToolCall(event["id"], event["name"], event["input"])
                             if prefix is not None:
-                                session.answer_digest = prefix.answered(answer, event)
+                                session.answer_state = prefix.answered(answer, event)
                             session.pending_call = (_call_digest(event), call_identity(catalog, event["name"]))
                             session.pending = {event["id"]}
                             session.lock.release()
@@ -584,8 +584,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                             keep = (prefix is not None and bool(answer) and event.get("status") == "success"
                                     and event.get("stop_reason") == "end_turn" and session.reusable())
                             if keep:
-                                session.answer_digest = prefix.answered(answer, event)
-                                idle_key = (owner, session.answer_digest)
+                                idle_key = (owner, prefix.answered(answer, event).digest())
                                 keep = idle_key not in idle
                             if not keep:
                                 await session.wait_runner(5)
