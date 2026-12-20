@@ -64,6 +64,8 @@ for line in sys.stdin:
    assert 'ToolSearch' in tools['cw_T7']['description'] and 'DETAIL_' not in json.dumps(tools)
    assert tools['cw_T7']['inputSchema']['required']==['id']
    assert 'Find by name' in tools['cw_ToolSearch']['description']
+   assert p['config']['features.code_mode_only_strict_3p_tools'] is True
+   assert 'ALL_TOOLS' in p['baseInstructions'] and 'Find by name' not in p['baseInstructions']
   if mode=='tool': assert p['dynamicTools'][0]['type']=='function'
   reply(i,{'thread':{'id':session_id},'model':'served-fixture'})
  elif m=='authenticate': assert p['methodId']=='oauth-personal'; reply(i,{})
@@ -95,6 +97,9 @@ for line in sys.stdin:
    assert 'signed-private' not in text
    done()
   elif mode=='catalog':
+   index,history=p['input']
+   assert json.loads(index['text'])=={'tool_search':tools['cw_ToolSearch'],'deferred_tools':sorted('T'+str(j) for j in range(80))}
+   assert json.loads(history['text'])['messages'][-1]['role']=='user'
    send({'id':'search','method':'item/tool/call','params':{'tool':'cw_ToolSearch','arguments':{'query':'select:T7'}}})
   elif mode=='parallel':
    tag=json.loads(p['input'][0]['text'])['messages'][0]['content']
@@ -209,6 +214,37 @@ def test_codex_catalog_preserves_constraints_and_loaded_tools():
     for choice in ({'type': 'none'}, {'type': 'tool', 'name': 'T1'}, {'type': 'any'}):
         session._configure_tools({'tools': tools, 'tool_choice': choice})
         assert session._dynamic_tools([]) == [{'type': 'function', **t} for t in session._native_tools()]
+
+
+def test_codex_code_mode_index_requires_an_entirely_deferred_catalog():
+    import json
+
+    session = CodexBridgeSession(SimpleNamespace(model='fixture'))
+    search, *tools = search_catalog()
+
+    def index(catalog, history=()):
+        session._configure_tools({'tools': catalog})
+        specs = session._dynamic_tools(history)
+        before = json.dumps(specs)
+        result = session._code_mode_index(specs)
+        if result is None:
+            assert json.dumps(specs) == before
+        else:
+            assert len(json.dumps(specs)) + len(json.dumps(result)) < len(before)
+            assert [s['inputSchema'] for s in specs] == [t['inputSchema'] for t in session._native_tools()]
+        return result
+
+    assert index([search, *tools[:8]]) is None
+    assert index([search, *tools[:20]]) is not None
+    assert index([search, *tools, {**tools[0], 'name': 'Required', 'defer_loading': False}]) is None
+    assert index([{**search, 'description': 'x' * 6000}, *tools]) is None
+    prior = [{'role': 'user', 'content': [{'type': 'tool_result', 'content': [
+        {'type': 'tool_reference', 'tool_name': 'T1'}]}]}]
+    assert index([search, *tools], prior) is None
+    tools[0]['name'] = 'encoded-name'
+    result = index([search, *tools])
+    assert result == index([*reversed(tools), search])
+    assert json.loads(result)['deferred_tools'] == sorted(t['name'] for t in tools)
 
 
 def test_codex_repeated_references_keep_originals_and_refresh_after_compaction():

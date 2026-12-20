@@ -13,6 +13,11 @@ from .codex_session import prepare_codex_session
 from .rpc_bridge import RPCBridgeSession
 from .turn_cache import CodexTurnUsage
 
+_SEARCH_HINT = ": Use cw_ToolSearch for details before calling."
+_INDEX_HINT = ": cw_ToolSearch"
+_INDEX_GUIDE = ("Use cw_ToolSearch for deferred tool details. In exec, inspect ALL_TOOLS for "
+                "matching aliases and argument signatures before calling them.\n")
+
 
 def _references(content):
     if isinstance(content, list):
@@ -56,11 +61,28 @@ class CodexBridgeSession(RPCBridgeSession):
             name = original["name"]
             if original.get("defer_loading") is not True or name in loaded:
                 continue
-            hint = f"{name}: Use cw_ToolSearch for details before calling."
+            hint = name + _SEARCH_HINT
             if len(spec["description"]) > len(hint):
                 self._deferred_descriptions[name] = original["description"]
                 spec["description"] = hint
         return tools
+
+    def _code_mode_index(self, tools):
+        # Strict Code Mode defers the entire dynamic catalog, including ToolSearch.
+        # Never hide a preloaded tool. Keep the search contract in caller input, not policy.
+        names = self._deferred_descriptions
+        if not names or len(names) != len(tools) - 1:
+            return None
+        search = next(tool for tool in tools if tool["name"] == wire_name("ToolSearch"))
+        index = prompt_json({"tool_search": search, "deferred_tools": list(names)})
+        # Direct models still see every schema. Pay for the index out of repeated hint bytes alone.
+        overhead = len(prompt_json({"type": "input_text", "text": index}).encode()) + len(prompt_json(_INDEX_GUIDE))
+        if overhead >= len(names) * (len(_SEARCH_HINT) - len(_INDEX_HINT)):
+            return None
+        for tool in tools:
+            if tool is not search:
+                tool["description"] = self._names[tool["name"]]["name"] + _INDEX_HINT
+        return index
 
     async def send(self, command):
         descriptions = getattr(self, "_deferred_descriptions", None)
@@ -164,7 +186,11 @@ class CodexBridgeSession(RPCBridgeSession):
             servers = config.get("config", {}).get("mcp_servers", {})
             overrides = {f"mcp_servers.{name}.enabled": False for name in servers}
             tools = self._dynamic_tools(body["messages"])
+            index = self._code_mode_index(tools)
             instructions = RELAY_PREAMBLE
+            if index:
+                overrides["features.code_mode_only_strict_3p_tools"] = True
+                instructions += _INDEX_GUIDE
             if getattr(self, "turn_owner", None):
                 instructions += ("The first input contains the complete history. Later turns in this thread contain "
                                  "only new ordered messages. Continue from the existing conversation.\n")
@@ -183,12 +209,14 @@ class CodexBridgeSession(RPCBridgeSession):
                                   "template and policy, or omit --cache-prefix. Inference not started.")
             self.served_model = thread.get("model")
             self._thread = thread["thread"]["id"]
-            return await self._start_turn(prompt, body)
+            return await self._start_turn(prompt, body, index=index)
         except (ValueError, TypeError, KeyError, OSError, TimeoutError):
             return _error("native_start_failed", "Cannot start the Codex model bridge; check native version, sign-in, and policy")
 
-    async def _start_turn(self, prompt, body):
+    async def _start_turn(self, prompt, body, *, index=None):
         turn = {"threadId": self._thread, "input": [{"type": "text", "text": prompt}]}
+        if index:
+            turn["input"].insert(0, {"type": "text", "text": index})
         if self.prefixes is not None:
             # thread/fork 没有 environments 参数，每轮都显式关闭本地环境工具。
             turn["environments"] = []
