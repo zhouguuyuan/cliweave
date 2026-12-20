@@ -80,12 +80,6 @@ def _call_digest(call):
     return hashlib.sha256(data.encode()).digest()
 
 
-def _catalog(tools):
-    # Messages may omit the empty description and custom type that other wire formats make explicit.
-    return sorted(({"type": "custom", "description": "", **{k: v for k, v in tool.items()
-                   if k not in {"cache_control", "defer_loading"}}} for tool in tools), key=lambda tool: tool["name"])
-
-
 # Only compare away volatile Claude Code fingerprints in a complete leading metadata line.
 # Never rewrite the system text sent to the native process.
 _CLIENT_HEADER = re.compile(
@@ -142,21 +136,20 @@ def _continuation_body(body, updates):
 
 
 def _check_schema(schema, validated):
-    if validated is None:
-        Draft202012Validator.check_schema(schema)
-        return
-    # Cache only this app’s schema-validation digest, never caller definitions or execution authority.
-    key = hashlib.blake2b(json.dumps(schema, sort_keys=True, separators=(",", ":")).encode(), digest_size=32).digest()
-    if key in validated:
+    # Reuse the validation key for typed JSON equality: Python considers True == 1.
+    key = hashlib.blake2b(json.dumps(schema, sort_keys=True, separators=(",", ":")).encode(), digest_size=32).hexdigest()
+    if validated is not None and key in validated:
         validated.move_to_end(key)
-        return
+        return key
     Draft202012Validator.check_schema(schema)
-    validated[key] = None
-    if len(validated) > 512:
-        validated.popitem(last=False)
+    if validated is not None:
+        validated[key] = None
+        if len(validated) > 512:
+            validated.popitem(last=False)
+    return key
 
 
-def _validate(body, validated=None):
+def _validate(body, validated=None, wire=None):
     if not isinstance(body, dict) or not isinstance(body.get("model"), str) or not body["model"]:
         raise ValueError("A non-empty model route name is required")
     if error := request_option_error(body):
@@ -184,25 +177,30 @@ def _validate(body, validated=None):
     tools = body.get("tools", [])
     if not isinstance(tools, list):
         raise TypeError("tools must be a list")
-    names = set()
+    # Keep caller-visible identities separate from the native aliases and schemas they compile to.
+    identities = wire.catalog if wire is not None else {}
+    catalog = {}
     for tool in tools:
-        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or not tool["name"] or tool["name"] in names:
+        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or not tool["name"] or tool["name"] in catalog:
             raise ValueError("Tool names must be unique non-empty strings")
         if tool.get("type", "custom") != "custom":
             raise RequestError(400, "unsupported_server_tool", "The standalone service supports only client tools; server tools require host adaptation")
         if not isinstance(tool.get("input_schema"), dict):
             raise TypeError("Client tools require input_schema")
-        _check_schema(tool["input_schema"], validated)
-        names.add(tool["name"])
+        name = tool["name"]
+        options = {k: v for k, v in tool.items() if k not in {"name", "type", "input_schema", "cache_control", "defer_loading"}}
+        options.setdefault("description", "")
+        catalog[name] = {"identity": call_identity(identities, name), "schema": _check_schema(tool["input_schema"], validated),
+                         "options": options}
     config = body.get("output_config", {})
     if not isinstance(config, dict) or config.get("effort") is not None and not isinstance(config["effort"], str):
         raise ValueError("output_config.effort must be text")
     choice = body.get("tool_choice", {"type": "auto"})
     if not isinstance(choice, dict) or choice.get("type") not in {"auto", "none", "any", "tool"}:
         raise ValueError("tool_choice is invalid")
-    if choice["type"] == "any" and not names:
+    if choice["type"] == "any" and not catalog:
         raise RequestError(400, "invalid_request_error", "tool_choice=any requires at least one tool; model not started")
-    if choice["type"] == "tool" and choice.get("name") not in names:
+    if choice["type"] == "tool" and choice.get("name") not in catalog:
         raise ValueError("tool_choice refers to an unknown tool")
     if choice.get("disable_parallel_tool_use") is not None and type(choice["disable_parallel_tool_use"]) is not bool:
         raise ValueError("tool_choice.disable_parallel_tool_use must be a boolean")
@@ -229,7 +227,7 @@ def _validate(body, validated=None):
                     checked_image(source.get("media_type"), source.get("data"))
         if type(result.get("is_error", False)) is not bool:
             raise ValueError("is_error must be a boolean")
-    return tools, choice, results
+    return catalog, choice, results
 
 
 def _usage(value):
@@ -351,7 +349,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                         raise RequestError(413, "request_too_large", "Request exceeds 8 MiB; model not started")
                     raw.extend(chunk)
                 body = json.loads(raw)
-            tools, choice, results = _validate(body, validated)
+            catalog, choice, results = _validate(body, validated, wire)
             body = AgentContext.decode(body, frontend).project(body)
         except RequestError:
             raise
@@ -367,7 +365,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             except ValueError as exc:
                 raise RequestError(403, "invalid_cache_prefix", str(exc)) from exc
         scope = (body["model"], frontend_identity(request.headers, body))
-        snapshot = readonly_snapshot(body, results, tools, choice)
+        snapshot = readonly_snapshot(body, results, catalog, choice)
         ids = set() if snapshot else {b["tool_use_id"] for b in results}
         previous = None
         if ids:
@@ -395,7 +393,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                                if controls[i] != before[i]]
                     raise RequestError(400, "continuation_control_changed",
                                        f"The active native process cannot update {', '.join(changed)}; no tool results sent")
-                continuing = _catalog(tools) == _catalog(previous.tools) and choice == previous.choice
+                continuing = choice == previous.choice and catalog == previous.http_catalog
                 if not continuing and store is not None:
                     # Changing the catalog is not permission to switch providers. Recheck the route and plugin rules.
                     required = previous.target
@@ -413,7 +411,6 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                         raise RequestError(409, "invalid_tool_result", "Tool name or arguments differ from the pending call; no result sent")
                 if wire is not None and not wire.matches(results[0]["tool_use_id"], identity):
                     raise RequestError(409, "invalid_tool_result", "Tool type, name or namespace differs from the pending call; no result sent")
-        catalog = wire.catalog if wire is not None else {}
         owner = None
         if store is not None and not snapshot and _thread_reuse_enabled(request.headers):
             # A routing-only prompt_cache_key must never authorize access to a live thread.
@@ -447,7 +444,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                     live_load = Counter(s.target.account.id for s, _ in sessions.values())
                     target = store.select(body["model"], required=required, live_load=live_load, request_meta={
                         "max_tokens": body["max_tokens"], "message_count": len(body["messages"]),
-                        "tool_count": len(tools), "stream": body.get("stream", False),
+                        "tool_count": len(catalog), "stream": body.get("stream", False),
                     }, session_id=routing_session,
                         provider_error=lambda provider: request_option_error(body, provider))
                 except UnsupportedRouteOption as exc:
@@ -477,7 +474,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                             and candidate.target.account.egress_mode == target.account.egress_mode
                             and candidate.target.account.node_pool == target.account.node_pool
                             and candidate.http_controls[0] == controls[0] and candidate.http_controls[2:] == controls[2:]
-                            and candidate.choice == choice and _catalog(candidate.tools) == _catalog(tools)
+                            and candidate.choice == choice and candidate.http_catalog == catalog
                             and candidate.reusable()):
                         reused = True
                     else:
@@ -501,6 +498,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             session.pending.update(ids)
             sessions[key] = (session, scope)
         session.http_controls = controls
+        session.http_catalog = catalog
         if prefix is not None or getattr(session, "turn_owner", None):
             session.turn_owner = owner if prefix is not None else None
         if previous is not None and previous.timer:
@@ -541,7 +539,6 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
             if isinstance(exc, (OSError, ValueError, TypeError, TimeoutError)) and not isinstance(exc, RequestError):
                 raise RequestError(502, "native_failed", "Native session cannot start or continue; no replay") from exc
             raise
-        allowed_tool_names = {tool["name"] for tool in tools}
         response_id = "msg_" + uuid.uuid4().hex
         base = {"id": response_id, "type": "message", "role": "assistant", "model": body["model"],
                 "content": [], "stop_reason": None, "stop_sequence": None, "usage": _usage(None)}
@@ -567,14 +564,14 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                         yield Text(event["text"])
                     elif kind in {"tool", "done"}:
                         if kind == "tool":
-                            if event.get("name") not in allowed_tool_names or choice["type"] == "none" or (
+                            if event.get("name") not in catalog or choice["type"] == "none" or (
                                     choice["type"] == "tool" and choice["name"] != event.get("name")):
                                 raise ValueError("Undeclared or forbidden tool")
                             session.tool_seen = True
                             yield ToolCall(event["id"], event["name"], event["input"])
                             if prefix is not None:
                                 session.answer_state = prefix.answered(answer, event)
-                            session.pending_call = (_call_digest(event), call_identity(catalog, event["name"]))
+                            session.pending_call = (_call_digest(event), catalog[event["name"]]["identity"])
                             session.pending = {event["id"]}
                             session.lock.release()
                             session.timer = asyncio.get_running_loop().call_later(timeout, expire, key, session)

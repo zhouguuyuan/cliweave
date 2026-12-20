@@ -248,6 +248,47 @@ def test_stored_responses_stream_reuses_thread(gateway):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('stage', ['waiting', 'idle'])
+@pytest.mark.parametrize('change', ['order', 'kind', 'namespace', 'schema-type'])
+def test_tool_identity_partitions_native_threads(gateway, stage, change):
+    primary = {'type': 'function', 'name': 'T', 'parameters': {'type': 'object'}}
+    schema = {'type': 'object', 'properties': {'input': {'type': 'string'}},
+              'required': ['input'], 'additionalProperties': False}
+    other = {'type': 'function', 'name': 'other', 'parameters': schema}
+    changed = {**other, 'parameters': dict(reversed(list(schema.items())))}
+    if change == 'kind':
+        changed = {'type': 'custom', 'name': 'other'}
+    elif change == 'namespace':
+        changed = {'type': 'namespace', 'name': 'files', 'tools': [other]}
+        other = {**other, 'name': 'files/other'}
+    elif change == 'schema-type':
+        other = {**other, 'parameters': {'type': 'object', 'properties': {'v': {'const': True}}}}
+        changed = {**other, 'parameters': {'type': 'object', 'properties': {'v': {'const': 1}}}}
+    original, updated = [primary, other], [changed, primary]
+
+    async def run():
+        async with gateway(max_sessions=1) as (c, app, sizes):
+            async def post(items, tools, previous=None):
+                reply = await c.post('/v1/responses', json={'model': 'm', 'input': items, 'tools': tools,
+                    'store': True, 'previous_response_id': previous})
+                assert reply.status_code == 200, reply.text
+                return reply.json(), reply.headers['x-cliweave-thread']
+
+            first, _ = await post('LONG', original)
+            result = {'type': 'function_call_output', 'call_id': first['output'][0]['call_id'], 'output': 'done'}
+            second, thread = await post([result], updated if stage == 'waiting' else original, first['id'])
+            if stage == 'idle':
+                assert thread == 'continued' and len(app.state.idle_threads) == 1
+                _, thread = await post('next', updated, second['id'])
+            if change == 'order':
+                assert thread == ('continued' if stage == 'waiting' else 'reused')
+                assert len({pid for pid, _, _ in sizes()}) == 1
+            else:
+                assert thread == 'fresh'
+                assert len({pid for pid, _, _ in sizes()}) == 2
+    asyncio.run(run())
+
+
 def test_parallel_branches_claim_a_thread_only_once(gateway):
     async def run():
         async with gateway(max_sessions=2) as (c, app, sizes):

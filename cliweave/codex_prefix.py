@@ -50,7 +50,7 @@ class CodexPrefixes:
         # 不把临时工作目录、会话 ID 或对话放入模板。每个子线程重新应用当前指令。
         scope = [bridge.prefix_project, target.alias, target.registered_at, route.id, route.directory,
                  route.node_config, route.node_pool, route.egress_mode, account, config, bridge.choice,
-                 {k: v for k, v in params.items() if k != "cwd"}, tools]
+                 {k: v for k, v in params.items() if k != "cwd"}, tools, bridge.http_catalog]
         key = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).digest()
         rpc = bridge.request
         async with self._lock:

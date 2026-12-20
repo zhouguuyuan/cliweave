@@ -61,7 +61,8 @@ for line in sys.stdin:
 '''
 
 
-def test_independent_processes_share_only_empty_template(tmp_path, monkeypatch):
+@pytest.fixture
+def prefix_app(tmp_path, monkeypatch):
     script = tmp_path / 'native.py'
     script.write_text(SCRIPT)
     monkeypatch.setenv('FIXTURE_ROOT', str(tmp_path))
@@ -71,7 +72,32 @@ def test_independent_processes_share_only_empty_template(tmp_path, monkeypatch):
     store = Store(tmp_path)
     store.add_account('a', 'codex')
     store.route('m', 'a', 'fixture')
-    app = server.create_app(store=store, api_key='client', management_key='admin')
+    return server.create_app(store=store, api_key='client', management_key='admin')
+
+
+def test_prefix_separates_identical_native_schemas_by_wire_kind(tmp_path, prefix_app):
+    function = {'type': 'function', 'name': 'T', 'parameters': {'type': 'object',
+                'properties': {'input': {'type': 'string'}}, 'required': ['input'], 'additionalProperties': False}}
+    custom = {'type': 'custom', 'name': 'T'}
+
+    async def run():
+        async with prefix_app.router.lifespan_context(prefix_app), client(prefix_app, {'x-api-key': 'client'}) as c:
+            with permit(tmp_path, 'm', tmp_path) as marker:
+                for tool, expected in [(function, 'created'), (custom, 'created'), (function, 'shared'), (custom, 'shared')]:
+                    reply = await c.post('/v1/responses', headers={'x-cliweave-cache-prefix': marker}, json={
+                        'model': 'm', 'input': 'question', 'instructions': 'private-rules', 'tools': [tool]})
+                    assert reply.status_code == 200, reply.text
+                    assert reply.headers['x-cliweave-cache-prefix'] == expected
+    asyncio.run(run())
+    rows = [json.loads(line) for line in (tmp_path / 'log').read_text().splitlines()]
+    roots = [p['dynamicTools'] for _, method, p in rows if method == 'thread/start']
+    assert len(roots) == 2 and roots[0] == roots[1]
+    parents = [p['threadId'] for _, method, p in rows if method == 'thread/fork']
+    assert len(set(parents)) == 2 and parents[:2] == parents[2:]
+
+
+def test_independent_processes_share_only_empty_template(tmp_path, prefix_app):
+    app = prefix_app
 
     async def run():
         async with app.router.lifespan_context(app), client(app, {'x-api-key': 'client'}) as c:
@@ -107,7 +133,7 @@ def test_independent_processes_share_only_empty_template(tmp_path, monkeypatch):
 def test_prefix_scope_and_fail_closed(tmp_path):
     cache = CodexPrefixes()
     target = Target('model', Account('id', 'codex', None), 'alias', 1)
-    bridge = SimpleNamespace(target=target, prefix_project='project', choice={'type': 'auto'})
+    bridge = SimpleNamespace(target=target, prefix_project='project', choice={'type': 'auto'}, http_catalog={})
     roots = []
     mode = 'ok'
 
