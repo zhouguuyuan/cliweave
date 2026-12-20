@@ -138,7 +138,9 @@ For Messages clients that implement [ToolSearch](https://code.claude.com/docs/en
 
 Codex still receives every allowed alias and the complete input schema. Only descriptions longer than the lookup hint are replaced. Matching references deliver the original descriptions alongside the tool result; imported references keep those descriptions up front. References never register tools. The caller still approves and executes searches and selected tools. This does not rely on [native deferred tool discovery](https://github.com/openai/codex/issues/64768). A search can add a model round trip, so compare uncached input and latency for the whole task, not just the first request.
 
-To revert, remove `defer_loading` and start a new session. A hint-only change does not rebuild an existing process. Run `python -m pytest tests/test_rpc_backends.py -k 'caller_search or catalog_preserves'` for offline examples.
+If consecutive successful results contain only the same ordered list of distinct deferred references, the gateway sends every reference but appends the descriptions only once per native turn. A different batch, extra content, a model reroute or context compaction resets this optimization. Codex can [truncate live tool output](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/context_manager/history.rs); if a long batch was cut short, request a smaller selection to get its descriptions again.
+
+To revert, remove `defer_loading` and start a new session. A hint-only change does not rebuild an existing process. Run `python -m pytest tests/test_rpc_backends.py -k 'caller_search or catalog_preserves or repeated_references'` for offline examples.
 
 ## Session boundaries and recovery
 

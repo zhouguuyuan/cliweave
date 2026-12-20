@@ -26,6 +26,7 @@ def _references(content):
 class CodexBridgeSession(RPCBridgeSession):
     prefixes = None
     codex_turn_usage = None
+    _last_reference_batch = None
 
     def _dynamic_tools(self, messages):
         tools = [{"type": "function", **tool} for tool in self._native_tools()]
@@ -53,14 +54,20 @@ class CodexBridgeSession(RPCBridgeSession):
 
     async def send(self, command):
         descriptions = getattr(self, "_deferred_descriptions", None)
+        batch = None
         if descriptions and not command.get("is_error"):
             content = command.get("content", [])
-            # 只扩展原始结构化引用；普通文本、未知工具和重复引用不能扩大目录。
-            details = [{"type": "text", "text": prompt_json({"tool_name": name, "description": descriptions[name]})}
-                       for name in dict.fromkeys(_references(content)) if name in descriptions]
-            if details:
+            names = tuple(dict.fromkeys(name for name in _references(content) if name in descriptions))
+            # A narrower lookup must re-expand: Codex can truncate earlier tool output.
+            if (names and not self._continuation and len(names) == len(content)
+                    and all(block.keys() == {"type", "tool_name"} for block in content)):
+                batch = names
+            if names and (batch is None or batch != self._last_reference_batch):
+                details = [{"type": "text", "text": prompt_json({"tool_name": name, "description": descriptions[name]})}
+                           for name in names]
                 command = {**command, "content": [*content, *details]}
         await super().send(command)
+        self._last_reference_batch = batch
 
     def _fail_codex_error(self, error):
         info = error.get("codexErrorInfo") if isinstance(error, dict) else None
@@ -218,6 +225,9 @@ class CodexBridgeSession(RPCBridgeSession):
                     or method == "turn/completed" and not turn_id):
                 self.fail("native_protocol_error", "Mismatched native turn; no replay")
                 return
+        if method in {"turn/completed", "thread/compacted", "model/rerouted"} or (
+                method in {"item/started", "item/completed"} and params.get("item", {}).get("type") == "contextCompaction"):
+            self._last_reference_batch = None
         if "id" in row:
             if method == "item/tool/call":
                 self._register_tool(row["id"], params)

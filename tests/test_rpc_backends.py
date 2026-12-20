@@ -210,6 +210,50 @@ def test_codex_catalog_preserves_constraints_and_loaded_tools():
         assert session._dynamic_tools([]) == [{'type': 'function', **t} for t in session._native_tools()]
 
 
+def test_codex_repeated_references_keep_originals_and_refresh_after_compaction():
+    async def run():
+        import json
+
+        session = CodexBridgeSession(SimpleNamespace(model='fixture'))
+        session._configure_tools({'tools': search_catalog()})
+        session._dynamic_tools([])
+        refs = [{'type': 'tool_reference', 'tool_name': name} for name in ('T7', 'T8')]
+
+        async def deliver(content, expected, error=False):
+            waiter = asyncio.get_running_loop().create_future()
+            session._waiters['pending'] = waiter
+            await session.send({'id': 'pending', 'content': content, 'is_error': error})
+            result = await waiter
+            session._waiters.pop('pending')
+            assert result['isError'] is error
+            texts = [block['text'] for block in result['content']]
+            assert texts[:len(content)] == [b['text'] if b['type'] == 'text' else json.dumps(b) for b in content]
+            assert [json.loads(text)['tool_name'] for text in texts[len(content):]] == expected
+
+        both = ['T7', 'T8']
+        await deliver(refs, [], error=True)
+        await deliver(refs, both)
+        await deliver(refs, [])
+        await deliver(refs[1:], ['T8'])
+        await deliver(refs, both)
+        for event in ({'method': 'item/started', 'params': {'item': {'type': 'contextCompaction'}}},
+                      {'method': 'item/completed', 'params': {'item': {'type': 'contextCompaction'}}},
+                      {'method': 'thread/compacted', 'params': {}},
+                      {'method': 'model/rerouted', 'params': {'toModel': 'other'}}):
+            await session.native_event(event)
+            await deliver(refs, both)
+            await deliver(refs, [])
+        mixed = [*refs, {'type': 'text', 'text': 'extra'}]
+        await deliver(mixed, both)
+        await deliver(mixed, both)
+        await deliver(refs, both)
+        await deliver(refs[::-1], both[::-1])
+        await session.native_event({'method': 'turn/completed', 'params': {'turn': {'id': '1', 'status': 'completed'}}})
+        assert session._native_done and session._last_reference_batch is None
+        await session.close()
+    asyncio.run(run())
+
+
 def test_codex_caller_search_delivers_only_referenced_descriptions(backend, monkeypatch, tmp_path):
     from test_server import client
 
