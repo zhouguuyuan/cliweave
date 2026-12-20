@@ -177,7 +177,25 @@ def _tool_identity(kind, name, namespace):
     return namespace + "/" + name, {"type": kind, "namespace": namespace, "name": name}
 
 
-def _normalize(body, protocol):
+class ResponseToolContext:
+    """Keep wire identities out of model prompts and session controls."""
+    def __init__(self):
+        self.catalog = {}
+        self.calls = {}
+        self.outputs = {}
+
+    def matches(self, call_id, identity):
+        kind, name, namespace = identity
+        if call_id in self.calls and self.calls[call_id] != identity:
+            return False
+        if call_id not in self.outputs:
+            return True  # Chat-style result: no Responses output type to compare.
+        output_kind, output_name, output_namespace = self.outputs[call_id]
+        return (output_kind == kind and output_name in (None, name)
+                and output_namespace in (None, namespace))
+
+
+def _normalize(body, protocol, wire=None):
     if not isinstance(body, dict):
         raise ProtocolError("Request must be a JSON object")
     if error := request_option_error(body):
@@ -203,7 +221,7 @@ def _normalize(body, protocol):
     result = {"model": body.get("model"), "max_tokens": body.get("max_output_tokens", body.get("max_completion_tokens", body.get("max_tokens", 4096))),
               "stream": body.get("stream", False), "messages": [], "tools": [],
               "parallel_tool_calls": body.get("parallel_tool_calls", True)}
-    mapping = {}
+    mapping = wire.catalog if wire is not None else {}
     expanded = []
     for tool in body.get("tools", []):
         if isinstance(tool, dict) and tool.get("type") == "namespace" and protocol == "responses":
@@ -285,11 +303,15 @@ def _normalize(body, protocol):
         if kind in {"function_call", "custom_tool_call"}:
             args = {"input": item.get("input")} if kind == "custom_tool_call" else parse_arguments(item.get("arguments"))
             tool_name, _ = _tool_identity(kind, item.get("name"), item.get("namespace"))
+            if wire is not None:
+                wire.calls[item.get("call_id")] = (kind, item["name"], item.get("namespace"))
             result["messages"].append({"role": "assistant", "content": [{"type": "tool_use", "id": item.get("call_id"), "name": tool_name, "input": args}]})
         elif kind in {"function_call_output", "custom_tool_call_output"} or (kind == "message" and role == "tool"):
             chat_result = kind == "message" and role == "tool"
             output = item.get("content" if chat_result else "output")
             call_id = item.get("tool_call_id" if chat_result else "call_id")
+            if wire is not None and not chat_result:
+                wire.outputs[call_id] = (kind.removesuffix("_output"), item.get("name"), item.get("namespace"))
             content = text_content(output) if chat_result else tool_content(output)
             result["messages"].append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id,
                     "content": content, "is_error": item.get("is_error", False)}]})
@@ -336,17 +358,20 @@ def is_custom(mapping, name):
     return value.get("type") == "custom" if isinstance(value, dict) else value == "custom"
 
 
+def call_identity(mapping, name):
+    metadata = mapping.get(name)
+    kind = "custom_tool_call" if is_custom(mapping, name) else "function_call"
+    return (kind, metadata["name"], metadata["namespace"]) if isinstance(metadata, dict) else (kind, name, None)
+
+
 def _start_item(block, custom):
     if block["type"] == "text":
         return {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "status": "in_progress", "content": []}
-    name = block["name"]
-    metadata = custom.get(name)
-    identity = {"name": metadata["name"], "namespace": metadata["namespace"]} if isinstance(metadata, dict) else {"name": name}
-    if is_custom(custom, name):
-        return {"id": "ctc_" + uuid.uuid4().hex, "type": "custom_tool_call", "call_id": block["id"], **identity,
-                "input": "", "status": "in_progress"}
-    return {"id": "fc_" + uuid.uuid4().hex, "type": "function_call", "call_id": block["id"], **identity,
-            "arguments": "", "status": "in_progress"}
+    kind, name, namespace = call_identity(custom, block["name"])
+    identity = {"name": name, "namespace": namespace} if namespace else {"name": name}
+    prefix, field = ("ctc_", "input") if kind == "custom_tool_call" else ("fc_", "arguments")
+    return {"id": prefix + uuid.uuid4().hex, "type": kind, "call_id": block["id"], **identity,
+            field: "", "status": "in_progress"}
 
 
 def _complete_item(item, block, arguments=None):
@@ -635,7 +660,8 @@ def install_protocols(app, execute, request_error):
                 else:
                     prefix = ()
                 del incoming
-            normalized, custom = _normalize(body, protocol)
+            wire = ResponseToolContext() if protocol == "responses" else None
+            normalized, custom = _normalize(body, protocol, wire)
             cache_key = body.get("prompt_cache_key")
             if cache_key is not None:
                 if not isinstance(cache_key, str) or not cache_key.strip():
@@ -656,7 +682,7 @@ def install_protocols(app, execute, request_error):
         include_usage = body.get("stream_options", {}).get("include_usage", False)
         del body
         response, target = await execute(request, normalized, required=required, implicit_limit=implicit_limit,
-                                         cache_key=cache_key, frontend=protocol)
+                                         cache_key=cache_key, frontend=protocol, wire=wire)
         def completed(output):
             if turn is not None:
                 output["store"] = bool(history.save(turn, output, owner, target=target, prefix=prefix))

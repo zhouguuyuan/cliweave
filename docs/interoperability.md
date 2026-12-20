@@ -50,9 +50,12 @@ Keep the same model alias, `x-session-id` (or equivalent owner), tool schema, se
 | --- | --- | --- |
 | Messages | `tool_use.id` | `tool_result.tool_use_id` + `content` |
 | Responses | `function_call.call_id` | `function_call_output.call_id` + `output` |
+| Responses custom | `custom_tool_call.call_id` | `custom_tool_call_output.call_id` + `output` |
 | Chat Completions | `tool_calls[].id` | `role: tool` + `tool_call_id` + `content` |
 
 A live continuation keeps its original token budget if the OpenAI request omits the limit. Explicit changes still fail; Messages still requires `max_tokens`. An omitted description and an empty description are equivalent. If assistant history is present, send the complete latest batch even for a live session. An unfinished result must not wake a waiter. After loss of the process, send the full visible history as described above.
+
+The [Agents SDK lifecycle](https://github.com/openai/openai-agents-python/blob/main/.agents/references/run-item-lifecycle.md) and [Responses output types](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_input_param.py) are wire references, not a second tool executor. The gateway binds each parked call to its emitted identity and a digest of its name and JSON arguments. Contradictory history or Responses output labels fail before timer cancellation, process replacement or result delivery. This checks consistency, not whether the caller really executed the tool. A bare result has no arguments to compare. Without a parked call there is no original digest: only the existing paired-history recovery rules apply.
 
 The [Responses item format](https://developers.openai.com/api/docs/guides/migrate-to-responses) and [Messages tool format](https://platform.claude.com/docs/en/agents-and-tools/tool-use/parallel-tool-use) are protocol references. We reuse the existing converter rather than adding a provider SDK or a second inference path. Imported Responses `reasoning` items contribute only public `summary_text` as assistant text; private content, encrypted fields and reasoning IDs are neither passed to native CLIs nor stored in the visible history cache. This is not a native reasoning-state round trip.
 

@@ -415,6 +415,12 @@ def test_codex_reference_history_and_live_result_admission(backend, monkeypatch,
             session = next(iter(app.state.sessions.values()))[0]
             result = {'type': 'tool_result', 'tool_use_id': call['id']}
             history.extend([{'role': 'assistant', 'content': [call]}, {'role': 'user', 'content': [result]}])
+            waiter = session._waiters[call['id']]
+            wrong = {**call, 'input': {'path': 'other-file'}}
+            mismatch = await client.post('/v1/messages', json={**body, 'messages': [
+                history[0], {'role': 'assistant', 'content': [wrong]}, history[-1]]})
+            assert mismatch.status_code == 409 and mismatch.json()['error']['type'] == 'invalid_tool_result'
+            assert session._waiters[call['id']] is waiter and not waiter.done()
             for bad in ({'type': 'document'}, {'type': 'tool_reference'}, {'type': 'text', 'text': 42}):
                 result['content'] = [ref, bad]
                 rejected = await client.post('/v1/messages', json=body)

@@ -87,6 +87,74 @@ def test_unfinished_outputs_never_consume_a_live_call(gateway, change):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('dest', ['messages', 'responses', 'chat'])
+def test_changed_call_cannot_consume_or_replace_waiter(gateway, dest):
+    app, store = gateway
+    FakeSession.mode = 'tool'
+
+    async def run():
+        async with app.router.lifespan_context(app), client(app, {'x-api-key': 'client-secret'}) as c:
+            first = await c.post('/v1/responses', json={**request_body('responses', 'codex', tools=True), 'max_output_tokens': 64})
+            call_id = first.json()['output'][0]['call_id']
+            session, = FakeSession.instances
+            timer = session.timer
+            for change in ('name', 'arguments', 'catalog'):
+                body = follow(dest, call_id)
+                name = 'Write' if change == 'name' else 'Read'
+                args = {'path': 'file' if change == 'name' else 'other'}
+                if dest == 'messages':
+                    body['messages'][-2]['content'][0].update(name=name, input=args)
+                elif dest == 'responses':
+                    body['input'][-2].update(name=name, arguments=json.dumps(args))
+                else:
+                    body['messages'][-2]['tool_calls'][0]['function'].update(name=name, arguments=json.dumps(args))
+                if change == 'catalog':
+                    body['tools'] = []
+                bad = await c.post(endpoint(dest), json=body)
+                assert bad.status_code == 409 and bad.json()['error']['type'] == 'invalid_tool_result'
+                assert session.timer is timer and not timer.cancelled() and not session.lock.locked()
+                assert not session.sent and not session.closed and session.pending == {call_id}
+            assert len(FakeSession.instances) == 1 and sum(r['uses'] for r in store.routes()) == 1
+            good = await c.post(endpoint(dest), json=follow(dest, call_id))
+            assert good.status_code == 200 and len(session.sent) == 1 and session.closed
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('custom', [False, True])
+def test_id_only_result_matches_original_wire_identity(gateway, monkeypatch, custom):
+    app, _ = gateway
+    FakeSession.mode = 'tool'
+    start = FakeSession.start
+
+    async def namespaced(self, body):
+        ready = await start(self, body)
+        call = self.queue.get_nowait()
+        self.queue.put_nowait({**call, 'name': 'files/read', 'input': {'input': 'raw'} if custom else {'path': 'file'}})
+        return ready
+
+    monkeypatch.setattr(FakeSession, 'start', namespaced)
+
+    async def run():
+        async with app.router.lifespan_context(app), client(app, {'x-api-key': 'client-secret'}) as c:
+            tool = {'type': 'custom' if custom else 'function', 'name': 'read'}
+            tools = [{'type': 'namespace', 'name': 'files', 'tools': [tool]}]
+            first = await c.post('/v1/responses', json={'model': 'codex', 'input': 'read', 'tools': tools})
+            call, = first.json()['output']
+            session, = FakeSession.instances
+            result = {'call_id': call['call_id'], 'type': call['type'] + '_output', 'output': ''}
+            body = {'model': 'codex', 'tools': tools}
+            for items in ([{**result, 'type': 'function_call_output' if custom else 'custom_tool_call_output'}],
+                          [{**result, 'name': 'write'}], [{**result, 'namespace': 'wrong'}],
+                          [{**call, 'name': 'files/read', 'namespace': None}, result]):
+                bad = await c.post('/v1/responses', json={**body, 'input': items, 'stream': True})
+                assert bad.status_code == 409 and not session.sent and not session.closed
+            if not custom:
+                result.update(name='read', namespace='files')
+            good = await c.post('/v1/responses', json={**body, 'input': [result]})
+            assert good.status_code == 200 and len(session.sent) == 1
+    asyncio.run(run())
+
+
 def test_responses_import_visible_history_only(gateway):
     app, _ = gateway
 

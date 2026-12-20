@@ -33,7 +33,7 @@ from .bridge import (
     request_option_error,
 )
 from .codex_prefix import CodexPrefixes, permitted_project
-from .protocols import coalesce_messages, frontend_identity, frontend_session
+from .protocols import call_identity, coalesce_messages, frontend_identity, frontend_session
 from .turn_cache import TurnPrefix
 from .turn_stream import Ping, Stop, Text, ToolCall, TurnStream
 
@@ -72,6 +72,12 @@ def _thread_reuse_enabled(headers):
     if explicit is not None:
         return explicit.strip() == "1"
     return bool(headers.get("x-claude-code-session-id", "").strip())
+
+
+def _call_digest(call):
+    # 只保留等待中的调用摘要。忽略对象键顺序，但不把 true 和 1、数组顺序或字符串空白混为一谈。
+    data = json.dumps([call.get("name"), call.get("input")], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode()).digest()
 
 
 def _catalog(tools):
@@ -336,7 +342,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
         payload, headers = response
         return JSONResponse(payload, headers=headers)
 
-    async def handle_messages(request, body=None, *, required=None, implicit_limit=False, cache_key=None, frontend="messages"):
+    async def handle_messages(request, body=None, *, required=None, implicit_limit=False, cache_key=None, frontend="messages", wire=None):
         try:
             if body is None:
                 raw = bytearray()
@@ -394,8 +400,20 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                     # Changing the catalog is not permission to switch providers. Recheck the route and plugin rules.
                     required = previous.target
         # An ID-only result can resume its live waiter. Supplied assistant history must never be partial.
-        if ids and (not continuing or any(m["role"] == "assistant" for m in body["messages"])) and not recoverable_history(body, results):
-            raise RequestError(409, "invalid_tool_result", "Latest assistant tool calls and completed results must match one-to-one")
+        if ids:
+            assistant = next((m for m in reversed(body["messages"]) if m["role"] == "assistant"), None)
+            if (not continuing or assistant) and not recoverable_history(body, results):
+                raise RequestError(409, "invalid_tool_result", "Latest assistant tool calls and completed results must match one-to-one")
+            if previous is not None:
+                # A parked HTTP turn emits exactly one tool. Check before cancelling its timer or replacing its process.
+                digest, identity = previous.pending_call
+                if assistant:
+                    call = next(b for b in assistant["content"] if b["type"] == "tool_use")
+                    if _call_digest(call) != digest:
+                        raise RequestError(409, "invalid_tool_result", "Tool name or arguments differ from the pending call; no result sent")
+                if wire is not None and not wire.matches(results[0]["tool_use_id"], identity):
+                    raise RequestError(409, "invalid_tool_result", "Tool type, name or namespace differs from the pending call; no result sent")
+        catalog = wire.catalog if wire is not None else {}
         owner = None
         if store is not None and not snapshot and _thread_reuse_enabled(request.headers):
             # A routing-only prompt_cache_key must never authorize access to a live thread.
@@ -556,6 +574,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                             yield ToolCall(event["id"], event["name"], event["input"])
                             if prefix is not None:
                                 session.answer_digest = prefix.answered(answer, event)
+                            session.pending_call = (_call_digest(event), call_identity(catalog, event["name"]))
                             session.pending = {event["id"]}
                             session.lock.release()
                             session.timer = asyncio.get_running_loop().call_later(timeout, expire, key, session)
@@ -581,6 +600,7 @@ def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SE
                             if len(idle) >= min(4, max_sessions):
                                 retire(next(iter(idle)))
                             session.pending.clear()
+                            session.pending_call = None
                             sessions.pop(key)
                             session.lock.release()
                             idle[idle_key] = session
