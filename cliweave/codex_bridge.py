@@ -6,6 +6,7 @@ import json
 import logging
 import uuid
 from dataclasses import replace
+from itertools import groupby
 
 from .agent_ir import resolve_tool, wire_name
 from .bridge import RELAY_PREAMBLE, TOOL_PREFIX, _error, checked_image, prompt_json, request_option_error
@@ -15,8 +16,35 @@ from .turn_cache import CodexTurnUsage
 
 _SEARCH_HINT = ": Use cw_ToolSearch for details before calling."
 _INDEX_HINT = ": cw_ToolSearch"
-_INDEX_GUIDE = ("Use cw_ToolSearch for deferred tool details. In exec, inspect ALL_TOOLS for "
-                "matching aliases and argument signatures before calling them.\n")
+_INDEX_GUIDE = ("Use cw_ToolSearch for deferred names (prefix + suffix if grouped). In exec, check ALL_TOOLS "
+                "for aliases and signatures before calling.\n")
+
+
+def _mcp_prefix(name):
+    match name.split("__", 2):
+        case ["mcp", server, suffix] if server and suffix:
+            return f"mcp__{server}__"
+    return None
+
+
+def _index_bytes(value):
+    # The JSON index travels as a string inside an input_text block.
+    return len(prompt_json(prompt_json(value)).encode())
+
+
+def _indexed_names(names):
+    # Names arrive sorted. Factor only the display index, never the registered aliases.
+    for prefix, group in groupby(names, _mcp_prefix):
+        if not prefix:
+            yield from group
+            continue
+        batch = list(group)
+        if len(batch) > 1:
+            entry = {"prefix": prefix, "suffixes": [name[len(prefix):] for name in batch]}
+            if _index_bytes([entry]) < _index_bytes(batch):
+                yield entry
+                continue
+        yield from batch
 
 
 def _references(content):
@@ -84,7 +112,7 @@ class CodexBridgeSession(RPCBridgeSession):
         budget = len(names) * (len(_SEARCH_HINT) - len(_INDEX_HINT))
         if sum(len(tool["description"]) for tool in upfront) >= budget:
             return None
-        index = prompt_json({"tools": upfront, "deferred_tools": list(names)})
+        index = prompt_json({"tools": upfront, "deferred_tools": list(_indexed_names(names))})
         overhead = len(prompt_json({"type": "input_text", "text": index}).encode()) + len(prompt_json(_INDEX_GUIDE))
         if overhead >= budget:
             return None

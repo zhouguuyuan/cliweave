@@ -258,6 +258,36 @@ def test_codex_code_mode_index_preserves_upfront_tools_within_hint_budget():
     assert json.loads(result)['deferred_tools'] == sorted(t['name'] for t in tools)
 
 
+def test_codex_index_groups_only_repeated_mcp_prefixes_without_changing_aliases():
+    import json
+
+    from cliweave.agent_ir import resolve_tool, wire_name
+
+    search, *tools = search_catalog()
+    prefixes = ('mcp__warehouse_catalog__', 'mcp__warehouse_catalog_production_workspace__')
+    for i, tool in enumerate(tools):
+        tool['name'] = prefixes[i % 2] + f'get__item_{i // 2}'
+    # Two 28-byte prefixes save raw JSON characters but lose bytes after escaping.
+    flat = ['Read', 'mcp__solo__get', 'mcp____missing', 'mcp__service__', 'mcp__only',
+            'mcp__abcdefghijklmnopqrstu__a', 'mcp__abcdefghijklmnopqrstu__b']
+    tools.extend({**tools[0], 'name': name} for name in flat)
+    session = CodexBridgeSession(SimpleNamespace(model='fixture'))
+    session._configure_tools({'tools': [search, *reversed(tools)]})
+    specs = session._dynamic_tools([])
+    index = session._code_mode_index(specs)
+    assert index is not None
+    entries = json.loads(index)['deferred_tools']
+    assert [e for e in entries if isinstance(e, str)] == sorted(flat)
+    assert [e for e in entries if isinstance(e, dict)] == [
+        {'prefix': p, 'suffixes': sorted(f'get__item_{i}' for i in range(40))} for p in prefixes]
+    assert [s['name'] for s in specs] == [t['name'] for t in session._native_tools()]
+    for tool in tools:
+        alias = wire_name(tool['name'])
+        assert resolve_tool(session._names, alias, {'id': 'one'})['name'] == tool['name']
+    with pytest.raises(ValueError):
+        resolve_tool(session._names, 'cw_get__item_7', {'id': 'one'})
+
+
 def test_codex_repeated_references_keep_originals_and_refresh_after_compaction():
     async def run():
         import json
