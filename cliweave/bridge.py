@@ -357,6 +357,10 @@ class ClaudeBridgeSession:
         root = Path(self._tmp.name)
         try:
             session = prepare_session("claude-official", self._prepare_cwd(), self.target.model)
+            # This process is only a model backend: tool calls run on the caller under the caller's hooks.
+            # User/plugin hooks here would re-run on the serialized transcript (keyword routing, workspace
+            # registration of the temp cwd, SessionEnd workers) and inject context into the model. Managed hooks still apply.
+            session.settings["disableAllHooks"] = True
             if self.execution_account:
                 session.environment.update(await self.proxy_environment())
             _, code = await asyncio.to_thread(session_status, session)

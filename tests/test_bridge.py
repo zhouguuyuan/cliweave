@@ -70,7 +70,7 @@ args=sys.argv[1:]
 raw=sys.stdin.read()
 Path('capture.json').write_text(json.dumps([args,Path(args[args.index('--system-prompt-file')+1]).read_text(),json.loads(raw)]))
 print(json.dumps({'type':'result','subtype':'success','is_error':False}))'''
-        native = SimpleNamespace(cwd=tmp_path, environment={}, command=lambda *args: [sys.executable, '-c', source, *args])
+        native = SimpleNamespace(cwd=tmp_path, environment={}, settings={}, command=lambda *args: [sys.executable, '-c', source, *args])
         host = SimpleNamespace(prepare_session=lambda *args: native, session_status=lambda session: ({}, 0))
         session = ClaudeBridgeSession(SimpleNamespace(model='fixture'), connection=host, timeout=3)
         tools = [{'name': name, 'input_schema': {}} for name in ['Unused', 'Selected']]
@@ -85,6 +85,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False}))'''
             assert prompt['messages'][1]['content'] == [{'type': 'text', 'text': 'visible'}]
             assert len(messages[1]['content']) == 3
             assert '--strict-mcp-config' in args and args[args.index('--tools')+1] == ''
+            assert native.settings == {'disableAllHooks': True}
             servers = json.loads(args[args.index('--mcp-config')+1])['mcpServers']
             assert 'Unused' not in system
             if kind == 'none':
