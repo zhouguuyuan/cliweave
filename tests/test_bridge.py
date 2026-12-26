@@ -1,6 +1,7 @@
 """Bridge history continuation, image conversion, and lost-session boundaries without real model requests."""
 import asyncio
 import json
+import os
 import sys
 from types import SimpleNamespace
 
@@ -96,15 +97,16 @@ def test_image_turn_limit_includes_history_and_framing(monkeypatch):
 @pytest.mark.parametrize('kind', ['none', 'tool'])
 def test_native_start_exposes_only_effective_mapping(kind, with_images, tmp_path):
     async def run():
-        source = '''import json,sys
+        source = '''import json,os,sys
 from pathlib import Path
 args=sys.argv[1:]
 raw=sys.stdin.read()
 if '--input-format' in args:
     assert raw.endswith(chr(10)) and raw.count(chr(10)) == 1
 Path('capture.json').write_text(json.dumps([args,Path(args[args.index('--system-prompt-file')+1]).read_text(),json.loads(raw)]))
+Path('env.txt').write_text(os.environ.get('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'unset'))
 print(json.dumps({'type':'result','subtype':'success','is_error':False}))'''
-        native = SimpleNamespace(cwd=tmp_path, environment={}, settings={}, command=lambda *args: [sys.executable, '-c', source, *args])
+        native = SimpleNamespace(cwd=tmp_path, environment=dict(os.environ), settings={}, command=lambda *args: [sys.executable, '-c', source, *args])
         host = SimpleNamespace(prepare_session=lambda *args: native, session_status=lambda session: ({}, 0))
         session = ClaudeBridgeSession(SimpleNamespace(model='fixture'), connection=host, timeout=3)
         tools = [{'name': name, 'input_schema': {}} for name in ['Unused', 'Selected']]
@@ -139,6 +141,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False}))'''
             assert len(messages[1]['content']) == 3
             assert '--strict-mcp-config' in args and args[args.index('--tools')+1] == ''
             assert native.settings == {'disableAllHooks': True}
+            assert (tmp_path / 'env.txt').read_text() == '1' and 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC' not in native.environment
             servers = json.loads(args[args.index('--mcp-config')+1])['mcpServers']
             assert 'Unused' not in system
             if kind == 'none':

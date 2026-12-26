@@ -427,6 +427,9 @@ class ClaudeBridgeSession:
                 # Allow only side-effect-free relays; the caller still approves actual tools.
                 arguments += ["--allowedTools", ",".join(allowed)]
             env = dict(session.environment)
+            # A model backend needs no updater, telemetry, error reporting or flag fetches; they add about 0.4 s
+            # before the request and 0.8 s of exit delay after the result. Quota events come from inference headers.
+            env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
             if type(body.get("max_tokens")) is int and body["max_tokens"] > 0:
                 env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(body["max_tokens"])
             self.process = await asyncio.create_subprocess_exec(*session.command(*arguments),
