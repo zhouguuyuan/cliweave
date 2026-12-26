@@ -22,9 +22,12 @@ Open `http://127.0.0.1:47321/` and connect using the `management.key` file ident
 cliweave route list
 cliweave front --client claude --model codex/gpt-5.6-luna --cwd /path/to/project
 cliweave front --client codex --model claude-official --cwd /path/to/project
+cliweave front --client pi --model codex/gpt-5.6-luna --cwd /path/to/project
 # Single-turn requests also pass through the native frontend.
 cliweave front --client claude --model codex/gpt-5.6-luna --print --prompt 'Reply only OK'
 ```
+
+`--client pi` loads a temporary, private Pi extension that registers a `cliweave` Messages provider for the alias; the client key stays in the `CLIWEAVE_CLIENT_KEY` environment variable, and the file is removed on exit. Pi's other extensions, skills and settings still load. Pi's Messages provider sends no session header, so the extension puts its session ID in `metadata.user_id` as `{"session_id": …}`, the same form Claude Code uses, for routing and history ownership; `--reuse-thread` adds `x-cliweave-thread-reuse: 1`. The model is registered without Pi thinking levels (the native backend keeps its own reasoning setting) and with a 200k context / 32k output budget for Pi compaction. Pi has no `--` terminator, so `--prompt` values starting with `-` or `@` are rejected.
 
 Model names must come from the account's own catalog; the examples are not guaranteed to be available to every account. Generation consumes native quota. Health checks and gateway/native model catalog queries do not submit inference. The service binds only to loopback. Separate gateway authentication does not provide public TLS, multi-tenant isolation, or public deployment guarantees: **do not expose it directly to public or multi-tenant networks**. An existing process manager can supervise the service. The deployer configures native client installation, sign-in, and egress; do not copy personal credentials into images.
 

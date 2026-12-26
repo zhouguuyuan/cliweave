@@ -46,8 +46,8 @@ def add_commands(commands):
     remove = actions.add_parser("remove")
     remove.add_argument("alias")
     remove.add_argument("--account", required=True)
-    front = commands.add_parser("front", help="Connect the Claude Code/Codex frontend to local CliWeave for this invocation, preserving shared configuration")
-    front.add_argument("--client", choices=("claude", "codex"), required=True)
+    front = commands.add_parser("front", help="Connect the Claude Code/Codex/Pi frontend to local CliWeave for this invocation, preserving shared configuration")
+    front.add_argument("--client", choices=("claude", "codex", "pi"), required=True)
     front.add_argument("--model", required=True, help="Registered route alias")
     front.add_argument("--url", default="http://127.0.0.1:47321")
     front.add_argument("--home")
@@ -58,6 +58,22 @@ def add_commands(commands):
                        help="Codex only: persist an empty native template including tool descriptions and schemas for independent starts")
     front.add_argument("--reuse-thread", action="store_true",
                        help="Allow matching Codex backend turns to retain an idle native thread for up to 600 seconds (automatic with a Claude Code session ID)")
+
+
+def _pi_extension(url, alias, reuse_thread):
+    # Pi reads provider settings from extensions; this file holds no key (Pi resolves the env var name) and is removed on exit.
+    # Pi's Messages provider sends no session header, so expose its session ID in the Claude Code metadata form CliWeave routes on.
+    headers = {"x-cliweave-thread-reuse": "1"} if reuse_thread else {}
+    return f"""export default function (pi) {{
+  pi.registerProvider("cliweave", {{ baseUrl: {json.dumps(url)}, api: "anthropic-messages", apiKey: "CLIWEAVE_CLIENT_KEY",
+    headers: {json.dumps(headers)}, models: [{{ id: {json.dumps(alias)}, name: {json.dumps(alias)}, reasoning: false,
+    input: ["text"], contextWindow: 200000, maxTokens: 32000, cost: {{ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }} }}] }});
+  pi.on("before_provider_request", (event, ctx) => {{
+    if (ctx.model?.provider !== "cliweave") return;
+    return {{ ...event.payload, metadata: {{ user_id: JSON.stringify({{ session_id: ctx.sessionManager.getSessionId() }}) }} }};
+  }});
+}}
+"""
 
 
 def _codex_front_model(targets, alias, executable):
@@ -212,6 +228,20 @@ def run(args):
                     command += ["--print", "--output-format", "json"]
                 if args.prompt is not None:
                     command += ["--", args.prompt]
+                return subprocess.call(command, cwd=args.cwd, env=env)
+        elif args.client == "pi":
+            # Pi has no "--" terminator: a leading "-" or "@" would be parsed as an option or file argument.
+            if args.prompt is not None and args.prompt.startswith(("-", "@")):
+                raise ValueError("Pi frontend prompts cannot start with '-' or '@'")
+            env["CLIWEAVE_CLIENT_KEY"] = key
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".ts", prefix="frontend-", dir=store.home) as extension:
+                extension.write(_pi_extension(url, args.model, args.reuse_thread))
+                extension.flush()
+                command = [executable, "--extension", extension.name, "--provider", "cliweave", "--model", args.model]
+                if args.print_mode:
+                    command += ["--print", "--mode", "json"]
+                if args.prompt is not None:
+                    command.append(args.prompt)
                 return subprocess.call(command, cwd=args.cwd, env=env)
         else:
             env["CLIWEAVE_CLIENT_KEY"] = key

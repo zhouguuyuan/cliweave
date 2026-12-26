@@ -85,6 +85,35 @@ def test_frontend_uses_native_permissions_without_leaking_key_in_argv(tmp_path, 
         assert not list(store.home.glob("frontend-*.json"))
 
 
+@pytest.mark.parametrize("reuse", [False, True])
+def test_pi_frontend_uses_a_private_extension_without_the_key(tmp_path, monkeypatch, capsys, reuse):
+    store = Store(tmp_path / "state")
+    store.add_account("backend", "codex")
+    store.route("codex/native-fixture", "backend", "native-fixture")
+    key = store.key("client")
+    monkeypatch.setattr("cliweave.account_cli.shutil.which", lambda name: "/native/" + name)
+    seen = {}
+    def call(command, cwd, env):
+        path = Path(command[command.index("--extension") + 1])
+        seen.update(command=command, env=env, source=path.read_text(), mode=path.stat().st_mode)
+        return 0
+    monkeypatch.setattr("subprocess.call", call)
+    flags = ["--reuse-thread"] if reuse else []
+    assert cli.main(["front", "--client", "pi", "--home", str(store.home), "--model", "codex/native-fixture",
+                     "--cwd", str(tmp_path), "--print", "--prompt", "OK", *flags]) == 0
+    argv, source = seen["command"], seen["source"]
+    assert argv[0] == "/native/pi" and argv[-1] == "OK" and "--print" in argv
+    assert argv[argv.index("--provider") + 1] == "cliweave" and argv[argv.index("--model") + 1] == "codex/native-fixture"
+    assert seen["env"]["CLIWEAVE_CLIENT_KEY"] == key and key not in " ".join(argv) and key not in source
+    assert seen["mode"] & 0o077 == 0 and '"http://127.0.0.1:47321"' in source and "session_id" in source
+    assert ('"x-cliweave-thread-reuse": "1"' in source) == reuse
+    assert not list(store.home.glob("frontend-*"))
+    seen.clear()
+    assert cli.main(["front", "--client", "pi", "--home", str(store.home), "--model", "codex/native-fixture",
+                     "--cwd", str(tmp_path), "--prompt=-x"]) == 2
+    assert "cannot start" in capsys.readouterr().err and not seen
+
+
 def test_codex_direct_catalog_is_private_and_only_for_the_selected_model(tmp_path, monkeypatch):
     store = Store(tmp_path / "state")
     store.add_account("backend", "codex")
