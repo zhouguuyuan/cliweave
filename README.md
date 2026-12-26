@@ -114,7 +114,7 @@ See the [interoperability guide](docs/interoperability.md) for protocol fidelity
 
 - **Local deployment.** Bind to loopback. Public TLS and multi-tenant isolation are outside the current deployment model.
 - **Native authentication.** CliWeave registers profile directories; it does not extract or copy subscription tokens. Official permissions, hooks, and organization policies remain authoritative.
-- **Honest limits.** Direct image, document, audio, and video histories are unsupported. Codex/agy output-token limits are advisory, not hard spending caps.
+- **Honest limits.** The native Claude plugin accepts [inline user images](docs/usage.md#session-boundaries-and-recovery). Direct document, audio, and video histories remain unsupported. Codex/agy output-token limits are advisory, not hard spending caps.
 - **Session continuity.** Active tool turns require the same server instance. Restarting loses live sessions; missing native completion evidence is reported as failure.
 - **Explicit execution.** An already-started request is not silently replayed through another account. Quota observations depend on each CLI; unknown usage stays unknown.
 

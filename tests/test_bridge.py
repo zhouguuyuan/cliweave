@@ -61,13 +61,47 @@ def test_model_mapping_filters_tools_before_adapting_without_renumbering(kind, k
     assert {k: v['name'] for k, v in session._names.items()} == {key: key.removeprefix("cw_") for key in keys}
 
 
+@pytest.mark.parametrize('role,block', [
+    ('user', {'type': 'image'}),
+    ('user', {'type': 'image', 'source': {'type': 'url', 'url': 'https://example.invalid/a.png'}}),
+    ('user', {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'bad!'}}),
+    ('user', {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/svg+xml', 'data': 'YQ=='}}),
+    ('assistant', {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'YQ=='}}),
+    ('user', {'type': 'tool_result', 'content': [{'type': 'image'}]}),
+    ('user', {'type': 'document'}), ('user', {'type': 'video'}), ('user', {'type': 'audio'}),
+])
+def test_invalid_native_media_fails_before_session_preparation(role, block):
+    host = SimpleNamespace(prepare_session=pytest.fail, session_status=pytest.fail)
+    session = ClaudeBridgeSession(SimpleNamespace(model='fixture'), connection=host)
+    result = asyncio.run(session.start({'messages': [{'role': role, 'content': [block]}]}))
+    assert result['error']['code'] == 'unsupported_native_content'
+    assert not session.runner_started()
+
+
+def test_image_turn_limit_includes_history_and_framing(monkeypatch):
+    from cliweave import bridge
+
+    image = {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/webp', 'data': 'YQ=='}}
+    body = {'messages': [{'role': 'user', 'content': [image]}]}
+    raw, structured = bridge._claude_input(body)
+    assert structured
+    monkeypatch.setattr(bridge, 'LIMIT', len(raw))
+    assert bridge._claude_input(body)[0] == raw
+    body['messages'].append({'role': 'user', 'content': 'What is shown?'})
+    with pytest.raises(ValueError, match='exceeds'):
+        bridge._claude_input(body)
+
+
+@pytest.mark.parametrize('with_images', [False, True])
 @pytest.mark.parametrize('kind', ['none', 'tool'])
-def test_native_start_exposes_only_effective_mapping(kind, tmp_path):
+def test_native_start_exposes_only_effective_mapping(kind, with_images, tmp_path):
     async def run():
         source = '''import json,sys
 from pathlib import Path
 args=sys.argv[1:]
 raw=sys.stdin.read()
+if '--input-format' in args:
+    assert raw.endswith(chr(10)) and raw.count(chr(10)) == 1
 Path('capture.json').write_text(json.dumps([args,Path(args[args.index('--system-prompt-file')+1]).read_text(),json.loads(raw)]))
 print(json.dumps({'type':'result','subtype':'success','is_error':False}))'''
         native = SimpleNamespace(cwd=tmp_path, environment={}, settings={}, command=lambda *args: [sys.executable, '-c', source, *args])
@@ -79,8 +113,27 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False}))'''
             messages = [{'role': 'user', 'content': '测试'}, {'role': 'assistant', 'content': [
                 {'type': 'thinking', 'signature': 'secret'}, {'type': 'redacted_thinking', 'data': 'hidden'},
                 {'type': 'text', 'text': 'visible'}]}]
+            images = [{'type': 'image', 'source': {'type': 'base64', 'media_type': mime, 'data': data}}
+                      for mime, data in [('image/jpeg', '/9j/2Q=='), ('image/png', 'iVBORw0KGgo=')]]
+            if with_images:
+                messages.append({'role': 'user', 'content': [images[0], {'type': 'text', 'text': '比较\n两图'}, images[1]]})
+            original = json.dumps(messages)
             await session.start({'messages': messages, 'tools': tools, 'tool_choice': choice})
             args, system, prompt = json.loads((tmp_path / 'capture.json').read_text())
+            assert json.dumps(messages) == original
+            if with_images:
+                assert args[args.index('--input-format') + 1] == 'stream-json'
+                assert prompt['type'] == 'user' and prompt['message']['role'] == 'user'
+                blocks = prompt['message']['content']
+                assert blocks[:-1] == images and blocks[-1]['type'] == 'text'
+                assert all(i['source']['data'] not in blocks[-1]['text'] + system + str(args) for i in images)
+                prompt = json.loads(blocks[-1]['text'])
+                assert prompt['messages'][-1]['content'] == [
+                    {'type': 'image', 'attachment': 1}, {'type': 'text', 'text': '比较\n两图'},
+                    {'type': 'image', 'attachment': 2}]
+            else:
+                assert '--input-format' not in args
+            assert prompt['tool_choice'] == choice
             assert 'never replay' in system and 'Never claim' in system
             assert prompt['messages'][1]['content'] == [{'type': 'text', 'text': 'visible'}]
             assert len(messages[1]['content']) == 3

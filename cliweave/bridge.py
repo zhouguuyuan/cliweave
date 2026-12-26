@@ -250,21 +250,43 @@ def _mcp_content(content):
     return result
 
 
-def has_history_media(messages):
+def _claude_input(body):
+    """Keep the ordered JSON transcript, with real image attachments on one native user turn."""
+    messages = prompt_messages(body.get("messages", []))
+    images = []
     for message in messages:
-        content = message.get("content", [])
+        content = message.get("content")
         if not isinstance(content, list):
             continue
-        for block in content:
+        for index, block in enumerate(content):
             if not isinstance(block, dict):
                 continue
-            if block.get("type") in {"image", "document", "audio", "video"}:
-                return True
-            nested = block.get("content") if block.get("type") == "tool_result" else None
-            if isinstance(nested, list) and any(isinstance(item, dict) and item.get("type") in {
-                    "image", "document", "audio", "video"} for item in nested):
-                return True
-    return False
+            kind = block.get("type")
+            if kind == "image":
+                source = block.get("source")
+                if (message.get("role") != "user" or not isinstance(source, dict)
+                        or source.get("type") != "base64"):
+                    raise ValueError("Only inline user images are supported")
+                mime, data = checked_image(source.get("media_type"), source.get("data"))
+                if mime not in {"image/jpeg", "image/png", "image/gif", "image/webp"}:
+                    raise ValueError("Unsupported image format")
+                images.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}})
+                content[index] = {"type": "image", "attachment": len(images)}
+            elif kind in {"document", "audio", "video"}:
+                raise ValueError("Unsupported media")
+            elif kind == "tool_result" and isinstance(block.get("content"), list):
+                if any(isinstance(item, dict) and item.get("type") in {"image", "document", "audio", "video"}
+                       for item in block["content"]):
+                    raise ValueError("Unsupported media in imported tool results")
+    prompt = prompt_json({"messages": messages, "tool_choice": body.get("tool_choice", {"type": "auto"})})
+    if not images:
+        return prompt.encode(), False
+    content = [*images, {"type": "text", "text": prompt}]
+    turn = {"type": "user", "message": {"role": "user", "content": content}}
+    encoded = (prompt_json(turn) + "\n").encode()
+    if len(encoded) > LIMIT:
+        raise ValueError("Image turn exceeds 8 MiB")
+    return encoded, True
 
 
 class ClaudeBridgeSession:
@@ -350,9 +372,10 @@ class ClaudeBridgeSession:
             return _error("unsupported_platform", "Model bridge requires POSIX Unix sockets; model not started")
         prepare_session = self.connection.prepare_session
         session_status = self.connection.session_status
-        # A live tool result may carry an image through MCP; a fresh process cannot reconstruct that image from JSON history.
-        if has_history_media(body.get("messages", [])):
-            return _error("unsupported_native_content", "Native bridge does not support multimodal history; model not started")
+        try:
+            prompt, has_images = _claude_input(body)
+        except (TypeError, ValueError):
+            return _error("unsupported_native_content", "Invalid history or unsupported media; use inline base64 user images (JPEG, PNG, GIF or WebP) within 8 MiB; model not started")
         self._tmp = tempfile.TemporaryDirectory(prefix="cliweave-claude-")
         root = Path(self._tmp.name)
         try:
@@ -377,6 +400,8 @@ class ClaudeBridgeSession:
             # Tool descriptions already carry original names; do not duplicate the catalog in the prompt.
             relay = RELAY_PREAMBLE + ("Use only registered mcp__cliweave__ tools."
                                       if self._names else "No tools are provided for this turn.")
+            if has_images:
+                relay += " Image attachment numbers in the JSON refer to the supplied images in order, starting at 1."
             system_text = relay + ("\n\nCaller instructions:\n" + system_text if system_text else "")
             system_path = root / "system.txt"
             system_path.write_text(system_text, encoding="utf-8")
@@ -393,6 +418,8 @@ class ClaudeBridgeSession:
                          "--verbose", "--include-partial-messages", "--no-session-persistence",
                          "--system-prompt-file", str(system_path), "--tools", "", "--disable-slash-commands",
                          "--strict-mcp-config", "--mcp-config", json.dumps(mcp)]
+            if has_images:
+                arguments += ["--input-format", "stream-json"]
             effort = body.get("output_config", {}).get("effort")
             if effort in {"low", "medium", "high", "xhigh", "max"}:
                 arguments += ["--effort", effort]
@@ -407,8 +434,7 @@ class ClaudeBridgeSession:
                 stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=LIMIT)
             self._spawn(self._pump())
             self._spawn(self._drain_stderr())
-            prompt = prompt_json({"messages": prompt_messages(body.get("messages", [])), "tool_choice": self.choice})
-            self.process.stdin.write(prompt.encode())
+            self.process.stdin.write(prompt)
             await self.process.stdin.drain()
             self.process.stdin.close()
             # init proves only process startup; wait for actual content, tools, or a terminal result before deciding whether streaming is safe.
