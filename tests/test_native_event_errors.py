@@ -128,6 +128,25 @@ def test_result_without_process_exit_is_timeout_not_success():
     asyncio.run(run())
 
 
+def test_long_tool_heartbeat_is_not_a_subagent():
+    # Shape captured from Claude Code 2.1.358 after a 30 s MCP call.
+    heartbeat = {"type": "tool_progress", "tool_use_id": "toolu_x-heartbeat-0", "tool_name": "mcp__cliweave__bash",
+                 "parent_tool_use_id": "toolu_x", "elapsed_time_seconds": 30}
+
+    async def run():
+        session = ClaudeBridgeSession(SimpleNamespace(model="synthetic"), timeout=3)
+        source = ('import json; print(json.dumps(' + repr(heartbeat) + ')); print(json.dumps(' + repr(RESULT) + '),flush=True)')
+        session.process = await asyncio.create_subprocess_exec(sys.executable, "-I", "-c", source,
+            stdout=asyncio.subprocess.PIPE, start_new_session=True)
+        try:
+            await session._pump()
+            event = session._queue.get_nowait()
+            assert event["type"] == "done", event
+        finally:
+            await session.close()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("changes,exit_code", [
     ({}, 7), ({"is_error": True}, 0), ({"subtype": "error_during_execution"}, 0),
     ({"permission_denials": [{"tool_name": "synthetic"}]}, 0),

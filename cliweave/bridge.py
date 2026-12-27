@@ -588,7 +588,9 @@ class ClaudeBridgeSession:
             if not isinstance(event, dict):
                 raise TypeError("Event is not an object")
             stage = "parent_tool"
-            if event.get("parent_tool_use_id"):
+            # Long MCP calls emit tool_progress heartbeats whose parent_tool_use_id names the running top-level call;
+            # only model content tagged with a parent comes from a subagent.
+            if event.get("parent_tool_use_id") and event.get("type") != "tool_progress":
                 raise ValueError("Model backend must not start subagents")
             return event
 
