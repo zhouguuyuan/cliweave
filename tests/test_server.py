@@ -229,7 +229,7 @@ def test_lost_bridge_tool_round_keeps_eligible_provider_or_rebinds(tmp_path, mon
     store = Store(tmp_path / "state")
     store.add_account("claude-account", "claude", str(tmp_path / "claude-account"))
     store.add_account("codex-account", "codex", str(tmp_path / "codex-account"))
-    store.route("native-pool", "claude-account", "claude-opus-5-5")
+    store.route("native-pool", "claude-account", "claude-opus-5-6")
     store.route("native-pool", "codex-account", "gpt-6.3-astra")
     app = server.create_app(store=store, api_key="client", management_key="admin")
 

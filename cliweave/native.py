@@ -102,7 +102,7 @@ def prepare_session(channel: str, cwd: str, model: str | None = None,
     executable = shutil.which("claude")
     if executable is None:
         raise ValueError("Official Claude Code not found; install the official client and ensure claude is on PATH")
-    selected_model = model or "claude-opus-5-5"
+    selected_model = model or "claude-opus-5-6"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/\[\]-]{0,127}", selected_model):
         raise ValueError("--model requires a model identifier without command arguments or whitespace")
     if channel == "claude-official" and not (

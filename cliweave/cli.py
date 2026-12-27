@@ -54,7 +54,7 @@ def main(argv=None):
     serve = commands.add_parser("serve", help="Serve a local Anthropic Messages upstream for compatible gateways")
     serve.add_argument("--host", choices=("127.0.0.1", "::1"), default="127.0.0.1")
     serve.add_argument("--port", type=int, default=47321)
-    serve.add_argument("--model", default="claude-opus-5-5")
+    serve.add_argument("--model", default="claude-opus-5-6")
     serve.add_argument("--timeout", type=float, default=600)
     serve.add_argument("--max-sessions", type=int, default=DEFAULT_MAX_SESSIONS)
     serve.add_argument("--home", help="Directory for account registrations, routes, and private gateway keys")

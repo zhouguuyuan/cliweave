@@ -50,7 +50,7 @@ def test_claude_official_clears_route_but_keeps_native_guard_home_and_rules(tmp_
     before = dict(os.environ)
     session = native.prepare_session("claude-official", str(tmp_path))
     env = session.environment
-    assert session.model == "claude-opus-5-5"
+    assert session.model == "claude-opus-5-6"
     assert env["ANTHROPIC_BASE_URL"] == native.OFFICIAL_ENDPOINT
     for key in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_PROFILE", "ANTHROPIC_IDENTITY_TOKEN",
                 "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_SUBAGENT_MODEL"):

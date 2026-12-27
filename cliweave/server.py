@@ -240,7 +240,7 @@ def _usage(value):
     return result
 
 
-def create_app(model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SESSIONS, *, store=None, api_key=None, management_key=None):
+def create_app(model="claude-opus-5-6", timeout=600, max_sessions=DEFAULT_MAX_SESSIONS, *, store=None, api_key=None, management_key=None):
     if not 1 <= timeout <= 3600 or type(max_sessions) is not int or not 1 <= max_sessions <= SESSION_LIMIT:
         raise ValueError(f"Timeout must be 1–3600 seconds and session limit 1–{SESSION_LIMIT}")
     if store is not None and (not api_key or not management_key or api_key == management_key):

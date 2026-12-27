@@ -158,7 +158,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False}))'''
 
 def test_mixed_user_message_is_preserved_in_tool_continuation():
     async def run():
-        session = ClaudeBridgeSession(SimpleNamespace(model="claude-opus-5-5"))
+        session = ClaudeBridgeSession(SimpleNamespace(model="claude-opus-5-6"))
         session.continuation({"messages": [
             {"role": "assistant", "content": [{"type": "tool_use", "id": "call"}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call", "content": "Result"},
@@ -194,7 +194,7 @@ def test_import_does_not_restart_lost_native_tools(call_id, expected):
 
 def test_schema_external_ref_never_fetches_or_hands_out_tool(monkeypatch):
     async def run():
-        session = ClaudeBridgeSession(SimpleNamespace(model="claude-opus-5-5"))
+        session = ClaudeBridgeSession(SimpleNamespace(model="claude-opus-5-6"))
         session._names = {"t0": {"name": "Read", "input_schema": {"$ref": "https://example.invalid/schema"}}}
         monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: pytest.fail("Schema must not access the network"))
         reader = asyncio.StreamReader()
@@ -292,7 +292,7 @@ def test_successful_result_can_wait_longer_than_five_seconds_for_real_exit():
 
 
 def test_success_requires_real_process_and_success_event():
-    session = ClaudeBridgeSession(SimpleNamespace(model="claude-opus-5-5"))
+    session = ClaudeBridgeSession(SimpleNamespace(model="claude-opus-5-6"))
     event = {"type": "done", "status": "success", "native_exit_code": 0}
     assert not session.completed(event)
     session.process = SimpleNamespace(returncode=1)

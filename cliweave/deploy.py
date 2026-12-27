@@ -213,7 +213,7 @@ def _systemctl(*args):
     return out
 
 
-def install(instance="default", port=None, home=None, *, model="claude-opus-5-5", timeout=600, max_sessions=DEFAULT_MAX_SESSIONS,
+def install(instance="default", port=None, home=None, *, model="claude-opus-5-6", timeout=600, max_sessions=DEFAULT_MAX_SESSIONS,
             pass_env=(), pass_proxy=False, adopt=False, start=True, enable_linger=False, out=print):
     if type(max_sessions) is not int or not 1 <= max_sessions <= SESSION_LIMIT:
         raise ValueError(f"Session limit must be 1–{SESSION_LIMIT}")
@@ -401,7 +401,7 @@ def add_commands(commands):
     service = commands.add_parser("service", help="Persistent systemd --user service").add_subparsers(dest="action", required=True)
     install_parser = service.add_parser("install", help="Write owned unit, enable, and start")
     target(install_parser)
-    install_parser.add_argument("--model", default="claude-opus-5-5")
+    install_parser.add_argument("--model", default="claude-opus-5-6")
     install_parser.add_argument("--timeout", type=float, default=600)
     install_parser.add_argument("--max-sessions", type=int, default=DEFAULT_MAX_SESSIONS)
     install_parser.add_argument("--pass-env", action="append", default=[], metavar="NAME", help="Pass an environment variable to the unit; repeatable")

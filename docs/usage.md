@@ -7,7 +7,7 @@ This reference covers operations, compatibility, and verification. For a first r
 ## Standalone deployment
 
 ```bash
-cliweave serve --host 127.0.0.1 --port 47321 --model claude-opus-5-5 --max-sessions 64
+cliweave serve --host 127.0.0.1 --port 47321 --model claude-opus-5-6 --max-sessions 64
 # In another terminal: startup registers installed clients' default native directories without reading credentials.
 cliweave account list
 cliweave account models local-codex --register
@@ -69,7 +69,7 @@ An alias may contain routes from different native providers. Each model must com
 For example, replace each example model below with an ID returned by `cliweave account models ACCOUNT`. The account IDs must already exist. Use `native-pool` as the client's `model`:
 
 ```bash
-cliweave route set native-pool --account local-claude --model claude-opus-5-5
+cliweave route set native-pool --account local-claude --model claude-opus-5-6
 cliweave route set native-pool --account local-codex --model gpt-6.1-sol
 cliweave route set native-pool --account local-agy --model gemini-4-hydrogen
 cliweave route list
