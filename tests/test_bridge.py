@@ -106,6 +106,35 @@ def test_claude_preserves_tool_image_history_and_attachment_order():
     assert not any(image['source']['data'] in blocks[-1]['text'] for image in images)
 
 
+def test_history_cache_is_append_stable_and_preserves_exact_caller_json(monkeypatch):
+    from cliweave import bridge
+
+    body = {'messages': [{'role': 'user', 'content': 'first'},
+                         {'role': 'assistant', 'content': [{'type': 'thinking', 'thinking': 'hidden'},
+                                                           {'type': 'text', 'text': 'answer'}]},
+                         {'role': 'user', 'content': '长文本\\n"' * 3000}], 'tool_choice': {'type': 'none'}}
+
+    def chunks():
+        plain, structured = bridge._claude_input(body)
+        assert not structured
+        cached, structured = bridge._claude_input(body, history_cache=True)
+        assert structured
+        blocks = json.loads(cached)['message']['content']
+        assert ''.join(b['text'] for b in blocks).encode() == plain
+        assert [b['cache_control'] for b in blocks if 'cache_control' in b] == [{'type': 'ephemeral'}]
+        return [b['text'] for b in blocks]
+
+    earlier = chunks()
+    assert len(earlier) == 3
+    body['messages'].extend([{'role': 'assistant', 'content': 'ok'}, {'role': 'user', 'content': 'more' * 3000}])
+    assert chunks()[:-2] == earlier[:-1]
+    body['messages'][0]['content'] = 'changed'
+    assert chunks()[0] != earlier[0]
+    plain = bridge._claude_input(body)
+    monkeypatch.setattr(bridge, 'LIMIT', len(plain[0]))
+    assert bridge._claude_input(body, history_cache=True) == plain
+
+
 def test_image_turn_limit_includes_history_and_framing(monkeypatch):
     from cliweave import bridge
 
@@ -115,6 +144,7 @@ def test_image_turn_limit_includes_history_and_framing(monkeypatch):
     assert structured
     monkeypatch.setattr(bridge, 'LIMIT', len(raw))
     assert bridge._claude_input(body)[0] == raw
+    assert bridge._claude_input(body, history_cache=True) == (raw, True)
     body['messages'].append({'role': 'user', 'content': 'What is shown?'})
     with pytest.raises(ValueError, match='exceeds'):
         bridge._claude_input(body)
@@ -122,7 +152,11 @@ def test_image_turn_limit_includes_history_and_framing(monkeypatch):
 
 @pytest.mark.parametrize('with_images', [False, True])
 @pytest.mark.parametrize('kind', ['none', 'tool'])
-def test_native_start_exposes_only_effective_mapping(kind, with_images, tmp_path):
+def test_native_start_exposes_only_effective_mapping(kind, with_images, tmp_path, monkeypatch):
+    # An explicit native cache opt-out still wins over the server's history optimization.
+    monkeypatch.setenv('CLIWEAVE_CLAUDE_HISTORY_CACHE', '5m')
+    monkeypatch.setenv('DISABLE_PROMPT_CACHING', '1')
+
     async def run():
         source = '''import json,os,sys
 from pathlib import Path

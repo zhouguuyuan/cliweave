@@ -124,9 +124,12 @@ def coalesce_messages(messages):
             block.get("type") == "tool_result" for block in content)
 
     merged = []
+    previous_results = False
     for message in messages:
+        # A run of pure results stays pure. Never rescan the growing output for each new result.
+        current_results = results_only(message)
         if merged and message["role"] == merged[-1]["role"] and (
-                message["role"] == "assistant" or results_only(message) and results_only(merged[-1])):
+                message["role"] == "assistant" or current_results and previous_results):
             previous = merged[-1]
             if isinstance(previous["content"], str):
                 previous["content"] = blocks(previous["content"])
@@ -134,6 +137,7 @@ def coalesce_messages(messages):
         else:
             content = message["content"]
             merged.append({**message, "content": list(content) if isinstance(content, list) else content})
+        previous_results = current_results
     return merged
 
 

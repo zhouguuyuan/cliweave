@@ -250,7 +250,32 @@ def _mcp_content(content):
     return result
 
 
-def _claude_input(body):
+def _history_blocks(messages, choice):
+    # Claude Code appends its own environment breakpoint AFTER the entire turn. A growing
+    # JSON array would invalidate that write, even if every prior message was identical.
+    # Separate only at message boundaries, keeping the exact JSON when concatenated.
+    blocks = []
+    parts = ['{"messages":[']
+    size = 0
+    for i, message in enumerate(messages):
+        piece = prompt_json(message)
+        if i:
+            parts.append(',')
+        parts.append(piece)
+        size += len(piece)
+        if not i or size >= 8192:
+            blocks.append({"type": "text", "text": "".join(parts)})
+            parts = []
+            size = 0
+    # Leave three slots for the CLI's native markers. Never copy caller cache hints.
+    if blocks:
+        blocks[-1]["cache_control"] = {"type": "ephemeral"}
+    parts.extend(['],"tool_choice":', prompt_json(choice), '}'])
+    blocks.append({"type": "text", "text": "".join(parts)})
+    return blocks
+
+
+def _claude_input(body, *, history_cache=False):
     """Keep the ordered JSON transcript, with real image attachments on one native user turn."""
     messages = prompt_messages(body.get("messages", []))
     images = []
@@ -281,12 +306,21 @@ def _claude_input(body):
 
     for message in messages:
         extract(message.get("content"), message.get("role"))
-    prompt = prompt_json({"messages": messages, "tool_choice": body.get("tool_choice", {"type": "auto"})})
+    choice = body.get("tool_choice", {"type": "auto"})
+
+    def encode_turn(blocks):
+        turn = {"type": "user", "message": {"role": "user", "content": [*images, *blocks]}}
+        return (prompt_json(turn) + "\n").encode()
+
+    if history_cache:
+        encoded = encode_turn(_history_blocks(messages, choice))
+        if len(encoded) <= LIMIT:
+            return encoded, True
+        # Extra framing must never reject an otherwise legal turn.
+    prompt = prompt_json({"messages": messages, "tool_choice": choice})
     if not images:
         return prompt.encode(), False
-    content = [*images, {"type": "text", "text": prompt}]
-    turn = {"type": "user", "message": {"role": "user", "content": content}}
-    encoded = (prompt_json(turn) + "\n").encode()
+    encoded = encode_turn([{"type": "text", "text": prompt}])
     if len(encoded) > LIMIT:
         raise ValueError("Image turn exceeds 8 MiB")
     return encoded, True
@@ -376,7 +410,8 @@ class ClaudeBridgeSession:
         prepare_session = self.connection.prepare_session
         session_status = self.connection.session_status
         try:
-            prompt, has_images = _claude_input(body)
+            history_cache = os.getenv("CLIWEAVE_CLAUDE_HISTORY_CACHE") == "5m"
+            prompt, structured = _claude_input(body, history_cache=history_cache)
         except (TypeError, ValueError):
             return _error("unsupported_native_content", "Invalid history or unsupported media; use inline base64 user images (JPEG, PNG, GIF or WebP) within 8 MiB; model not started")
         self._tmp = tempfile.TemporaryDirectory(prefix="cliweave-claude-")
@@ -403,8 +438,8 @@ class ClaudeBridgeSession:
             # Tool descriptions already carry original names; do not duplicate the catalog in the prompt.
             relay = RELAY_PREAMBLE + ("Use only registered mcp__cliweave__ tools."
                                       if self._names else "No tools are provided for this turn.")
-            if has_images:
-                relay += " Image attachment numbers in the JSON refer to the supplied images in order, starting at 1."
+            # A first image should not invalidate the entire caller system prefix.
+            relay += " Image attachment numbers in the JSON refer to the supplied images in order, starting at 1."
             system_text = relay + ("\n\nCaller instructions:\n" + system_text if system_text else "")
             system_path = root / "system.txt"
             system_path.write_text(system_text, encoding="utf-8")
@@ -421,7 +456,10 @@ class ClaudeBridgeSession:
                          "--verbose", "--include-partial-messages", "--no-session-persistence",
                          "--system-prompt-file", str(system_path), "--tools", "", "--disable-slash-commands",
                          "--strict-mcp-config", "--mcp-config", json.dumps(mcp)]
-            if has_images:
+            if history_cache and any(k.startswith("DISABLE_PROMPT_CACHING") and v for k, v in session.environment.items()):
+                history_cache = False
+                prompt, structured = _claude_input(body)
+            if structured:
                 arguments += ["--input-format", "stream-json"]
             effort = body.get("output_config", {}).get("effort")
             if effort in {"low", "medium", "high", "xhigh", "max"}:
@@ -430,6 +468,10 @@ class ClaudeBridgeSession:
                 # Allow only side-effect-free relays; the caller still approves actual tools.
                 arguments += ["--allowedTools", ",".join(allowed)]
             env = dict(session.environment)
+            if history_cache:
+                # A default 5m marker before the subscription CLI's trailing 1h marker is invalid.
+                # Keep all native breakpoints in the same TTL bucket, without buying a longer TTL.
+                env["FORCE_PROMPT_CACHING_5M"] = "1"
             # A model backend needs no updater, telemetry, error reporting or flag fetches; they add about 0.4 s
             # before the request and 0.8 s of exit delay after the result. Quota events come from inference headers.
             env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"

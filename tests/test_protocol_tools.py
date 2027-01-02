@@ -1,7 +1,27 @@
 """Handle Responses tool namespaces and unsupported parameters explicitly."""
 import pytest
 
-from cliweave.protocols import ProtocolError, normalize, response_item
+from cliweave.protocols import ProtocolError, coalesce_messages, normalize, response_item
+
+
+def test_coalesce_long_tool_runs_checks_each_block_once_and_preserves_questions():
+    checks = 0
+
+    class Result(dict):
+        def get(self, key, default=None):
+            nonlocal checks
+            checks += key == 'type'
+            return super().get(key, default)
+
+    results = [Result(type='tool_result', tool_use_id=str(i)) for i in range(500)]
+    run = [{'role': 'user', 'content': [b]} for b in results]
+    mixed = {'role': 'user', 'content': [{'type': 'tool_result'}, {'type': 'text', 'text': 'new question'}]}
+    question = {'role': 'user', 'content': 'another question'}
+    merged = coalesce_messages([*run[:250], mixed, question, *run[250:]])
+    assert merged == [{'role': 'user', 'content': results[:250]}, mixed, question,
+                      {'role': 'user', 'content': results[250:]}]
+    assert checks <= len(results)
+    assert all(len(m['content']) == 1 for m in run)
 
 
 @pytest.mark.parametrize("kind", ["function", "custom"])

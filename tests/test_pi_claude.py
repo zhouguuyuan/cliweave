@@ -59,17 +59,23 @@ def reply(model, read):
     return ''.join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
 
 
-def test_pi_reads_image_and_continues_with_real_clis(tmp_path, monkeypatch):
+@pytest.mark.parametrize('history_cache', [False, True])
+def test_pi_reads_image_and_continues_with_real_clis(tmp_path, monkeypatch, history_cache):
     from fastapi import FastAPI, Request, Response
 
     assert shutil.which('pi') and shutil.which('claude')
+    if history_cache:
+        monkeypatch.setenv('CLIWEAVE_CLAUDE_HISTORY_CACHE', '5m')
+    else:
+        monkeypatch.delenv('CLIWEAVE_CLAUDE_HISTORY_CACHE', raising=False)
     home = tmp_path / 'home'
     (home / '.claude').mkdir(parents=True)
     project = tmp_path / 'project'
     project.mkdir()
     (project / 'pixel.png').write_bytes(base64.b64decode(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='))
-    env = {'HOME': str(home), 'PATH': os.environ['PATH'], 'PI_CODING_AGENT_DIR': str(home / 'pi'), 'PI_OFFLINE': '1'}
+    env = {'HOME': str(home), 'PATH': os.environ['PATH'], 'PI_CODING_AGENT_DIR': str(home / 'pi'), 'PI_OFFLINE': '1',
+           'CLAUDE_CODE_PROMPT_CACHE_TTL': '1h'}
     store = Store(tmp_path / 'state')
     store.add_account('fixture', 'claude', str(home / '.claude'))
     store.route('claude-official', 'fixture', 'claude-opus-5-6')
@@ -117,10 +123,27 @@ def test_pi_reads_image_and_continues_with_real_clis(tmp_path, monkeypatch):
         assert len(requests) == 2
         result = next(b for b in requests[1]['messages'][-1]['content'] if b['type'] == 'tool_result')
         assert any(b['type'] == 'image' for b in result['content'])
-        second = ask('Explain the earlier image', '--session-id', first[0]['id'])
+        second = ask('Explain the earlier image\n' + 'context ' * 1200, '--session-id', first[0]['id'])
         assert not any(e['type'] == 'tool_execution_start' for e in second)
         assert len(requests) == 3
         # Claude Code can append a system environment message after the last user message.
         blocks = next(m['content'] for m in reversed(requests[-1]['messages']) if m['role'] == 'user')
         assert sum(b['type'] == 'image' for b in blocks) == 1
         assert any('"attachment":1' in b.get('text', '') and 'Explain the earlier image' in b['text'] for b in blocks)
+        assert requests[0]['system'][-1] == requests[2]['system'][-1]
+        if not history_cache:
+            assert not any('cache_control' in b for b in blocks)
+            return
+        ask('Continue after the long history', '--session-id', first[0]['id'])
+        assert len(requests) == 4
+        follow = next(m['content'] for m in requests[-1]['messages'] if m['role'] == 'user')
+        checkpoint, = [i for i, b in enumerate(blocks) if 'cache_control' in b]
+        assert 'Explain the earlier image' in blocks[checkpoint]['text']
+        assert blocks[:checkpoint + 1] == follow[:checkpoint + 1]
+        assert any('Continue after the long history' in b.get('text', '') for b in follow[checkpoint + 1:])
+        for request in requests:
+            native_blocks = [*request['system'], *request['tools'], *(b for m in request['messages']
+                             if isinstance(m['content'], list) for b in m['content'])]
+            controls = [b['cache_control'] for b in native_blocks if 'cache_control' in b]
+            assert len(controls) <= 4
+            assert all(c.get('ttl', '5m') == '5m' for c in controls)
