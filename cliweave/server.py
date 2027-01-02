@@ -237,6 +237,20 @@ def _usage(value):
     for key in ("cache_read_input_tokens", "cache_creation_input_tokens", "reasoning_tokens"):
         if type(value.get(key)) is int and value[key] >= 0:
             result[key] = value[key]
+    # These are subsets, not additional tokens. Only expose native fields that
+    # reconcile with this message, never a cumulative result from earlier tools.
+    cache = value.get("cache_creation")
+    if isinstance(cache, dict):
+        split = {k: cache[k] for k in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens") if k in cache}
+        total = result.get("cache_creation_input_tokens")
+        if (split and total is not None and all(type(n) is int and n >= 0 for n in split.values())
+                and (sum(split.values()) == total if len(split) == 2 else sum(split.values()) <= total)):
+            result["cache_creation"] = split
+    details = value.get("output_tokens_details")
+    if isinstance(details, dict):
+        thinking = details.get("thinking_tokens")
+        if type(thinking) is int and 0 <= thinking <= result["output_tokens"]:
+            result["output_tokens_details"] = {"thinking_tokens": thinking}
     return result
 
 

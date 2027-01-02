@@ -44,6 +44,8 @@ cliweave front --client pi --model claude-official --session-id "$sid" --print -
 
 Tested with Pi 1.12.0. `--print` forwards Pi JSONL unchanged and requires a zero process exit, final assistant `stopReason: stop` and non-aborted `agent_settled`. A failed provider request can otherwise exit zero. Inspect `message_end` for errors and `tool_execution_end` for tool outcomes; do not retry a failed turn blindly.
 
+Pi includes one-hour cache writes in `cacheWrite` and thinking tokens in `output`. When Claude reports the breakdown, inspect `message_end.message.usage.cacheWrite1h` and `reasoning` as subsets, not extra tokens. Missing breakdowns do not prove zero usage. This follows [Pi's Messages stream handling](https://github.com/earendil-works/pi/issues/9210); no separate provider or cost estimator is required.
+
 A temporary private extension registers a `cliweave` Messages provider. Pi resolves `$CLIWEAVE_CLIENT_KEY` from the environment; the file contains no key and is removed on exit. Pi's other extensions, skills and settings still load. The extension sends `metadata.user_id` as `{"session_id": …}` for routing and history ownership; `--reuse-thread` adds `x-cliweave-thread-reuse: 1` for Codex. The backend keeps its own reasoning setting; Pi uses a 200k context / 32k output budget for compaction.
 
 To test without inference, put the actual `pi` and `claude` executables on `PATH` (not wrappers requiring your normal HOME). Run `CLIWEAVE_TEST_PI_CLAUDE=1 python -m pytest tests/test_pi_claude.py` from a source checkout with server and dev dependencies. The test uses temporary profiles, a loopback Messages fixture, one Pi image read and a follow-up. It does not test subscription access or model quality.

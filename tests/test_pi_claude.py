@@ -48,11 +48,13 @@ def reply(model, read):
         'type': 'text_delta', 'text': 'fixture 完成'}
     events = [
         {'type': 'message_start', 'message': {'type': 'message', 'id': 'msg_' + uuid.uuid4().hex, 'role': 'assistant',
-            'model': model, 'content': [], 'stop_reason': None, 'usage': {'input_tokens': 17, 'output_tokens': 1}}},
+            'model': model, 'content': [], 'stop_reason': None, 'usage': {
+                'input_tokens': 17, 'output_tokens': 1, 'cache_creation_input_tokens': 13 if read else 9,
+                'cache_creation': {'ephemeral_5m_input_tokens': 2, 'ephemeral_1h_input_tokens': 11 if read else 7}}}},
         {'type': 'content_block_start', 'index': 0, 'content_block': block},
         {'type': 'content_block_delta', 'index': 0, 'delta': delta}, {'type': 'content_block_stop', 'index': 0},
         {'type': 'message_delta', 'delta': {'stop_reason': 'tool_use' if read else 'end_turn', 'stop_sequence': None},
-         'usage': {'output_tokens': 5}}, {'type': 'message_stop'},
+         'usage': {'output_tokens': 5, 'output_tokens_details': {'thinking_tokens': 2}}}, {'type': 'message_stop'},
     ]
     return ''.join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
 
@@ -101,6 +103,13 @@ def test_pi_reads_image_and_continues_with_real_clis(tmp_path, monkeypatch):
             assert proc.returncode == 0 and answers and answers[-1]['stopReason'] == 'stop', (
                 proc.returncode, proc.stderr[-300:], [a.get('errorMessage', '')[:300] for a in answers])
             assert answers[-1]['content'][-1]['text'] == 'fixture 完成'
+            for answer in answers:
+                usage = answer['usage']
+                written = 13 if answer['stopReason'] == 'toolUse' else 9
+                assert usage['cacheWrite'] == written
+                assert usage['cacheWrite1h'] == written - 2
+                assert usage['reasoning'] == 2
+                assert usage['totalTokens'] == 17 + written + 5
             return events
 
         first = ask('Read pixel.png once')

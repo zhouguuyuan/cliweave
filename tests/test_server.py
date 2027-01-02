@@ -85,6 +85,19 @@ def client(app, headers=None):
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1", headers=headers)
 
 
+def test_native_usage_details_only_report_known_subsets():
+    base = {'input_tokens': 1, 'output_tokens': 7, 'cache_creation_input_tokens': 10}
+    hour, short = 'ephemeral_1h_input_tokens', 'ephemeral_5m_input_tokens'
+    for split in ({hour: 0, short: 10}, {hour: 3}, {hour: 10, short: 0}):
+        assert server._usage({**base, 'cache_creation': {**split, 'private': 'omit'},
+                              'output_tokens_details': {'thinking_tokens': 0, 'private': 'omit'}}) == {
+            **base, 'cache_creation': split, 'output_tokens_details': {'thinking_tokens': 0}}
+    for split, thinking in ((None, None), ({hour: True}, False), ({hour: 11}, 8),
+                            ({hour: -1}, -1), ({hour: 3, short: 8}, '1'), ({hour: 3, short: 2}, 1.5)):
+        assert server._usage({**base, 'cache_creation': split,
+                              'output_tokens_details': {'thinking_tokens': thinking}}) == base
+
+
 def test_plain_and_streaming_text():
     async def run():
         app = server.create_app()
