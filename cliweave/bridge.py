@@ -254,18 +254,17 @@ def _claude_input(body):
     """Keep the ordered JSON transcript, with real image attachments on one native user turn."""
     messages = prompt_messages(body.get("messages", []))
     images = []
-    for message in messages:
-        content = message.get("content")
+
+    def extract(content, role, *, in_result=False):
         if not isinstance(content, list):
-            continue
+            return
         for index, block in enumerate(content):
             if not isinstance(block, dict):
                 continue
             kind = block.get("type")
             if kind == "image":
                 source = block.get("source")
-                if (message.get("role") != "user" or not isinstance(source, dict)
-                        or source.get("type") != "base64"):
+                if role != "user" or not isinstance(source, dict) or source.get("type") != "base64":
                     raise ValueError("Only inline user images are supported")
                 mime, data = checked_image(source.get("media_type"), source.get("data"))
                 if mime not in {"image/jpeg", "image/png", "image/gif", "image/webp"}:
@@ -274,10 +273,14 @@ def _claude_input(body):
                 content[index] = {"type": "image", "attachment": len(images)}
             elif kind in {"document", "audio", "video"}:
                 raise ValueError("Unsupported media")
-            elif kind == "tool_result" and isinstance(block.get("content"), list):
-                if any(isinstance(item, dict) and item.get("type") in {"image", "document", "audio", "video"}
-                       for item in block["content"]):
-                    raise ValueError("Unsupported media in imported tool results")
+            elif kind == "tool_result":
+                if in_result:
+                    raise ValueError("Nested tool results are unsupported")
+                # Pi includes earlier read results on each new user turn. Only inspect result blocks, never tool arguments.
+                extract(block.get("content"), role, in_result=True)
+
+    for message in messages:
+        extract(message.get("content"), message.get("role"))
     prompt = prompt_json({"messages": messages, "tool_choice": body.get("tool_choice", {"type": "auto"})})
     if not images:
         return prompt.encode(), False

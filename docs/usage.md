@@ -27,7 +27,26 @@ cliweave front --client pi --model codex/gpt-5.6-luna --cwd /path/to/project
 cliweave front --client claude --model codex/gpt-5.6-luna --print --prompt 'Reply only OK'
 ```
 
-`--client pi` loads a temporary, private Pi extension that registers a `cliweave` Messages provider for the alias; the client key stays in the `CLIWEAVE_CLIENT_KEY` environment variable, and the file is removed on exit. Pi's other extensions, skills and settings still load. Pi's Messages provider sends no session header, so the extension puts its session ID in `metadata.user_id` as `{"session_id": …}`, the same form Claude Code uses, for routing and history ownership; `--reuse-thread` adds `x-cliweave-thread-reuse: 1`. The model is registered without Pi thinking levels (the native backend keeps its own reasoning setting) and with a 200k context / 32k output budget for Pi compaction. Pi has no `--` terminator, so `--prompt` values starting with `-` or `@` are rejected.
+### Pi with Claude Code
+
+Check both `cliweave route list` and `cliweave account list`: an enabled alias can point to a disabled account. `front` does not enable accounts or change Pi's default provider. For a Claude-only alias with an enabled account:
+
+```bash
+# Interactive: Pi owns the conversation and executes tools.
+cliweave front --client pi --model claude-official
+# Or two headless prompts in the same project. Use a new UUID to avoid opening an unrelated session.
+sid=$(python3 -c 'import uuid; print(uuid.uuid4())')
+cliweave front --client pi --model claude-official --session-id "$sid" --print --prompt 'Read README.md and summarize it.' </dev/null
+cliweave front --client pi --model claude-official --session-id "$sid" --print --prompt 'What was the first heading? Do not reread the file.' </dev/null
+```
+
+`--session-id` opens or creates a Pi session in `--cwd`; it does not resume a native Claude process. Pi resends visible history. For Claude-only routes, Pi can send images, including earlier image read results. Mixed aliases remain text-only. Use `--prompt=-example` for a leading dash. Leading `@` is rejected to prevent unintended file attachment.
+
+Tested with Pi 1.12.0. `--print` forwards Pi JSONL unchanged and requires a zero process exit, final assistant `stopReason: stop` and non-aborted `agent_settled`. A failed provider request can otherwise exit zero. Inspect `message_end` for errors and `tool_execution_end` for tool outcomes; do not retry a failed turn blindly.
+
+A temporary private extension registers a `cliweave` Messages provider. Pi resolves `$CLIWEAVE_CLIENT_KEY` from the environment; the file contains no key and is removed on exit. Pi's other extensions, skills and settings still load. The extension sends `metadata.user_id` as `{"session_id": …}` for routing and history ownership; `--reuse-thread` adds `x-cliweave-thread-reuse: 1` for Codex. The backend keeps its own reasoning setting; Pi uses a 200k context / 32k output budget for compaction.
+
+To test without inference, put the actual `pi` and `claude` executables on `PATH` (not wrappers requiring your normal HOME). Run `CLIWEAVE_TEST_PI_CLAUDE=1 python -m pytest tests/test_pi_claude.py` from a source checkout with server and dev dependencies. The test uses temporary profiles, a loopback Messages fixture, one Pi image read and a follow-up. It does not test subscription access or model quality.
 
 Model names must come from the account's own catalog; the examples are not guaranteed to be available to every account. Generation consumes native quota. Health checks and gateway/native model catalog queries do not submit inference. The service binds only to loopback. Separate gateway authentication does not provide public TLS, multi-tenant isolation, or public deployment guarantees: **do not expose it directly to public or multi-tenant networks**. An existing process manager can supervise the service. The deployer configures native client installation, sign-in, and egress; do not copy personal credentials into images.
 
@@ -106,7 +125,7 @@ Configure `http://127.0.0.1:47321/v1` as the upstream for the matching protocol 
 
 | Interface | Path | Content |
 | --- | --- | --- |
-| Anthropic Messages | `POST /v1/messages` | Text, client tools, JSON/SSE |
+| Anthropic Messages | `POST /v1/messages` | Text, client tools, inline images with Claude, JSON/SSE |
 | OpenAI Responses | `POST /v1/responses` | Text, function/custom/namespace client tools, incremental SSE |
 | Chat Completions | `POST /v1/chat/completions` | Text, function tools, JSON/SSE |
 | Model catalog | `GET /v1/models` | Registered aliases with enabled accounts only |
@@ -163,7 +182,7 @@ To revert, remove `defer_loading` and start a new session. A hint-only change do
 - A read-only side question copied from the main history must contain complete paired tool history and a new independent user message, with tools cleared or `tool_choice: none`. It uses a separate native process without waking, consuming, or cancelling the main tool session. Tool results alone, without a new question, cannot replay lost calls.
 - Protocol conversion preserves ordered developer/system messages, tool error markers, namespace tool selection, and reported cache/reasoning tokens. Chat `stream_options.include_usage` supports a final usage block. Truncated UTF-8/SSE or missing native success states fail explicitly; no success is synthesized.
 - When starting `ClaudeBridgeSession` (including through Orchestra), place [image blocks](https://platform.claude.com/docs/en/build-with-claude/vision) directly in a user message’s `content` array: `{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"<base64>"}}`. JPEG, PNG, GIF and WebP are supported. The encoded native turn, including history and images, must fit in 8 MiB. Use a vision-capable model and a CLI with `--input-format stream-json`.
-- This plugin feature does not extend the standalone HTTP codecs or other native backends. Remote image URLs, images in imported tool results, documents, audio, and video remain unsupported. The standalone service does not implement provider server tools; hosts may inject explicit adapters.
+- Claude also accepts these image blocks in imported user `tool_result.content` arrays, including via standalone Messages. Images are sent once per imported turn as numbered attachments, not base64 text in the transcript. Remote image URLs, documents, audio, and video remain unsupported. This does not change other backends or add provider server tools.
 - Sessions are not shared across processes. Load balancing must keep active tool turns on the same instance. Do not restart a service during an active native tool turn.
 - Native CLI hook, managed-permission, and organization-policy denials remain authoritative. Other accounts/backends must not bypass them.
 

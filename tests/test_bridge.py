@@ -69,6 +69,10 @@ def test_model_mapping_filters_tools_before_adapting_without_renumbering(kind, k
     ('user', {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/svg+xml', 'data': 'YQ=='}}),
     ('assistant', {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'YQ=='}}),
     ('user', {'type': 'tool_result', 'content': [{'type': 'image'}]}),
+    ('user', {'type': 'tool_result', 'content': [{'type': 'image', 'source': {'type': 'url', 'url': 'file:///x'}}]}),
+    ('user', {'type': 'tool_result', 'content': [{'type': 'document'}]}),
+    ('user', {'type': 'tool_result', 'content': [{'type': 'tool_result'}]}),
+    ('assistant', {'type': 'tool_result', 'content': [{'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'YQ=='}}]}),
     ('user', {'type': 'document'}), ('user', {'type': 'video'}), ('user', {'type': 'audio'}),
 ])
 def test_invalid_native_media_fails_before_session_preparation(role, block):
@@ -77,6 +81,29 @@ def test_invalid_native_media_fails_before_session_preparation(role, block):
     result = asyncio.run(session.start({'messages': [{'role': role, 'content': [block]}]}))
     assert result['error']['code'] == 'unsupported_native_content'
     assert not session.runner_started()
+
+
+def test_claude_preserves_tool_image_history_and_attachment_order():
+    from cliweave.bridge import _claude_input
+
+    images = [{'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': data}}
+              for data in ('YQ==', 'Yg==', 'Yw==')]
+    call = {'type': 'tool_use', 'id': 'r', 'name': 'read', 'input': {'type': 'image', 'path': 'x'}}
+    result = {'type': 'tool_result', 'tool_use_id': 'r', 'is_error': False,
+              'content': [{'type': 'text', 'text': 'file'}, images[1]]}
+    body = {'messages': [{'role': 'user', 'content': [images[0]]}, {'role': 'assistant', 'content': [call]},
+                         {'role': 'user', 'content': [result]}, {'role': 'assistant', 'content': 'done'},
+                         {'role': 'user', 'content': [images[2]]}]}
+    original = json.dumps(body)
+    raw, structured = _claude_input(body)
+    assert structured and json.dumps(body) == original
+    blocks = json.loads(raw)['message']['content']
+    assert blocks[:-1] == images
+    messages = json.loads(blocks[-1]['text'])['messages']
+    assert messages[1]['content'] == [call]
+    assert messages[2]['content'] == [{**result, 'content': [result['content'][0], {'type': 'image', 'attachment': 2}]}]
+    assert messages[-1]['content'] == [{'type': 'image', 'attachment': 3}]
+    assert not any(image['source']['data'] in blocks[-1]['text'] for image in images)
 
 
 def test_image_turn_limit_includes_history_and_framing(monkeypatch):

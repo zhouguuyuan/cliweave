@@ -97,6 +97,7 @@ def test_pi_frontend_uses_a_private_extension_without_the_key(tmp_path, monkeypa
         path = Path(command[command.index("--extension") + 1])
         seen.update(command=command, env=env, source=path.read_text(), mode=path.stat().st_mode)
         return 0
+    monkeypatch.setattr("cliweave.account_cli._pi_print", call)
     monkeypatch.setattr("subprocess.call", call)
     flags = ["--reuse-thread"] if reuse else []
     assert cli.main(["front", "--client", "pi", "--home", str(store.home), "--model", "codex/native-fixture",
@@ -105,13 +106,66 @@ def test_pi_frontend_uses_a_private_extension_without_the_key(tmp_path, monkeypa
     assert argv[0] == "/native/pi" and argv[-1] == "OK" and "--print" in argv
     assert argv[argv.index("--provider") + 1] == "cliweave" and argv[argv.index("--model") + 1] == "codex/native-fixture"
     assert seen["env"]["CLIWEAVE_CLIENT_KEY"] == key and key not in " ".join(argv) and key not in source
+    assert 'apiKey: "$CLIWEAVE_CLIENT_KEY"' in source and 'input: ["text"]' in source
     assert seen["mode"] & 0o077 == 0 and '"http://127.0.0.1:47321"' in source and "session_id" in source
     assert ('"x-cliweave-thread-reuse": "1"' in source) == reuse
     assert not list(store.home.glob("frontend-*"))
+    args = ["front", "--client", "pi", "--home", str(store.home), "--model", "codex/native-fixture", "--cwd", str(tmp_path)]
+    sid = "11a26f37-9dbb-436a-9a56-e2376db337c8"
+    assert cli.main([*args, "--session-id", sid, "--prompt=--help"]) == 0
+    assert seen["command"][-4:] == ["--session-id", sid, "--", "--help"]
     seen.clear()
-    assert cli.main(["front", "--client", "pi", "--home", str(store.home), "--model", "codex/native-fixture",
-                     "--cwd", str(tmp_path), "--prompt=-x"]) == 2
+    assert cli.main([*args, "--prompt=@local"]) == 2
     assert "cannot start" in capsys.readouterr().err and not seen
+    assert cli.main([*args, "--client", "codex", "--session-id", sid]) == 2
+    assert "requires --client pi" in capsys.readouterr().err and not seen
+
+
+def test_pi_vision_only_for_enabled_claude_routes(tmp_path, monkeypatch, capsys):
+    store = Store(tmp_path / "state")
+    store.add_account("local", "claude")
+    store.add_account("other", "codex")
+    monkeypatch.setattr("cliweave.account_cli.shutil.which", lambda name: "/native/" + name)
+    sources = []
+
+    def call(command, cwd, env):
+        sources.append(Path(command[command.index("--extension") + 1]).read_text())
+        return 0
+
+    monkeypatch.setattr("subprocess.call", call)
+    args = ["front", "--client", "pi", "--home", str(store.home), "--model", "coding"]
+    assert cli.main(args) == 2 and "Unknown model alias" in capsys.readouterr().err
+    store.route("coding", "local", "opus", enabled=False)
+    assert cli.main(args) == 2 and "routes for this alias are disabled" in capsys.readouterr().err
+    store.route("coding", "local", "opus")
+    store.enable("local", False)
+    assert cli.main(args) == 2 and "accounts on enabled routes" in capsys.readouterr().err
+    assert not sources and store.routes()[0]["uses"] == 0
+    store.enable("local", True)
+    store.route("coding", "other", "fixture")
+    assert cli.main(args) == 0 and 'input: ["text"]' in sources[-1]
+    store.enable("other", False)
+    assert cli.main(args) == 0 and 'input: ["text", "image"]' in sources[-1]
+
+
+@pytest.mark.parametrize("reasons,settled,code,expected", [
+    (["toolUse", "stop"], False, 0, 0), (["error", "stop"], False, 0, 0),
+    (["error"], False, 0, 1), (["length"], False, 0, 1), (["stop"], True, 0, 1),
+    (["stop"], None, 0, 1), ([], False, 0, 1), (["stop"], False, 7, 7),
+])
+def test_pi_json_exit_tracks_final_assistant_and_settlement(capsysbinary, reasons, settled, code, expected):
+    import os
+    import sys
+    from cliweave.account_cli import _pi_print
+
+    events = [{"type": "message_end", "message": {"role": "assistant", "stopReason": reason, "content": "π\u2028图"}}
+              for reason in reasons]
+    if settled is not None:
+        events.append({"type": "agent_settled", "aborted": settled})
+    wire = b"".join(json.dumps(e, ensure_ascii=False).encode() + b"\n" for e in events)
+    script = f"import sys; sys.stdout.buffer.write({wire!r}); sys.exit({code})"
+    assert _pi_print([sys.executable, "-c", script], Path.cwd(), os.environ) == expected
+    assert capsysbinary.readouterr().out == wire
 
 
 def test_codex_direct_catalog_is_private_and_only_for_the_selected_model(tmp_path, monkeypatch):
